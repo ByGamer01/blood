@@ -3986,13 +3986,27 @@ priv fn has_prior_group_link(mut cache: Cache, p: blood_core.Product) -> bool ne
     link_of(mut cache, task)? is .Some(_)
 }
 
+/// Record a verified non-refused `.Output` observation in `wave.held`, matching `proof_step` and
+/// `walk_reads_hold` (never downgrading `.Parent` to `.Settled`, and skipping `.Settled` on a seed
+/// parent).
+priv fn remember_held_output(mut wave: Wave, cache: Cache, word: u32, dep: blood_core.Product) {
+    if !wave.produced.contains(dep) && wave.verified_clean.contains(dep) {
+        wave.held.insert(word, .Parent)
+    } else if !cache.seed_parent && !wave.held.contains(word) {
+        wave.held.insert(word, .Settled)
+    }
+}
+
 /// Scan a singleton `Access` product's prior green parent memo by index (no `reads` clone;
-/// `cache.rows` is append-only and no callee calls `replace_memo`). Requires `Check(id).TypedCore`
-/// (never skipping `wave.held` first), skips `cache.library`, and rejects foreign `.Library`,
-/// changed `.Input`, removed or target-affected deps, changed settled outputs, or non-loan or
-/// conflicting refusals. Checks `memo_known_clean` (and `verified_clean` for ring deps) before
-/// deferring `memo_slot_holds` until a refused loan is confirmed, avoiding speculative walks and
-/// keeping deps below `clean_prefix` out of `verified_clean`.
+/// `cache.rows` is append-only and no callee calls `replace_memo`). Requires `Check(id).TypedCore`,
+/// skips `cache.library`, and rejects foreign `.Library`, changed `.Input`, removed or
+/// target-affected deps, changed settled outputs, or non-loan or conflicting refusals. On dirty
+/// non-`.Sole` scans with `clean_prefix_allowed` and empty `removed`/`target_affected`, skips and
+/// records non-`own_check` reads in `wave.held` (re-checking skipped held words if
+/// `Check(id).TypedCore` was not seen directly), and looks up dependency memos via
+/// `read_memo_slot_at` using `pg_ordinal(task)`. Checks `memo_known_clean` (and `verified_clean`
+/// for ring deps) before deferring `memo_slot_holds` until a refused loan is confirmed, avoiding
+/// speculative walks and keeping deps below `clean_prefix` out of `verified_clean`.
 priv fn scan_prior_access_refusal(
     mut cache: Cache, mut wave: Wave, p: blood_core.Product, id: blood_core.DefId,
     mode: PriorAccessMode,
@@ -4002,24 +4016,32 @@ priv fn scan_prior_access_refusal(
     if !memo_rememberable(wave, cache.rows[row].memos[slot], 1) { return .Fallback }
     if cache.rows[row].groups.len() != 0 && has_prior_group_link(mut cache, p)? { return .Fallback }
     let own_check = member_product(id, .Check)
+    let use_held = !(mode is .Sole(_)) && wave_is_dirty(wave) && clean_prefix_allowed(wave) &&
+        wave.removed.len() == 0 && wave.target_affected.len() == 0
     let read_len = cache.rows[row].memos[slot].reads.len()
     let saw_own_check = false
+    let skipped_held = false
     let first_bp: Option<blood_core.Product> = .None
     let multi_bp = false
     let fault: Vec<u8> = []
     let unsettled = Set.new<blood_core.Product>()
-    let to_prove: Vec<(u64, u64)> = []
+    let to_prove: Vec<(u32, u64, u64)> = []
     for j in 0..read_len {
         let word = cache.rows[row].memos[slot].reads[j]
         if word != 0 && word == cache.library { continue }
+        if use_held && wave.held.contains(word) { skipped_held = true; continue }
         match cache.ordinals.observation(word)? {
             .Library(_) => return .Fallback
-            .Input(k) => if wave.changed.contains(k) { return .Fallback }
+            .Input(k) => {
+                if wave.changed.contains(k) { return .Fallback }
+                if use_held { wave.held.insert(word, .Parent) }
+            }
             .Output { task, facet, seen: expected } => {
                 let dep = task_product(mut cache, task.to_u64())?
                 if wave.target_affected.contains(dep) { return .Fallback }
                 if dep.subject is .Member(cid) && wave.removed.contains(cid) { return .Fallback }
-                if dep == own_check && facet is .TypedCore { saw_own_check = true }
+                let is_own_check = dep == own_check && facet is .TypedCore
+                if is_own_check { saw_own_check = true }
                 let (in_computed, dep_refused, actual_matches) =
                     if wave.computed.get_view(dep) is .Some(outputs) {
                         let ref_ = wave_is_dirty(wave) && outputs_refused(outputs.view_of())
@@ -4029,6 +4051,7 @@ priv fn scan_prior_access_refusal(
                 if in_computed {
                     if !dep_refused {
                         if !actual_matches { return .Fallback }
+                        if use_held && !is_own_check { remember_held_output(mut wave, cache, word, dep) }
                         continue
                     }
                     if !is_prior_access_loan(p, dep, facet) { return .Fallback }
@@ -4056,28 +4079,52 @@ priv fn scan_prior_access_refusal(
                 }
                 if cache.seed is .Some(_) && seed_phase_stale(cache, dep.phase) { return .Fallback }
                 let dprobe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
-                let .Some((dat, di)) = read_memo_slot(mut cache, dprobe)? else { return .Fallback }
+                let .Some((dat, di)) = read_memo_slot_at(mut cache, pg_ordinal(task.to_u64())?, dprobe)? else {
+                    return .Fallback
+                }
                 if cache.rows[dat].memos[di].reads.len() == 0 || cache.rows[dat].memos[di].outputs.len() == 0 {
                     return .Fallback
                 }
                 if memo_presence(cache.rows[dat].memos[di], facet) != expected { return .Fallback }
                 if cache.rows[dat].memos[di].probe.domain == dprobe.domain && wave.verified_clean.contains(dep) {
+                    if use_held && !is_own_check { wave.held.insert(word, .Parent) }
                     continue
                 }
                 if cache.rows[dat].memos[di].peers.len() == 0 {
                     let cut = clean_prefix(mut cache, mut wave)?
-                    if memo_known_clean(wave, cache.rows[dat].memos[di], cut) { continue }
+                    if memo_known_clean(wave, cache.rows[dat].memos[di], cut) {
+                        if use_held && !is_own_check { wave.held.insert(word, .Parent) }
+                        continue
+                    }
                 }
-                to_prove.push((dat, di))
+                to_prove.push((if is_own_check { 0 } else { word }, dat, di))
             }
         }
     }
-    if !saw_own_check { return .Fallback }
     let .Some(bp) = first_bp else { return .Fallback }
+    if !saw_own_check {
+        if !skipped_held { return .Fallback }
+        let own_ord = cache.rows[row].ordinal
+        for j in 0..read_len {
+            let word = cache.rows[row].memos[slot].reads[j]
+            if word == 0 || word == cache.library || !wave.held.contains(word) { continue }
+            if cache.ordinals.observation(word)? is .Output { task, facet: .TypedCore, .. } &&
+                pg_ordinal(task.to_u64())? == own_ord &&
+                task_product(mut cache, task.to_u64())? == own_check
+            {
+                saw_own_check = true
+                break
+            }
+        }
+        if !saw_own_check { return .Fallback }
+    }
     if unsettled.len() != 0 { return .Await(move unsettled) }
-    for (dat, di) in to_prove {
-        if wave.verified_clean.contains(cache.rows[dat].memos[di].probe.product) { continue }
-        if !memo_slot_holds(mut cache, mut wave, dat, di)? { return .Fallback }
+    for (word, dat, di) in to_prove {
+        let dp = cache.rows[dat].memos[di].probe.product
+        if !wave.verified_clean.contains(dp) && !memo_slot_holds(mut cache, mut wave, dat, di)? {
+            return .Fallback
+        }
+        if use_held && word != 0 { remember_held_output(mut wave, cache, word, dp) }
     }
     .Blocked { sole: if multi_bp { .None } else { .Some(bp) }, fault: move fault }
 }

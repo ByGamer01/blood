@@ -641,19 +641,37 @@ test "warm blocked Access guards custom stage, speculative claims, sibling waits
             // GroupLink on a peers-empty memo fails closed without interning a new ordinal.
             let left_probe = blood_core.Probe { domain: req.domains.access, product: left_acc }
             let (lrow, lslot) = read_memo_slot(mut s.reader.cache, left_probe)? ?? fail NotFound {}
+            let left_chk = member_product(id_left, .Check)
             let loan_word: Option<u32> = .None
+            let own_pos: Option<(u64, u32)> = .None
             for j in 0..s.reader.cache.rows[lrow].memos[lslot].reads.len() {
                 let word = s.reader.cache.rows[lrow].memos[lslot].reads[j]
-                if s.reader.cache.ordinals.observation(word)? is .Output { facet: .ControlFlowLoan, .. } {
-                    loan_word = .Some(word)
-                    break
+                match s.reader.cache.ordinals.observation(word)? {
+                    .Output { facet: .ControlFlowLoan, .. } => if loan_word is .None { loan_word = .Some(word) }
+                    .Output { task, facet: .TypedCore, .. } => {
+                        if task_product(mut s.reader.cache, task.to_u64())? == left_chk { own_pos = .Some((j, word)) }
+                    }
+                    _ => ()
                 }
             }
             let dup = loan_word ?? fail NotFound {}
+            let (own_idx, own_word) = own_pos ?? fail NotFound {}
             s.reader.cache.rows[lrow].memos[lslot].reads.push(dup)
             let dup_scan = scan_prior_access_refusal(mut s.reader.cache, mut w, left_acc, id_left, .Shortcut)?
             assert dup_scan is .Blocked { sole: .Some(bp), .. } && bp == leaf_acc
             let _ = s.reader.cache.rows[lrow].memos[lslot].reads.pop()?
+            // Clean non-own_check reads enter wave.held while own_check and refused loans stay out;
+            // a pre-held own_check is still recognized, a missing own_check still falls back, and a
+            // non-empty removed set disables the wave.held shortcut.
+            assert w.held.len() != 0 && !w.held.contains(own_word) && !w.held.contains(dup)
+            w.held.insert(own_word, .Parent)
+            assert scan_prior_access_refusal(mut s.reader.cache, mut w, left_acc, id_left, .Shortcut)? is .Blocked { sole: .Some(_), .. }
+            s.reader.cache.rows[lrow].memos[lslot].reads[own_idx] = dup
+            assert scan_prior_access_refusal(mut s.reader.cache, mut w, left_acc, id_left, .Shortcut)? is .Fallback
+            s.reader.cache.rows[lrow].memos[lslot].reads[own_idx] = own_word
+            let _ = w.removed.insert(id_left)
+            assert scan_prior_access_refusal(mut s.reader.cache, mut w, left_acc, id_left, .Shortcut)? is .Fallback
+            let _ = w.removed.remove(id_left)
 
             let left_task = find_task_word(mut s.reader.cache, left_acc)? ?? fail NotFound {}
             let ord_before = s.reader.cache.ordinals.from_ord.len()
