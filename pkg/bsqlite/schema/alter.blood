@@ -24,7 +24,6 @@ priv struct DefinitionSites {
 @derive(Copy)
 priv enum AlterTriggerGate {
     Allow,
-    UnrelatedOnly,
     Refuse,
 }
 

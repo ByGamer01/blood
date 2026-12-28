@@ -532,6 +532,10 @@ test "RENAME COLUMN and DROP COLUMN handle same-table triggers" {
         assert connection_int(mut db, "SELECT count(*) FROM log WHERE x = 'a'")? == 1
         let _ = db.exec("UPDATE t SET a2 = 5 WHERE b = 1;")?
         assert connection_int(mut db, "SELECT count(*) FROM t")? == 2
+        let _ = db.exec("INSERT INTO t(a2, b) VALUES(99, 10); DELETE FROM t WHERE b = 10;")?
+        let _ = db.exec("INSERT INTO t(a2, b) VALUES(99, 10), (99, 11);")?
+        assert (try db.exec("DELETE FROM t WHERE b = 10;")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE a2 = 99")? == 2
         let before = db.session.layout
         let old = std.sys.Fs.read("/db-trig-same")?
         assert (try db.exec("ALTER TABLE t DROP COLUMN a2")) is .Err(.NotFound)
@@ -541,7 +545,10 @@ test "RENAME COLUMN and DROP COLUMN handle same-table triggers" {
         let _ = db.exec("ALTER TABLE k RENAME id TO id2; ALTER TABLE k RENAME a TO a2;")?
         let _ = db.exec("ALTER TABLE k DROP a2; INSERT INTO k(id2, b) VALUES(7, 0);")?
         assert connection_int(mut db, "SELECT sum(x) FROM klog")? == 56
-        let q_rw = "SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%NEW.rowid%'"
+        let q_rw = """
+            SELECT count(*) FROM sqlite_schema
+            WHERE name = 'tr_id' AND sql LIKE '%NEW.id2%NEW.rowid%NEW.id2%NEW.rowid%'
+            """
         assert connection_int(mut db, q_rw)? == 1
         let _ = db.exec("BEGIN; PRAGMA trusted_schema = OFF;")?
         assert (try db.exec("SELECT * FROM vf")) is .Err(.Sql)

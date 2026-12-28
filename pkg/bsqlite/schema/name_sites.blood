@@ -97,58 +97,17 @@ priv fn view_uses(mut p: Pager, schema: Schema, i: u64) -> Vec<BoundUse> needs {
     take_resolved(mut env)
 }
 
-priv fn push_col_use(t: Table, table: TableId, name: str, span: StrSpan, mut refs: Vec<BoundUse>) {
+priv fn push_col_use(
+    t: Table, table: TableId, name: str, span: StrSpan, mut refs: Vec<BoundUse>,
+) fails { Error } {
     if t.col_index(name) is .Some(ci) {
+        if refs.len() >= MAX_RETAINED / 64 { fail Error.ResourceLimit }
         refs.push(BoundUse { table, part: .Column(ColumnId { raw: ci.to_u32() }), span })
     }
 }
 
-/// Records `NEW`/`OLD` register spans (leaving implicit `rowid` alone) and
-/// tracks every subquery attached to `q` with `NEW`/`OLD` as an aliased outer.
-priv fn trigger_expr_uses(
-    mut p: Pager, cat: Catalog, rule: TriggerRule, owner: Table,
-    owner_id: Option<TableId>, q: Query, mut refs: Vec<BoundUse>,
-) needs { std.sys.Fs } fails { Error } {
-    if owner_id is .Some(table) {
-        for site in q.sites {
-            if site.role is .Field(e) && q.exprs[e.raw].kind is .Extension {
-                let tok = lex_at(rule.definition, site.span.off.to_u64())
-                push_col_use(owner, table, span_text(rule.definition, tok), site.span, mut refs)
-            }
-        }
-    }
-    for sub in q.subqueries {
-        if sub.row_count >= 2 || sub.row_pair != 0 || sub.base is .None { fail Error.Unsupported }
-        let (side, _) = trigger_sub_outer_side(
-            mut p, cat.schema, owner, sub.sql, rule.verb, .Inspect)?
-        let outer = trigger_outer_scope(owner, side, .None, [])?
-        if owner_id is .Some(tid) {
-            outer = match move outer {
-                .Some(o) => {
-                    o.track_table = .Some(tid.raw)
-                    o.track_aliased = true
-                    for ci in 0..owner.cols.len() { o.track_cols.push(ci.to_u32()) }
-                    .Some(move o)
-                }
-                .None => .None,
-            }
-        }
-        let slots = SlotSource { uses: sub.uses.view_of(), base: sub.base }
-        let child = read_syntax(sub.sql, [], .Some(slots), .Track)?
-        child.outer = outer.clone()
-        let env = Scope { tables: [], retained: 0, statements: 0, params: [], outer,
-            pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
-            tracking: true, trust_check: .Inspect, hash_key: cat.schema.hash_key }
-        let rel = relation()
-        let sink = Output.memory()
-        let run = Run { destination: .Typed }
-        let _ = run_query(mut p, mut child, cat.schema, mut env, run, mut rel, mut sink)?
-        if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
-        refs.append_move(take_resolved(mut env))
-    }
-}
-
-/// Collects bound column and table spans inside a stored trigger definition.
+/// Collects bound column spans and `FROM`/qualifier `.Object` spans inside a
+/// stored trigger definition (not `ON <table>` or DML target table names).
 priv fn trigger_uses(
     mut p: Pager, cat: Catalog, rule: TriggerRule, mut cache: TriggerCache,
 ) -> Vec<BoundUse> needs { std.sys.Fs } fails { Error } {
@@ -157,74 +116,22 @@ priv fn trigger_uses(
     ensure_view(mut p, cat, rule.owner, mut cache, .Inspect)?
     let owner_target = event_target(cat, rule.target)?
     let owner_id: Option<TableId> = if owner_target is .Table(tid) { .Some(tid) } else { .None }
-    let refs: Vec<BoundUse> = []
+    let track = TriggerTrack { collect: true, owner_id }
     {
         let owner = target_meta(cat, cache.views.view_of(), owner_target)?
         if owner_id is .Some(table) {
             for i in 0..parsed.update_of.len() {
-                push_col_use(owner, table, parsed.update_of[i], sites.update_of[i], mut refs)
+                push_col_use(
+                    owner, table, parsed.update_of[i], sites.update_of[i], mut track.refs)?
             }
         }
-        if parsed.guard.len() != 0 {
-            let slots = Option.Some(SlotSource { uses: [], base: .Some(sites.guard_at) })
-            let p_when = Parser { b: parsed.guard, toks: trigger_tokens(parsed.guard)?,
-                params: [], pos: 0, syntax: .Track, slots }
-            let q = empty_query()
-            q.filter = .Some(parse_expr(mut p_when, mut q, 0)?)
-            end_statement(p_when)?
-            if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
-            let _ = trigger_registers(mut q, owner, rule.verb, .None, [])?
-            trigger_expr_uses(mut p, cat, rule, owner, owner_id, q, mut refs)?
-            bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })?
-        }
+        let _ = bind_trigger_guard(mut p, cat, rule, owner, mut track, .Some(sites.guard_at))?
     }
     for k in 0..parsed.body.len() {
-        let syntax = trigger_syntax(parsed.body[k], .Track, .Some(sites.body_at[k]))?
-        let verb = syntax.verb
-        if syntax.table.len() != 0 { ensure_view(mut p, cat, syntax.table, mut cache, .Inspect)? }
-        let owner = target_meta(cat, cache.views.view_of(), owner_target)?
-        let local: Option<str> = if verb is .Update | .Delete { .Some(syntax.table.clone()) }
-            else { .None }
-        let q = move syntax.arena
-        let rcols = if verb == .Raise {
-            raise_source_cols(mut p, cat.schema, q, rule.verb, .Inspect)?
-        } else { [] }
-        let _ = trigger_registers(mut q, owner, rule.verb, local, rcols.view_of())?
-        trigger_expr_uses(mut p, cat, rule, owner, owner_id, q, mut refs)?
-        if verb is .Insert | .Update | .Delete {
-            let dest = resolve_target(cat, syntax.table)?
-            let t = target_meta(cat, cache.views.view_of(), dest)?
-            if dest is .Table(table) {
-                for i in 0..syntax.fields.len() {
-                    push_col_use(t, table, syntax.fields[i], syntax.field_spans[i], mut refs)
-                }
-            }
-            if verb != .Insert {
-                bind_write_resolved(mut q, t, .None)?
-                if dest is .Table { resolve_sites(q, cat.schema, writable_ref(t), mut refs)? }
-            }
-        }
-        if verb is .Select | .Insert || (verb == .Raise && q.sources.len() != 0) {
-            for si in 0..q.subqueries.len() {
-                if q.subqueries[si].kind is .Membership(operand, negated) {
-                    let target = q.subqueries[si].target
-                    set_membership(mut q, target, operand, negated, .None, .Binary, [])
-                }
-                q.subqueries[si].resolved = true
-            }
-            let env = Scope { tables: [], retained: 0, statements: 0, params: [],
-                pass: .Describe([]), tracking: true, trust_check: .Inspect,
-                hash_key: cat.schema.hash_key }
-            let rel = relation()
-            let sink = Output.memory()
-            let run = Run { destination: .Typed }
-            let _ = run_query(mut p, mut q, cat.schema, mut env, run, mut rel, mut sink)?
-            refs.append_move(take_resolved(mut env))
-        } else if verb == .Raise {
-            bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })?
-        }
+        let _ = compile_trigger_step(
+            mut p, cat, rule, mut cache, parsed.body[k], mut track, .Some(sites.body_at[k]))?
     }
-    refs
+    move track.refs
 }
 
 priv fn take_resolved(mut env: Scope) -> Vec<BoundUse> {
