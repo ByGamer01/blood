@@ -614,7 +614,7 @@ pub fn Mutex.with<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>, bod
     let depth = mutex_unwind_depth()
     let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
     let tok = mutex_lock_linked(sa, oa, ia, node_a, depth)
-    defer { mutex_unlock_linked(sa, oa, ia, tok); let _ = m }
+    defer mutex_unlock_linked(sa, oa, ia, tok)
     let val: T = std.rt.cell_load_at<T>(va)
     defer std.rt.cell_store_at<T>(va, move val)
     body(mut val)?
@@ -629,7 +629,7 @@ pub fn Mutex.try_with<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>,
     let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
     let (won, tok) = mutex_try_lock_linked(sa, oa, ia, node_a, depth)
     if !won { return .None }
-    defer { mutex_unlock_linked(sa, oa, ia, tok); let _ = m }
+    defer mutex_unlock_linked(sa, oa, ia, tok)
     let val: T = std.rt.cell_load_at<T>(va)
     defer std.rt.cell_store_at<T>(va, move val)
     .Some(body(mut val)?)

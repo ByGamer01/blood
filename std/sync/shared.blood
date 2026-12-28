@@ -243,7 +243,7 @@ pub fn Shared.with_mutex<T: ?Discard + std.Portable, R: ?Discard>(s: view Shared
     let depth = mutex_unwind_depth()
     let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
     let tok = mutex_lock_linked(sa, oa, ia, node_a, depth)
-    defer { mutex_unlock_linked(sa, oa, ia, tok); let _ = s }
+    defer mutex_unlock_linked(sa, oa, ia, tok)
     let val: T = std.rt.cell_load_at<T>(va);
     defer std.rt.cell_store_at<T>(va, move val);
     f(mut val)?
@@ -261,7 +261,7 @@ pub fn Shared.try_with_mutex<T: ?Discard + std.Portable, R: ?Discard>(s: view Sh
     let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
     let (won, tok) = mutex_try_lock_linked(sa, oa, ia, node_a, depth)
     if !won { return .None }
-    defer { mutex_unlock_linked(sa, oa, ia, tok); let _ = s }
+    defer mutex_unlock_linked(sa, oa, ia, tok)
     let val: T = std.rt.cell_load_at<T>(va);
     defer std.rt.cell_store_at<T>(va, move val);
     Option<R>.Some(f(mut val)?)

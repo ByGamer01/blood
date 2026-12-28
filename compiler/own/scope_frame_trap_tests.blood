@@ -351,45 +351,7 @@ pub fn Sem.try_with_permit<R>(s: view Sem, ok: bool, body: || -> R from { body }
     defer { rel(s, tok); hold = std.rt.UnwindHold { held: std.Option.None } }
     std.Option<R>.Some { value: body()? }
 }
-pub linear struct Lock { n: u64 }
-fn lock_addr(m: Lock) -> u64 { m.n }
-fn unlock_raw(a: u64) { let _ = a }
-fn close_lock(move m: Lock) { let Lock { n } = move m; let _ = n }
-@inline
-pub fn Lock.with_keep<R>(m: view Lock, body: || -> R from { body }) -> R {
-    let a = lock_addr(m)
-    defer { unlock_raw(a); let _ = m }
-    body()
-}
-@inline
-pub fn Lock.with_nokeep<R>(m: view Lock, body: || -> R from { body }) -> R {
-    let a = lock_addr(m)
-    defer unlock_raw(a)
-    body()
-}
 """
-
-/// Whether any block in `g` reads or binds `local 0` after an `Op.Call` in the same block.
-priv fn sft_reads_param0_after_call(g: blood.cfg.Cfg) -> bool {
-    for b in g.blocks.rows {
-        let saw_call = false
-        for oid in b.ops {
-            match g.ops.rows[blood.Ordinal.index(oid)] {
-                blood.cfg.Op.Call { .. } => { saw_call = true }
-                blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } => {
-                    let pl_id = g.use_site(site).place
-                    if saw_call && g.places.rows[blood.Ordinal.index(pl_id)].root is blood.cfg.Root.Local { local }
-                        && blood.Ordinal.index(local) == 0u64
-                    {
-                        return true
-                    }
-                }
-                _ => ()
-            }
-        }
-    }
-    false
-}
 
 priv fn sft_point_block(ix: PlanOrder, pt: blood.cfg.Point) -> Option<u64> {
     match pt {
@@ -467,6 +429,7 @@ test "unwind hold keeps spliced inline receiver owners live on non-exiting paths
         let (ne, _) = sft_freeing_drop_counts(chk)
         if ne != 0u64 { bad.push("${name}=ne:${ne}; ") }
         let run = gate_run_body(move p)?
+        // `enum_owner` drops `o` on its exiting `.None` branch; `ne == 0` checks the `.Some` trap.
         if name != "enum_owner" {
             let bd = sft_bir_buf_drops(run)
             if bd != 0u64 { bad.push("${name}=bir_drops:${bd}; ") }
@@ -496,9 +459,11 @@ test "unwind hold keeps spliced inline receiver owners live on non-exiting paths
     let (loop_ne, _) = sft_freeing_drop_counts(check_body_full(move gl, pl.env, pl.callees, Option<u32>.None)?)
     if loop_ne != 0u64 { bad.push("self_loop=ne:${loop_ne}; ") }
 
-    // Mutating the borrowed owner inside a trapping `with_permit` body stays rejected.
-    let pm = compile_probe_expanded("${SFT_UNWIND_HOLD_STD}fn f() { let v = make_vec(); v[0u64].with_permit() { v.push(Sem { n: 2u64 }); assert false } }", ".f")?
-    if pm.verdict == "accepted" { bad.push("mut_inside_trap=accepted; ") }
+    // Direct `UnwindHold` local (no spliced call) keeps the borrow live against a pre-trap write.
+    let pm_raw = compile_probe_expanded("${SFT_UNWIND_HOLD_STD}fn f() { let v = make_vec(); let _s: view Sem = v[0u64]; v.push(Sem { n: 2u64 }); assert false }", ".f")?
+    if pm_raw.verdict != "accepted" { bad.push("mut_raw=verdict:${pm_raw.verdict}; ") }
+    let pm = compile_probe_expanded("${SFT_UNWIND_HOLD_STD}fn f() { let v = make_vec(); let _h: std.rt.UnwindHold<Sem> = std.rt.UnwindHold { held: std.Option.Some { value: v[0u64] } }; v.push(Sem { n: 2u64 }); assert false }", ".f")?
+    if !pm.verdict.contains("live_view") { bad.push("mut_held=verdict:${pm.verdict}; ") }
 
     // Clearing `hold` to `.None` in `defer` releases the borrow before later writes/drops/traps.
     let clear_cases: Vec<(str, str)> = [
@@ -526,16 +491,6 @@ test "unwind hold keeps spliced inline receiver owners live on non-exiting paths
     assert pw.verdict == "accepted"
     let (while_ne, _) = sft_freeing_drop_counts(check_body_full(pw.cfg.clone(), pw.env, pw.callees, Option<u32>.None)?)
     if while_ne != 1u64 { bad.push("while_drops=ne:${while_ne}; ") }
-
-    // `defer { unlock_raw(a); let _ = m }` keeps a `view` of a linear lock read after unlock.
-    let pk = compile_probe_expanded("${SFT_UNWIND_HOLD_STD}fn f() -> u64 { let lk = Lock { n: 1u64 }; let r = lk.with_keep() { 7u64 }; close_lock(move lk); r }", ".f")?
-    if pk.verdict != "accepted" { bad.push("lock_keep=verdict:${pk.verdict}; ") } else {
-        let _ = gate_run_body(move pk)?
-    }
-    let pk_keep = compile_probe_closed_home("${SFT_UNWIND_HOLD_STD}", "Lock.with_keep")?
-    let pk_none = compile_probe_closed_home("${SFT_UNWIND_HOLD_STD}", "Lock.with_nokeep")?
-    if !sft_reads_param0_after_call(pk_keep.cfg) { bad.push("lock_keep=no_read_after_call; ") }
-    if sft_reads_param0_after_call(pk_none.cfg) { bad.push("lock_nokeep=unexpected_read; ") }
 
     std.r#test.assert_msg(bad == "", bad)
 }
