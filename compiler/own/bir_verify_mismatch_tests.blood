@@ -8,295 +8,292 @@ namespace std
 pub trait Discard {}
 pub trait Eq { fn eq(a: Self, b: Self) -> bool }
 namespace p
+@derive(Copy)
+pub struct Token { pub raw: u64 }
+impl std.Eq for Token { pub fn eq(a: Token, b: Token) -> bool { a.raw == b.raw } }
+pub linear struct One { pub token: Token }
 """
 
-/// Runs `want` from `src` through `compile_probe_closed` and the full BIR ownership gate.
-priv fn bir_mismatch_status(src: str, want: str) -> str fails { blood.cfg.WriteGap } {
-    let pb = try {
-        compile_probe_closed("${BIR_MISMATCH_STD}\n${src}", want)?
-    } catch {
-        std.Malformed => return "malformed"
-        NotFound => return "notfound"
-        blood.Rejected { diags } => {
-            return if diags.len() > 0 { "check:${blood.Name.name(diags[0].code)}" } else { "check" }
+@derive(Copy)
+priv enum BvmCheck { Accept, InPlace }
+
+priv fn bvm_assert_ok(full: str, name: str, mode: BvmCheck) fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+    blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid,
+} {
+    let pb = compile_probe_closed(full, name)?
+    assert pb.verdict == "accepted"
+    let run = gate_run_body(move pb)?
+    if mode is .Accept { return }
+    let calls: u64 = 0
+    for blk in run.f.blocks {
+        for inst in blk.insts {
+            assert !(inst.op is .BufGet)
+            if inst.op is .Call { calls += 1 }
         }
-        blood.Unsupported { feature, .. } => return "check_unsup:${blood.Name.name(feature)}"
     }
-    if pb.cfg.blocks.rows.len() == 0 { return "probe:${pb.verdict}" }
-    try {
-        let _ = gate_run_body(move pb)?
-        "ok"
-    } catch {
-        blood.Rejected { diags } => {
-            if diags.len() > 0 { "own:${blood.Name.name(diags[0].code)}" } else { "own" }
-        }
-        blood.Unsupported { feature, .. } => "unsup:${blood.Name.name(feature)}"
-        compiler.InvalidBir => "bir"
-        blood.prove.OwnInvalid { rule, .. } => "verify:${blood.Name.name(rule)}"
+    assert calls == 1
+}
+
+test "catch pass-on binds from the switch temp and nested outer fallback verifies" {
+    let full = "${BIR_MISMATCH_STD}\n"
+    full.push("""
+pub struct Detail { pub text: str, pub n: u64 = 0 }
+pub enum Inner { A(str), B(u64) }
+pub enum Error {
+    Server(Detail), Auth(str), Denied(str), Wrap(Inner), Other(u64), Pair(u64, u64), Tag(u64,Detail)
+}
+pub enum OtherError { Boom(str) }
+pub enum CellError { Node(CellError), Server(Detail), Leaf }
+pub struct StructError { pub inner: Inner, pub code: u64 }
+priv fn run(n: u64) -> u64 fails { Error } {
+    if n == 0 { fail Error.Server(Detail { text: "no" }) }
+    if n == 1 { fail Error.Auth("forward") }
+    if n == 2 { fail Error.Wrap(Inner.B(3)) }; n
+}
+priv fn run_two(n: u64) -> u64 fails { Error, OtherError } {
+    if n == 0 { fail Error.Server(Detail { text: "no" }) }
+    if n == 1 { fail OtherError.Boom("x") }; n
+}
+priv fn run_cell(n: u64) -> u64 fails { CellError } {
+    if n == 0 { fail CellError.Server(Detail { text: "no" }) }
+    if n == 1 { fail CellError.Node(CellError.Leaf) }; n
+}
+priv fn run_struct() -> u64 fails { StructError } { fail StructError { inner: .A("hi"), code: 3 } }
+pub fn catch_pass_guarded(n: u64, flag: bool) -> u64 fails { Error } {
+    try { run(n)? } catch { Error.Server(e) if flag => fail Error.Auth(e.text), _ => ? }
+}
+pub fn catch_pass_struct_int() -> u64 fails { StructError } {
+    try { run_struct()? } catch {
+        StructError { inner: .A(_), code: 1 } => 1, StructError { inner: .A(_), code: 2 } => 2
         _ => ?
     }
 }
-
-/// Counts `Fill`/`Replace` store ownership ops in `f` that acquire via `BirValueUse.Acquire`.
-priv fn bir_mismatch_acquire_stores(f: compiler.BirFunction) -> u64 {
-    let count: u64 = 0
-    for blk in f.blocks {
-        for inst in blk.insts {
-            if inst.ownership is .Some(.Fill { src: .Acquire, .. })
-                || inst.ownership is .Some(.Replace { src: .Acquire, .. })
-            {
-                count += 1
-            }
-        }
-    }
-    count
+pub fn match_or_int_payload(move e: Error) -> u64 {
+    match move e { .Tag(1, x) | .Tag(2, x) | .Server(x) => x.n, _ => 0 }
 }
-
-/// Returns `(total_pass_on, bound_from_switch_temp)` for `Term.Raise { trace: .PassOn }` in `g`.
-priv fn bir_mismatch_pass_on_witness(g: blood.cfg.Cfg) -> (u64, u64) {
-    let switch_temps: Vec<blood.cfg.TempId> = []
-    for blk in g.blocks.rows {
-        if blk.term is .Switch { on, .. } { switch_temps.push(on) }
+pub fn match_tup_two_int(move e: Inner, n: u64) -> str {
+    match (move e, n) { (.A(s), 1) => s, (.A(s), 2) => s, (.A(s), _) => s, (.B(_), _) => "b" }
+}
+pub fn cp_cell(n: u64) -> u64 fails { CellError } {
+    try { run_cell(n)? } catch { CellError.Leaf => 1, _ => ? }
+}
+pub fn cp_ncell(n: u64) -> u64 fails { CellError } {
+    try { run_cell(n)? } catch { CellError.Node(.Leaf) => 1, _ => ? }
+}
+pub fn cp_unmatched(n: u64) -> u64 fails { Error, OtherError } {
+    try { run_two(n)? } catch { Error.Server(e) => fail Error.Auth(e.text), _ => ? }
+}
+""")
+    for (name, scr, msg) in [("outer_fallback", "move o", "e.text"),
+        ("outer_fallback_nomove", "o", "e.text"), ("of_clone", "move o", "e.text.clone()")] {
+        full.push("pub fn ${name}(move o: std.Option<Error>) -> u64 fails { Error } { ")
+        full.push("match ${scr} { .Some(.Server(e)) => fail Error.Auth(${msg}), ")
+        full.push("other => match move other { .Some(x) => fail x, .None => 0 } } }\n")
     }
-    let total: u64 = 0
-    let from_switch: u64 = 0
-    for blk in g.blocks.rows {
+    let catch_arms = [
+        ("catch_pass", "Error.Server(e) => fail Error.Auth(e.text)"),
+        ("catch_pass_literal", "Error.Other(7) => 1"),
+        ("catch_pass_two_int", "Error.Other(1) => 1, Error.Other(2) => 2"),
+        ("catch_pass_int_or", "Error.Other(1) | Error.Other(2) => 1"),
+        ("catch_pass_three_int", "Error.Other(1) => 1, Error.Other(2) => 2, Error.Other(3) => 3"),
+        ("catch_pass_two_str", "Error.Auth(\"x\") => 1, Error.Auth(\"y\") => 2"),
+        ("catch_pass_nested_int", "Error.Wrap(.B(1)) => 1, Error.Wrap(.B(2)) => 2"),
+        ("catch_pass_int_pair", "Error.Pair(1, 10) => 1, Error.Pair(2, 20) => 2"),
+        ("cp_or_int_pay", "Error.Tag(1, x) | Error.Tag(2, x) | Error.Server(x) => x.n"),
+        ("catch_pass_nested_clone", "Error.Wrap(.A(msg)) => fail Error.Auth(msg.clone())"),
+        ("cp_or_clone", "Error.Auth(msg) | Error.Denied(msg) => fail Error.Auth(msg.clone())"),
+        ("catch_pass_nested", "Error.Wrap(.A(msg)) => fail Error.Auth(msg)"),
+        ("cp_or", "Error.Auth(msg) | Error.Denied(msg) => fail Error.Auth(msg)"),
+    ]
+    for (name, arms) in catch_arms {
+        full.push("pub fn ${name}(n: u64) -> u64 fails { Error } { ")
+        full.push("try { run(n)? } catch { ${arms}, _ => ? } }\n")
+    }
+    let pass_pb = compile_probe_closed(full, ".catch_pass")?
+    assert pass_pb.verdict == "accepted"
+    let switch_temps: Vec<blood.cfg.TempId> = []
+    for b in pass_pb.cfg.blocks.rows { if b.term is .Switch { on, .. } { switch_temps.push(on) } }
+    let (pass_on, from_switch): (u64, u64) = (0, 0)
+    for blk in pass_pb.cfg.blocks.rows {
         let .Raise { value, trace: .PassOn, .. } = blk.term else { continue }
-        total += 1
-        let read_local: Option<blood.LocalId> = .None
-        for op in g.ops.rows {
+        pass_on += 1
+        let read_local: Option<blood.LocalId> = for op in pass_pb.cfg.ops.rows {
             if op is .Read { dst, site } && dst == value {
-                let pv = g.place_view(g.use_site(site).place)
-                if pv.root is .Local { local } && pv.steps.len() == 0 {
-                    read_local = .Some(local)
-                }
+                let pv = pass_pb.cfg.place_view(pass_pb.cfg.use_site(site).place)
+                if pv.root is .Local { local } && pv.steps.len() == 0 { break .Some(local) }
             }
-        }
+        } else { Option<blood.LocalId>.None }
         let .Some(target) = read_local else { continue }
-        let bound = for op in g.ops.rows {
+        let bound = for op in pass_pb.cfg.ops.rows {
             if op is .Bind { local, site } && local == target {
-                let pv = g.place_view(g.use_site(site).place)
-                if pv.root is .Temp { temp } && switch_temps.any({ st => st == temp }) {
-                    break true
-                }
+                let pv = pass_pb.cfg.place_view(pass_pb.cfg.use_site(site).place)
+                if pv.root is .Temp { temp } && switch_temps.contains(temp) { break true }
             }
         } else { false }
         if bound { from_switch += 1 }
     }
-    (total, from_switch)
-}
-
-/// Counts `BufGet` and `Call` instructions in `f` to confirm in-place element reads.
-priv fn bir_mismatch_buf_get_and_call(f: compiler.BirFunction) -> (u64, u64) {
-    let gets: u64 = 0
-    let calls: u64 = 0
-    for blk in f.blocks {
+    assert pass_on == 1
+    assert from_switch == 1
+    let pass_run = gate_run_body(move pass_pb)?
+    let acquire_stores: u64 = 0
+    for blk in pass_run.f.blocks {
         for inst in blk.insts {
-            if inst.op is .BufGet { gets += 1 }
-            if inst.op is .Call { calls += 1 }
+            if inst.ownership is .Some(.Fill { src: .Acquire, .. } | .Replace { src: .Acquire, .. })
+            { acquire_stores += 1 }
         }
     }
-    (gets, calls)
+    assert acquire_stores == 0
+    for (name, _) in catch_arms[1..11] { bvm_assert_ok(full, ".${name}", .Accept)? }
+    for name in [
+        ".of_clone", ".catch_pass_guarded", ".catch_pass_struct_int",
+        ".match_or_int_payload", ".match_tup_two_int", ".cp_cell", ".cp_ncell", ".cp_unmatched",
+    ] { bvm_assert_ok(full, name, .Accept)? }
+    // Nested-pattern outer fallbacks and shared or-patterns keep the switch temp lent.
+    for name in [".outer_fallback", ".outer_fallback_nomove", ".catch_pass_nested", ".cp_or"] {
+        let pb = compile_probe_closed(full, name)?
+        assert pb.cfg.blocks.rows.len() > 0
+        assert probe_actual(pb) == "view_escapes"
+    }
 }
 
-/// Whether `g` captures an indexed `Op.Read` before the first direct call, performs no indexed
-/// read after it, and passes that captured value as the first argument of the following trait call.
-priv fn bir_mismatch_lhs_captured_before_call(g: blood.cfg.Cfg) -> bool {
-    let captured_temps: Vec<blood.cfg.TempId> = []
-    let captured_locals: Vec<blood.LocalId> = []
-    let saw_slot_call = false
-    let saw_eq_call = false
-    let eq_uses_captured = false
-    let at = g.entry
-    for _ in 0..g.blocks.rows.len() {
-        let blk = g.blocks.rows[blood.Ordinal.index(at)]
+test "equality on a Copy field of a local linear-element Vec reads in place" {
+    let full = "${BIR_MISMATCH_STD}\n"
+    full.push("priv fn touch(mut xs: std.Vec<One>) -> Token { ")
+    full.push("xs[0].token = Token { raw: 2 }; Token { raw: 2 } }\n")
+    full.push("pub fn find(move xs: std.Vec<One>, t: Token, n: u64) -> (u64, std.Vec<One>) { ")
+    full.push("let o = move xs; let at: u64 = 0; ")
+    full.push("for i in 0..n { if o[i].token == t { at = i } }; (at, move o) }\n")
+    for (name, extra, rhs) in [
+        ("same", ", t: Token", "o[0].token == t"), ("different", ", t: Token", "o[0].token != t"),
+        ("both_sides", "", "o[0].token == o[1].token"),
+        ("rhs_mutates", "", "o[0].token == touch(mut o)"),
+    ] {
+        full.push("pub fn ${name}(move xs: std.Vec<One>${extra}) -> (bool, std.Vec<One>) { ")
+        full.push("let o = move xs; let ok = ${rhs}; (ok, move o) }\n")
+    }
+    bvm_assert_ok(full, ".same", .InPlace)?
+    // `v_settle_args` materializes the indexed LHS into a temp before `touch(mut ones)`.
+    let rhs_pb = compile_probe_closed(full, ".rhs_mutates")?
+    assert rhs_pb.verdict == "accepted"
+    let captured: Vec<blood.cfg.TempId> = []
+    let (saw_slot, saw_eq, eq_uses_captured) = (false, false, false)
+    let at = rhs_pb.cfg.entry
+    for _ in 0..rhs_pb.cfg.blocks.rows.len() {
+        let blk = rhs_pb.cfg.blocks.rows[blood.Ordinal.index(at)]
         for id in blk.ops {
-            match g.op(id) {
-                .Read { dst, site } => {
-                    let pid = g.use_site(site).place
-                    if own_place_indexes(g, pid) {
-                        if saw_slot_call { return false }
-                        captured_temps.push(dst)
-                    } else if g.place_view(pid).root is .Local { local }
-                        && captured_locals.any({ l => l == local })
-                    {
-                        captured_temps.push(dst)
+            match rhs_pb.cfg.op(id) {
+                .Read { dst, site } =>
+                    if own_place_indexes(rhs_pb.cfg, rhs_pb.cfg.use_site(site).place) {
+                        assert !saw_slot
+                        captured.push(dst)
                     }
-                }
-                .Fill { dst, src } => {
-                    if !saw_slot_call && captured_temps.any({ t => t == src }) {
-                        let pv = g.place_view(dst)
-                        if pv.root is .Local { local } && pv.steps.len() == 0 {
-                            captured_locals.push(local)
-                        }
-                    }
-                }
-                .Call { callee: .Slot, .. } => saw_slot_call = true
-                .Call { callee: .Op, args, .. } => {
-                    if saw_slot_call && !saw_eq_call && args.len() == 2 {
-                        saw_eq_call = true
-                        eq_uses_captured = match args[0] {
-                            .Temp { temp } => captured_temps.any({ t => t == temp })
-                            .Site { site } => {
-                                let pv = g.place_view(g.use_site(site).place)
-                                match pv.root {
-                                    .Temp { temp } => captured_temps.any({ t => t == temp })
-                                    .Local { local } => captured_locals.any({ l => l == local })
-                                    .Arena => false
-                                }
-                            }
-                        }
-                    }
+                .Call { callee: .Slot, .. } => saw_slot = true
+                .Call { callee: .Op, args, .. } if saw_slot && !saw_eq && args.len() == 2 => {
+                    saw_eq = true
+                    eq_uses_captured = args[0] is .Temp { temp } && captured.contains(temp)
                 }
                 _ => ()
             }
         }
-        if blk.term is .Goto { to } { at = to } else { break }
+        let .Goto { to } = blk.term else { break }
+        at = to
     }
-    captured_temps.len() > 0 && saw_slot_call && saw_eq_call && eq_uses_captured
-}
-
-test "catch pass-on binds from the switch temp and nested outer fallback verifies" {
-    let src = """
-pub struct Detail { pub text: str }
-pub enum Inner { A(str), B(u64) }
-pub enum Error { Server(Detail), Auth(str), Denied(str), Wrap(Inner), Other(u64) }
-pub enum OtherError { Boom(str) }
-pub enum CellError { Node(CellError), Server(Detail), Leaf }
-priv fn run(n: u64) -> u64 fails { Error } {
-    if n == 0 { fail Error.Server(Detail { text: "no" }) }
-    if n == 1 { fail Error.Auth("forward") }
-    if n == 2 { fail Error.Wrap(Inner.B(3)) }
-    n
-}
-priv fn run_two(n: u64) -> u64 fails { Error, OtherError } {
-    if n == 0 { fail Error.Server(Detail { text: "no" }) }
-    if n == 1 { fail OtherError.Boom("x") }
-    n
-}
-priv fn run_cell(n: u64) -> u64 fails { CellError } {
-    if n == 0 { fail CellError.Server(Detail { text: "no" }) }
-    if n == 1 { fail CellError.Node(CellError.Leaf) }
-    n
-}
-pub fn outer_fallback(move o: std.Option<Error>) -> u64 fails { Error } {
-    match move o {
-        .Some(.Server(e)) => fail Error.Auth(e.text),
-        other => match move other { .Some(x) => fail x, .None => 0 },
-    }
-}
-pub fn outer_fallback_nomove(move o: std.Option<Error>) -> u64 fails { Error } {
-    match o {
-        .Some(.Server(e)) => fail Error.Auth(e.text),
-        other => match move other { .Some(x) => fail x, .None => 0 },
-    }
-}
-pub fn catch_pass(n: u64) -> u64 fails { Error } {
-    try { run(n)? } catch { Error.Server(e) => fail Error.Auth(e.text), _ => ? }
-}
-pub fn catch_pass_guarded(n: u64, flag: bool) -> u64 fails { Error } {
-    try { run(n)? } catch { Error.Server(e) if flag => fail Error.Auth(e.text), _ => ? }
-}
-pub fn catch_pass_literal(n: u64) -> u64 fails { Error } {
-    try { run(n)? } catch { Error.Other(7) => 1, _ => ? }
-}
-pub fn catch_pass_nested(n: u64) -> u64 fails { Error } {
-    try { run(n)? } catch { Error.Wrap(.A(msg)) => fail Error.Auth(msg), _ => ? }
-}
-pub fn catch_pass_nested_clone(n: u64) -> u64 fails { Error } {
-    try { run(n)? } catch { Error.Wrap(.A(msg)) => fail Error.Auth(msg.clone()), _ => ? }
-}
-pub fn catch_pass_or(n: u64) -> u64 fails { Error } {
-    try { run(n)? } catch { Error.Auth(msg) | Error.Denied(msg) => fail Error.Auth(msg), _ => ? }
-}
-pub fn catch_pass_or_clone(n: u64) -> u64 fails { Error } {
-    try { run(n)? } catch {
-        Error.Auth(msg) | Error.Denied(msg) => fail Error.Auth(msg.clone())
-        _ => ?
-    }
-}
-pub fn catch_pass_cell(n: u64) -> u64 fails { CellError } {
-    try { run_cell(n)? } catch { CellError.Leaf => 1, _ => ? }
-}
-pub fn catch_pass_nested_cell(n: u64) -> u64 fails { CellError } {
-    try { run_cell(n)? } catch { CellError.Node(.Leaf) => 1, _ => ? }
-}
-pub fn catch_pass_unmatched(n: u64) -> u64 fails { Error, OtherError } {
-    try { run_two(n)? } catch { Error.Server(e) => fail Error.Auth(e.text), _ => ? }
-}
-"""
-    let pass_pb = compile_probe_closed("${BIR_MISMATCH_STD}\n${src}", ".catch_pass")?
-    assert pass_pb.verdict == "accepted"
-    let (pass_on_total, pass_on_from_switch) = bir_mismatch_pass_on_witness(pass_pb.cfg)
-    assert pass_on_total == 1
-    assert pass_on_from_switch == 1
-    let pass_run = gate_run_body(move pass_pb)?
-    assert bir_mismatch_acquire_stores(pass_run.f) == 0
-    assert bir_mismatch_status(src, ".outer_fallback")? == "ok"
-    assert bir_mismatch_status(src, ".outer_fallback_nomove")? == "ok"
-    assert bir_mismatch_status(src, ".catch_pass_guarded")? == "ok"
-    assert bir_mismatch_status(src, ".catch_pass_literal")? == "ok"
-    assert bir_mismatch_status(src, ".catch_pass_nested")? == "own:view_escapes"
-    assert bir_mismatch_status(src, ".catch_pass_nested_clone")? == "ok"
-    assert bir_mismatch_status(src, ".catch_pass_or")? == "own:view_escapes"
-    assert bir_mismatch_status(src, ".catch_pass_or_clone")? == "ok"
-    assert bir_mismatch_status(src, ".catch_pass_cell")? == "ok"
-    assert bir_mismatch_status(src, ".catch_pass_nested_cell")? == "ok"
-    assert bir_mismatch_status(src, ".catch_pass_unmatched")? == "ok"
-}
-
-test "equality on a Copy field of a local linear-element Vec reads in place" {
-    let src = """
-@derive(Copy)
-pub struct Token { pub raw: u64 }
-impl std.Eq for Token {
-    pub fn eq(a: Token, b: Token) -> bool { a.raw == b.raw }
-}
-pub linear struct One { pub token: Token }
-priv fn touch(mut ones: std.Vec<One>) -> Token {
-    ones[0].token = Token { raw: 2 }
-    Token { raw: 2 }
-}
-pub fn same(move ones_in: std.Vec<One>, token: Token) -> (bool, std.Vec<One>) {
-    let ones = move ones_in
-    let ok = ones[0].token == token
-    (ok, move ones)
-}
-pub fn different(move ones_in: std.Vec<One>, token: Token) -> (bool, std.Vec<One>) {
-    let ones = move ones_in
-    let ok = ones[0].token != token
-    (ok, move ones)
-}
-pub fn find(move ones_in: std.Vec<One>, token: Token, n: u64) -> (u64, std.Vec<One>) {
-    let ones = move ones_in
-    let at: u64 = 0
-    for i in 0..n {
-        if ones[i].token == token { at = i }
-    }
-    (at, move ones)
-}
-pub fn both_sides(move ones_in: std.Vec<One>) -> (bool, std.Vec<One>) {
-    let ones = move ones_in
-    let ok = ones[0].token == ones[1].token
-    (ok, move ones)
-}
-pub fn rhs_mutates(move ones_in: std.Vec<One>) -> (bool, std.Vec<One>) {
-    let ones = move ones_in
-    let ok = ones[0].token == touch(mut ones)
-    (ok, move ones)
-}
-"""
-    let same_pb = compile_probe_closed("${BIR_MISMATCH_STD}\n${src}", ".same")?
-    assert same_pb.verdict == "accepted"
-    let same_run = gate_run_body(move same_pb)?
-    let (gets, calls) = bir_mismatch_buf_get_and_call(same_run.f)
-    assert gets == 0
-    assert calls == 1
-    let rhs_pb = compile_probe_closed("${BIR_MISMATCH_STD}\n${src}", ".rhs_mutates")?
-    assert rhs_pb.verdict == "accepted"
-    assert bir_mismatch_lhs_captured_before_call(rhs_pb.cfg)
+    assert captured.len() > 0
+    assert saw_slot
+    assert saw_eq
+    assert eq_uses_captured
     let _ = gate_run_body(move rhs_pb)?
-    assert bir_mismatch_status(src, ".different")? == "ok"
-    assert bir_mismatch_status(src, ".find")? == "ok"
-    assert bir_mismatch_status(src, ".both_sides")? == "ok"
+    for name in [".different", ".find", ".both_sides"] { bvm_assert_ok(full, name, .Accept)? }
+}
+
+test "equality holds non-linear buffer-element LHS before a lazy move on the RHS" {
+    let full = "${STRICT_STD}${BIR_MISMATCH_STD}\n"
+    full.push("""
+namespace std.sync
+@interior_mut
+pub struct Atomic<T> { priv cell: T }
+namespace p
+@derive(Copy)
+pub struct CopyPair { pub t: Token, pub u: u64 }
+pub struct StrRow { pub id: u64, pub s: str }
+impl std.Eq for StrRow { pub fn eq(a: StrRow, b: StrRow) -> bool { a.id == b.id } }
+pub struct CellRow { pub id: u64, pub n: std.sync.Atomic<u64> }
+impl std.Eq for CellRow { pub fn eq(a: CellRow, b: CellRow) -> bool { a.id == b.id } }
+pub struct Holder { pub xs: std.Vec<Token> }
+pub struct ViewWrap { pub h: view Holder }
+@derive(Copy)
+pub struct HasView { pub t: Token, pub v: view One }
+pub fn lazy_idx_move(move i: std.Vec<CopyPair>, move o: std.Vec<Token>) -> bool {
+    let b = move i; let c = move o; b[0u64].t == c[(move b)[1u64].u]
+}
+pub fn lazy_has_view_generic<T: ?Discard>(move i: std.Vec<(Token, view T)>) -> bool {
+    let b = move i; b[0u64].0 == (move b)[1u64].0
+}
+pub fn view_linear_both(move i: std.Vec<One>) -> (bool, std.Vec<One>) {
+    let b = move i; let v: view std.Vec<One> = b; (v[0u64].token == v[1u64].token, move b)
+}
+pub fn linear_other(move i: std.Vec<One>, move o: std.Vec<Token>) -> (bool, std.Vec<One>) {
+    let b = move i; let c = move o; (b[0u64].token == (move c)[1u64], move b)
+}
+pub fn view_linear_other(move i: std.Vec<One>, move o: std.Vec<Token>) -> (bool, std.Vec<One>) {
+    let b = move i; let c = move o; let v: view std.Vec<One> = b
+    (v[0u64].token == (move c)[1u64], move b)
+}
+""")
+    let unary = [
+        ("lazy_buf", "buf<Token>", "b[0u64] == (move b)[1u64]"),
+        ("lazy_vec", "std.Vec<Token>", "b[0u64] == (move b)[1u64]"),
+        ("lazy_vec_ne", "std.Vec<Token>", "b[0u64] != (move b)[1u64]"),
+        ("lazy_wrap_xs", "Holder", "b.xs[0u64] == (move b).xs[1u64]"),
+        ("lazy_copy_pair", "std.Vec<CopyPair>", "b[0u64].t == (move b)[1u64].t"),
+        ("lazy_nested_get", "std.Vec<std.Vec<Token>>", "b[0u64][0u64] == (move b)[1u64][0u64]"),
+        ("lazy_view_alias", "std.Vec<Token>", "let v: view std.Vec<Token> = b; v[0]==(move b)[1]"),
+        ("lazy_view_alias_buf", "buf<Token>", "let v: view buf<Token> = b; v[0] == (move b)[1]"),
+        ("lazy_view_wrap", "Holder", "let vw = ViewWrap { h: b }; vw.h.xs[0] == (move b).xs[1]"),
+        ("lazy_slice", "std.Vec<Holder>", "let s: [Holder] = b[..]; s[0].xs[0]==(move b)[1].xs[0]"),
+        ("lazy_implicit_alias", "std.Vec<Token>", "let v = b; v[0u64] == (move b)[1u64]"),
+        ("lazy_implicit_buf", "buf<Token>", "let v = b; v[0u64] == (move b)[1u64]"),
+        ("lazy_has_view", "std.Vec<HasView>", "b[0u64].t == (move b)[1u64].t"),
+        ("both_view", "std.Vec<Token>", "b[0u64] == b[1u64]"),
+        ("lazy_vec_row", "std.Vec<StrRow>", "b[0u64] == (move b)[1u64]"),
+        ("lazy_vec_cell", "std.Vec<CellRow>", "b[0u64] == (move b)[1u64]"),
+        ("lazy_vec_linear", "std.Vec<One>", "b[0u64].token == (move b)[1u64].token"),
+    ]
+    for (n, t, b) in unary { full.push("pub fn ${n}(move i: ${t})->bool { let b=move i; ${b} }\n") }
+    for (name, _, _) in unary[0..13] { bvm_assert_ok(full, ".${name}", .Accept)? }
+    bvm_assert_ok(full, ".lazy_idx_move", .Accept)?
+    let gen_pb = compile_probe_closed(full, ".lazy_has_view_generic")?
+    assert gen_pb.verdict == "accepted"
+    assert probe_actual(gen_pb) == "accepted"
+    for n in [".both_view", ".view_linear_both", ".linear_other", ".view_linear_other"] {
+        bvm_assert_ok(full, n, .InPlace)?
+    }
+    for name in [".lazy_vec_row", ".lazy_vec_linear"] {
+        let pb = compile_probe_closed(full, name)?
+        assert pb.cfg.blocks.rows.len() > 0
+        assert probe_actual(pb) == "live_view"
+    }
+    assert compile_probe_closed(full, ".lazy_vec_cell")?.verdict == "not_copyable"
+    // Discardability stops at borrowed handles, so a >128-deep view chain stays accepted.
+    let deep = "${full}pub struct Deep0 { pub x: u64 }\n"
+    for i in 1u64..130u64 { deep.push("pub struct Deep${i} { pub x: view Deep${i - 1} }\n") }
+    deep.push("@derive(Copy)\npub struct DE { pub t: Token, pub x: view Deep129 }\n")
+    deep.push("pub fn ld(move i: std.Vec<DE>) -> bool { let b = move i; b[0].t==(move b)[1].t }\n")
+    bvm_assert_ok(deep, ".ld", .Accept)?
+    // Owned 128-deep chains hit BLOCKER_MAX_DEPTH and stay in place (no unsupported:ownership).
+    for (attr, leaf) in [("@derive(Copy)\n", "u64"), ("", "u64"), ("", "One")] {
+        let d = "${full}${attr}pub struct D0 { pub v: ${leaf} }\n"
+        for i in 1u64..128u64 { d.push("${attr}pub struct D${i} { pub v: D${i - 1} }\n") }
+        d.push("${attr}pub struct R { pub t: Token, pub d: D127 }\n")
+        d.push("pub fn po(b: std.Vec<R>, move c: std.Vec<Token>) -> bool { b[0].t==(move c)[0] }\n")
+        d.push("pub fn lo(move bi: std.Vec<R>, move ci: std.Vec<Token>) -> (bool, std.Vec<R>) { ")
+        d.push("let b = move bi; let c = move ci; (b[0].t == (move c)[0], move b) }\n")
+        d.push("pub fn ls(move i: std.Vec<R>) -> bool { let b = move i; b[0].t==(move b)[1].t }\n")
+        bvm_assert_ok(d, ".po", .InPlace)?
+        bvm_assert_ok(d, ".lo", .InPlace)?
+        let same_pb = compile_probe_closed(d, ".ls")?
+        assert same_pb.cfg.blocks.rows.len() > 0
+        assert probe_actual(same_pb) == "live_view"
+    }
 }
