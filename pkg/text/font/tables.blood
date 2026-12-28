@@ -208,11 +208,11 @@ priv fn cmap_priority(pid: u16, eid: u16) -> u8 {
         5
     } else if pid == 0 && eid == 3 {
         4
-    } else if pid == 0 && eid == 0 {
+    } else if pid == 0 && (eid == 0 || eid == 1 || eid == 2) {
         3
-    } else if pid == 1 && eid == 0 {
-        2
     } else if pid == 3 && eid == 0 {
+        2
+    } else if pid == 1 && eid == 0 {
         1
     } else {
         0
@@ -299,7 +299,8 @@ priv fn parse_cmap_fmt4(
         }
         let ro_addr = range_off + bi
         let ro = std.bytes.load_u16_be(bytes, ro_addr)
-        if ro != 0 {
+        let is_sentinel = si + 1 == n_segs && sc == 0xFFFF && ec == 0xFFFF
+        if ro != 0 && !is_sentinel {
             if (ro & 1) != 0 {
                 return .None
             }
@@ -374,7 +375,7 @@ priv fn parse_cmap_fmt12(
         let go = groups + gi * 12
         let sc = std.bytes.load_u32_be(bytes, go)
         let ec = std.bytes.load_u32_be(bytes, go + 4)
-        if sc > ec {
+        if sc > ec || ec > 0x10_FFFF {
             return .None
         }
         if gi > 0 && sc <= prev_end {
@@ -384,6 +385,14 @@ priv fn parse_cmap_fmt12(
         gi += 1
     }
     .Some(.Format12 { groups_off: groups.to_u32(), group_count: num_groups.to_u32() })
+}
+
+/// True when `cp` carries the Unicode `Variation_Selector` property (FVS1-FVS4, VS1-VS256).
+priv fn is_variation_selector(cp: u32) -> bool {
+    (cp >= 0x180B && cp <= 0x180D)
+        || cp == 0x180F
+        || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xE0100 && cp <= 0xE01EF)
 }
 
 priv fn validate_uvs_default(bytes: [u8], ranges_off: u64, n: u64) -> bool {
@@ -476,7 +485,7 @@ priv fn parse_cmap_fmt14(
     while i < num_rec {
         let rec = sub_off + 10 + i * 11
         let vs = std.bytes.load_u24_be(bytes, rec)
-        if i > 0 && vs <= prev_vs {
+        if !is_variation_selector(vs) || (i > 0 && vs <= prev_vs) {
             return .None
         }
         prev_vs = vs
@@ -715,7 +724,7 @@ priv fn cmap_fmt4_lookup(
         c16.wrapping_add(delta).to_u32()
     } else {
         let entry = ro_addr + ro.to_u64() + (c16 - sc).to_u64() * 2
-        if entry + 2 > sub_end.to_u64() {
+        if (ro & 1) != 0 || entry + 2 > sub_end.to_u64() {
             return 0
         }
         let g = std.bytes.load_u16_be(bytes, entry)
@@ -893,7 +902,7 @@ pub fn Face.glyph_id(
     }
     match variation_selector {
         .Some(vs) => {
-            if !is_unicode_scalar(vs) {
+            if !is_variation_selector(vs) {
                 return .None
             }
             cmap_lookup_uvs(face, scalar, vs)
@@ -992,7 +1001,8 @@ priv fn parse_kern(
     }
 }
 
-/// Returns the horizontal kerning adjustment in font design units for `left` and `right`.
+/// Returns the horizontal kerning adjustment in font design units for `left` and `right`, or `0`
+/// when either glyph is out of range.
 ///
 /// Applies horizontal, non-minimum, non-cross-stream `kern` version 0 (subtable version 0,
 /// format 0) subtables in order (up to 64), honoring additive and override subtables and saturating
@@ -1000,7 +1010,8 @@ priv fn parse_kern(
 pub fn Face.kern_advance(face: Face, left: GlyphId, right: GlyphId) -> i16 {
     let l = left.to_u32()
     let r = right.to_u32()
-    if l > 0xFFFF || r > 0xFFFF {
+    let glyph_count = face.data.glyph_count.to_u32()
+    if l >= glyph_count || r >= glyph_count {
         return 0
     }
     let .Some(kt) = face.data.kern else {
@@ -1129,8 +1140,9 @@ priv fn hmtx_raw_lsb(face: Face, gid: u16) -> i16 {
 
 /// Returns the advance width of `glyph` in font design units, or `0` when out of range.
 ///
-/// Follows `USE_MY_METRICS` links on TrueType compound glyphs; on a cycle, returns `glyph`'s own
-/// `hmtx` advance width rather than an intermediate component's.
+/// Follows `USE_MY_METRICS` links on TrueType compound glyphs; on a cycle, or when
+/// `MAX_COMPOUND_DEPTH` or `MAX_COMPOUND_COMPONENTS` is reached before a terminal glyph, returns
+/// `glyph`'s own `hmtx` advance width rather than an intermediate component's.
 pub fn Face.advance_width(face: Face, glyph: GlyphId) -> u16 {
     let raw = glyph.to_u32()
     if raw >= face.data.glyph_count.to_u32() {
@@ -1142,8 +1154,9 @@ pub fn Face.advance_width(face: Face, glyph: GlyphId) -> u16 {
 
 /// Returns the left side bearing of `glyph` in font design units, or `0` when out of range.
 ///
-/// Follows `USE_MY_METRICS` links on TrueType compound glyphs; on a cycle, returns `glyph`'s own
-/// `hmtx` left side bearing rather than an intermediate component's.
+/// Follows `USE_MY_METRICS` links on TrueType compound glyphs; on a cycle, or when
+/// `MAX_COMPOUND_DEPTH` or `MAX_COMPOUND_COMPONENTS` is reached before a terminal glyph, returns
+/// `glyph`'s own `hmtx` left side bearing rather than an intermediate component's.
 pub fn Face.left_side_bearing(face: Face, glyph: GlyphId) -> i16 {
     let raw = glyph.to_u32()
     if raw >= face.data.glyph_count.to_u32() {

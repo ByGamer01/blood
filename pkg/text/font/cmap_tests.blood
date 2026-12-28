@@ -471,8 +471,8 @@ test "looks up cmap formats 0 4 6 12 priority and invalid scalars" {
     assert face12.glyph_id(0x41) is .None
     assert face12.glyph_id(0xD800) is .None
     assert face12.glyph_id(0x11_0000) is .None
-    let masks: [u32; 7] = [0x7F, 0x7E, 0x7C, 0x78, 0x70, 0x60, 0x40]
-    let wants: [u16; 7] = [1, 2, 3, 4, 5, 6, 7]
+    let masks: [u32; 7] = [0x7F, 0x7E, 0x7C, 0x78, 0x70, 0x60, 0x20]
+    let wants: [u16; 7] = [1, 2, 3, 4, 5, 7, 6]
     let pi: u64 = 0
     while pi < masks.len() {
         let rawp = font_with_cmap(priority_cmap(masks[pi]))
@@ -794,4 +794,80 @@ test "rejects cmap header-overlapping offsets and retains uvs only with unicode 
     let .Ok(mac_face) = (try Face.from_bytes(mac_raw.view_of())) else { assert false; return () }
     assert mac_face.glyph_id(0x41) == .Some(GlyphId.from_u16(2))
     assert mac_face.glyph_id(0x41, .Some(0xFE00)) is .None
+}
+
+test "accepts unicode 0.1/0.2, prefers symbol over macroman, ignores sentinel ro and bad fmt12/14" {
+    // Unicode platform (0, 1) and (0, 2) format 4 subtables are selected as Unicode base cmaps.
+    for eid in [1u16, 2u16] {
+        let f4 = make_fmt4_sub([0x41, 0xFFFF], [0x41, 0xFFFF], [(-61i16).to_u16(), 1], [0, 0], [])
+        let raw = font_with_cmap(make_cmap_one(0, eid, f4))
+        let assert .Ok(face) = try Face.from_bytes(raw.view_of())
+        assert face.glyph_id(0x41) == .Some(GlyphId.from_u16(4))
+        assert face.glyph_id(0x42) is .None
+    }
+
+    // Windows Symbol (3, 0) outranks MacRoman (1, 0) for both PUA and U+00xx lookups.
+    let sm_recs: Vec<(u16, u16, Vec<u8>)> = []
+    sm_recs.push((1, 0, make_fmt0_sub([0x9F], [2])))
+    let sym_delta = (5u16).wrapping_sub(0xF0FC)
+    let sym_f4 = make_fmt4_sub([0xF0FC, 0xFFFF], [0xF0FC, 0xFFFF], [sym_delta, 1], [0, 0], [])
+    sm_recs.push((3, 0, move sym_f4))
+    let sm_raw = font_with_cmap(cmap_records(sm_recs))
+    let assert .Ok(sm_face) = try Face.from_bytes(sm_raw.view_of())
+    assert sm_face.glyph_id(0xF0FC) == .Some(GlyphId.from_u16(5))
+    assert sm_face.glyph_id(0x00FC) == .Some(GlyphId.from_u16(5))
+
+    // Format 4 ignores a stray (out-of-bounds or odd) idRangeOffset on the final 0xFFFF sentinel.
+    for bad_ro in [200u16, 1u16] {
+        let f4s = make_fmt4_sub(
+            [0x0627, 0xFFFF],
+            [0x0627, 0xFFFF],
+            [(3u16).wrapping_sub(0x0627), 0],
+            [0, bad_ro],
+            [7],
+        )
+        let raws = font_with_cmap(make_cmap_one(0, 3, f4s))
+        let assert .Ok(faces) = try Face.from_bytes(raws.view_of())
+        assert faces.glyph_id(0x0627) == .Some(GlyphId.from_u16(3))
+        assert faces.glyph_id(0xFFFF) is .None
+    }
+
+    // Format 12 rejects groups ending above U+10FFFF.
+    let bad12 = font_with_cmap(make_cmap_one(3, 10, make_fmt12_sub([(0x10_FFFE, 0x11_0000, 1)])))
+    let assert .Err(e12) = try Face.from_bytes(bad12.view_of())
+    assert e12.kind == .InvalidTable
+
+    // Format 14 rejects invalid variation selectors (0x110000 and 0x0042) so a later valid
+    // candidate is selected instead.
+    let bad_hi = make_fmt14_shared_valid()
+    bad_hi[21] = 0x11
+    bad_hi[22] = 0x00
+    bad_hi[23] = 0x00
+    let bad_lo = make_fmt14_shared_valid()
+    bad_lo[10] = 0x00
+    bad_lo[11] = 0x00
+    bad_lo[12] = 0x42
+    let good14 = make_fmt14_shared_valid()
+    good14.put_u16_be(39, 6)
+    let u_recs: Vec<(u16, u16, Vec<u8>)> = []
+    u_recs.push((3, 1, make_fmt6_sub(0x41, [1])))
+    u_recs.push((0, 5, move bad_hi))
+    u_recs.push((0, 5, move bad_lo))
+    u_recs.push((0, 5, move good14))
+    let u_raw = font_with_cmap(cmap_records(u_recs))
+    let assert .Ok(u_face) = try Face.from_bytes(u_raw.view_of())
+    assert u_face.glyph_id(0x41, .Some(0xFE00)) == .Some(GlyphId.from_u16(6))
+    assert u_face.glyph_id(0x41, .Some(0x0042)) is .None
+
+    // Mongolian FVS4 (U+180F) and VS256 (U+E01EF) remain accepted as valid variation selectors.
+    let fvs = make_fmt14_shared_valid()
+    fvs[10] = 0x00; fvs[11] = 0x18; fvs[12] = 0x0F
+    fvs[21] = 0x0E; fvs[22] = 0x01; fvs[23] = 0xEF
+    let f_recs: Vec<(u16, u16, Vec<u8>)> = []
+    f_recs.push((3, 1, make_fmt6_sub(0x41, [1])))
+    f_recs.push((0, 5, move fvs))
+    let f_raw = font_with_cmap(cmap_records(f_recs))
+    let assert .Ok(f_face) = try Face.from_bytes(f_raw.view_of())
+    assert f_face.glyph_id(0x41, .Some(0x180F)) == .Some(GlyphId.from_u16(3))
+    assert f_face.glyph_id(0x41, .Some(0xE01EF)) == .Some(GlyphId.from_u16(3))
 }

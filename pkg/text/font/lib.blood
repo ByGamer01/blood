@@ -380,17 +380,17 @@ pub struct Face.Metrics {
     /// Extra line spacing between lines: taken from `OS/2` when `OS/2` version 4 or newer sets
     /// `USE_TYPO_METRICS`, and from `hhea` otherwise.
     pub line_gap: i32,
-    /// Capital height.
+    /// Capital height from `OS/2` (0 when `OS/2` is absent or older than version 2).
     pub cap_height: i32,
-    /// Lowercase x-height.
+    /// Lowercase x-height from `OS/2` (0 when `OS/2` is absent or older than version 2).
     pub x_height: i32,
-    /// Underline position below the baseline.
+    /// Underline position below the baseline from `post` (0 when `post` is absent).
     pub underline_offset: i32,
-    /// Underline stroke thickness.
+    /// Underline stroke thickness from `post` (0 when `post` is absent).
     pub underline_thickness: i32,
-    /// Strikeout position above the baseline.
+    /// Strikeout position above the baseline from `OS/2` (0 when `OS/2` is absent).
     pub strikeout_offset: i32,
-    /// Strikeout stroke thickness.
+    /// Strikeout stroke thickness from `OS/2` (0 when `OS/2` is absent).
     pub strikeout_thickness: i32,
 }
 

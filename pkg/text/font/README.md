@@ -19,9 +19,9 @@ if face.glyph_id(0x41) is .Some(gid) {
 
 `sink` implements `text.font.OutlineSink`; coordinates are unscaled font design units (Y-up).
 
-`text.font.Store` owns validated font byte buffers and parsed face metadata keyed by `FaceId`, sharing
-one buffer across faces loaded from a collection and lending zero-copy `Face` views in O(1) without
-re-parsing. `Face.with_coordinates` and `Face.coordinates` are reserved for variable fonts;
+`text.font.Store` owns validated font byte buffers and parsed face metadata keyed by `FaceId`,
+sharing one buffer across faces loaded from a collection and lending zero-copy `Face` views in O(1)
+without re-parsing. `Face.with_coordinates` and `Face.coordinates` are reserved for variable fonts;
 currently non-empty variation coordinates are rejected with `Error.Kind.UnsupportedVariation`.
 
 ## Supported tables
@@ -30,12 +30,15 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `maxp`: glyph count (version 1.0 for TrueType, 0.5 for CFF/CFF2, either for `hvgl` or
   bitmap-only faces).
 - `hhea`, `hmtx`: version 1.0 horizontal metrics, advance widths and left side bearings (following
-  `USE_MY_METRICS` on compound glyphs and returning the queried glyph's own entry on a cycle).
+  `USE_MY_METRICS` on compound glyphs and returning the queried glyph's own entry on a cycle or
+  when the compound depth or component limit is reached before a terminal glyph).
 - `loca`, `glyf`: TrueType simple and compound glyph bounds and unscaled outlines. Compound records
   reject conflicting transform flags, point matching on the first component, and truncated
   `WE_HAVE_INSTRUCTIONS` blocks.
-- `cmap`: version 0, formats 0, 4, 6, 12 and 14 (Unicode variation sequences), including MacRoman
-  `(1, 0)` and Windows Symbol `(3, 0)`. Subtable offsets must start at or after the encoding-record
+- `cmap`: version 0, formats 0, 4, 6, 12 and 14 (Unicode variation sequences), including Unicode
+  `(0, 0..=4)`, Windows Symbol `(3, 0)` (ranked above MacRoman `(1, 0)`) and MacRoman `(1, 0)`.
+  Format 12 rejects groups ending above `U+10FFFF`; format 14 validates each selector against the
+  Unicode `Variation_Selector` property. Subtable offsets must start at or after the encoding-record
   array, and format 14 UVS is retained only when a supported Unicode base subtable is selected
   (format-14-only, Symbol-only and MacRoman-only tables return `.None` for variation selectors). A
   valid `cmap` containing only unsupported encodings or formats loads with `glyph_id` returning
@@ -43,7 +46,8 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `kern`: version 0 (subtable version 0, format 0) kerning pairs; applies up to 64 horizontal,
   non-minimum, non-cross-stream subtables in order, honoring additive and override subtables,
   genuine 16-bit `length` wrap for subtables with more than 10,920 pairs
-  (`(14 + n_pairs * 6) & 0xFFFF == length`), and saturating to `i16`.
+  (`(14 + n_pairs * 6) & 0xFFFF == length`), and saturating to `i16`. Subtables with unsorted or
+  duplicate pairs are skipped; out-of-range glyph IDs return `0`.
 - `OS/2`, `post`: typographic metrics (`OS/2` versions 0 through 5; `USE_TYPO_METRICS` applies on
   version 4 and newer), underline (`post` versions 1.0, 2.0, 2.5, 3.0 and 4.0) and strikeout
   values.
@@ -100,7 +104,7 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 
 ## Related readers (planned consolidation)
 
-Three existing in-tree font readers are intentionally left untouched in this initial package PR
+Three existing in-tree font readers are intentionally left untouched for now
 and will be migrated onto `pkg/text/font` and retired in follow-up PRs:
 
 - `pkg/math/tex/sfnt.blood`: SFNT and table reader.
