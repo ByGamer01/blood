@@ -294,26 +294,53 @@ test "render hint: unwrap and expect distinguish Result from Option" {
     assert !r_unwrap.contains("r.value()")
     assert !r_unwrap.contains("o.get()")
 
-    let r_expect = dot_hint_on(
-        "expect",
-        [res_node, .View { elem: blood.Ordinal.of(0) }],
-        1,
-        names,
-    )
+    let r_expect = dot_hint_on("expect", [res_node.clone()], 0, names)
     assert r_expect.contains("`r?`")
     assert r_expect.contains(".Ok(v)")
-    assert r_expect.contains("`r.ok()`")
+    assert r_expect.contains("`match`")
+    assert !r_expect.contains("r.ok()")
     assert !r_expect.contains(".Some(v)")
     assert !r_expect.contains("o.get()")
+
+    let rv_nodes: Vec<blood.TyNode> = [
+        res_node,
+        .View { elem: blood.Ordinal.of(0) },
+        .View { elem: blood.Ordinal.of(1) },
+    ]
+    for root in [1u64, 2] {
+        let rv_unwrap = dot_hint_on("unwrap", rv_nodes.clone(), root, names)
+        assert rv_unwrap.contains("`let .Ok(v) = r else { ... }`")
+        assert rv_unwrap.contains("`match`")
+        assert !rv_unwrap.contains("`r?`")
+        assert !rv_unwrap.contains("r.ok()")
+        let rv_expect = dot_hint_on("expect", rv_nodes.clone(), root, names)
+        assert rv_expect.contains(".Ok(v)")
+        assert rv_expect.contains("`match`")
+        assert !rv_expect.contains("`r?`")
+        assert !rv_expect.contains("r.ok()")
+        assert !rv_expect.contains(".Some(v)")
+        assert !rv_expect.contains("o.get()")
+    }
 
     let o_unwrap = dot_hint_on("unwrap", [opt_node.clone()], 0, names)
     assert o_unwrap.contains("`o.get()?`")
     assert !o_unwrap.contains("`r?`")
 
-    let o_expect = dot_hint_on("expect", [opt_node], 0, names)
+    let o_expect = dot_hint_on("expect", [opt_node.clone()], 0, names)
     assert o_expect.contains("`o ?? fail MyError { ... }`")
+    assert o_expect.contains("`o.get()?`")
     assert o_expect.contains(".Some(v)")
     assert !o_expect.contains(".Ok(v)")
+
+    let ov_nodes: Vec<blood.TyNode> = [opt_node, .View { elem: blood.Ordinal.of(0) }]
+    let ov_unwrap = dot_hint_on("unwrap", ov_nodes.clone(), 1, names)
+    assert ov_unwrap.contains("`o ?? fallback`")
+    assert ov_unwrap.contains("`let .Some(v) = o else { ... }`")
+    assert !ov_unwrap.contains("o.get()")
+    let ov_expect = dot_hint_on("expect", move ov_nodes, 1, names)
+    assert ov_expect.contains("`o ?? fail MyError { ... }`")
+    assert ov_expect.contains("`let .Some(v) = o else { ... }`")
+    assert !ov_expect.contains("o.get()")
 
     let bare_u = diag_hint(
         blood.Diag { code: .DotCall, site: .Whole, args: [.Word { text: "unwrap" }] },
@@ -328,7 +355,8 @@ test "render hint: unwrap and expect distinguish Result from Option" {
     )
     assert bare_e.contains(".Some(v)")
     assert bare_e.contains(".Ok(v)")
-    assert bare_e.contains("`r.ok()`")
+    assert bare_e.contains("`match`")
+    assert !bare_e.contains("r.ok()")
 
     for idx in [2u16, 3, 4] {
         let user_node = blood.TyNode.Named { slot: blood.SlotPath { slots: [idx] }, args: [] }
@@ -389,21 +417,53 @@ test "render hint: str += suggests in-place push while plain + stays quiet" {
     let ahi = alo + 9
     assert diag_hint_resolved(d, names, .Some(resolved_span_at("a.blood", assign, alo, ahi))) == ""
 
-    let self_src = "namespace t\npub fn f() -> str { let out = \"a\"; out += out; out }\n"
-    let slo = self_src.find("out += out") ?? 0
-    let self_span = resolved_span_at("a.blood", self_src, slo, slo + 10)
-    let self_hint = diag_hint_resolved(d, names, .Some(self_span))
-    assert !self_hint.contains("out.push(out)")
-    assert self_hint.contains("separate binding")
-    assert self_hint.contains("`.push(...)`")
+    for self_expr in ["out += out", "out += (out)", "(out) += (out)", "(out) += out"] {
+        let self_src = "namespace t\npub fn f() -> str { let out = \"a\"; $self_expr; out }\n"
+        let slo = self_src.find(self_expr) ?? 0
+        let self_span = resolved_span_at("a.blood", self_src, slo, slo + self_expr.len())
+        let self_hint = diag_hint_resolved(d, names, .Some(self_span))
+        assert !self_hint.contains(".push(out)")
+        assert !self_hint.contains(".push((out))")
+        assert self_hint.contains("separate binding")
+        assert self_hint.contains("`.push(...)`")
+    }
+
+    let vd = blood.Diag {
+        code: .InvalidOperator,
+        site: .Whole,
+        args: [
+            hint_ty_arg([.Str, .View { elem: blood.Ordinal.of(0) }], 1),
+            .Word { text: "`str` has no `+`: interpolate" },
+        ],
+    }
+    let v_hint = diag_hint_resolved(vd, names, .Some(resolved_span_at("a.blood", src, lo, hi)))
+    assert v_hint.contains("`.to_owned()`")
+    assert v_hint.contains("`.push(...)`")
+    assert !v_hint.contains("out.push(")
+    assert !v_hint.contains("append in place")
+    let nested_vd = blood.Diag {
+        code: .InvalidOperator,
+        site: .Whole,
+        args: [
+            hint_ty_arg(
+                [.Str, .View { elem: blood.Ordinal.of(0) }, .View { elem: blood.Ordinal.of(1) }],
+                2,
+            ),
+            .Word { text: "`str` has no `+`: interpolate" },
+        ],
+    }
+    let nested_span = resolved_span_at("a.blood", src, lo, hi)
+    assert diag_hint_resolved(nested_vd, names, .Some(nested_span)) == ""
 
     let pad = "012345678901234567890123456789012345678901234567890123456789"
-    let long_expr = "x += \"$pad\""
-    let long_src = "namespace t\npub fn f() -> str { let x = \"\"; $long_expr; x }\n"
-    let llo = long_src.find(long_expr) ?? 0
-    let long_span = resolved_span_at("a.blood", long_src, llo, llo + long_expr.len())
-    let long_hint = diag_hint_resolved(d, names, .Some(long_span))
-    assert long_hint == "`str` has no `+=`: append in place with `x.push(more)`"
+    for lhs in ["x", "(x)"] {
+        let long_expr = "$lhs += \"$pad\""
+        let long_src = "namespace t\npub fn f() -> str { let x = \"\"; $long_expr; x }\n"
+        let llo = long_src.find(long_expr) ?? 0
+        let long_span = resolved_span_at("a.blood", long_src, llo, llo + long_expr.len())
+        let long_hint = diag_hint_resolved(d, names, .Some(long_span))
+        assert long_hint == "`str` has no `+=`: append in place with `$lhs.push(more)`"
+    }
 
     let surf = blood.resolve.parse_for_path("a.blood", src)?
     let empty_names = blood.resolve.spec_names([])
@@ -432,6 +492,79 @@ test "render hint: str += suggests in-place push while plain + stays quiet" {
     assert json.contains("append in place with `s.push(b)`")
     assert !json.contains("a.clone()")
     assert !json.contains("append to an owned copy")
+
+    let rebind_src = "namespace t\npub fn f(a: view str, b: view str) "
+    rebind_src.push("{ let s = a; s += { s = b; \"x\" } }\n")
+    for (vsrc, want_owned) in [
+        ("namespace t\npub fn f(line: view str) { let s = line; s += \"*\" }\n", true),
+        (rebind_src, true),
+        ("namespace t\npub fn f(line: view (view str)) { let s = line; s += \"*\" }\n", false),
+    ] {
+        let vsurf = blood.resolve.parse_for_path("v.blood", vsrc)?
+        let vpres = blood.resolve.resolve_presented_at(vsurf, 0, empty_names, "v.blood")?
+        let vdiags = try {
+            let _ = blood.check.check(vpres.draft, blood.Sigs.empty())?
+            []
+        } catch {
+            blood.Rejected { diags } => diags
+            other => fail other
+        }
+        assert vdiags.len() == 1
+        assert vdiags[0].code is .InvalidOperator
+        let vfault = blood.drive_core.Fault.rejected(.Check, "t.f", vdiags)
+        let vctx: Option<DiagSpanContext> = .Some(.Presented {
+            path: "v.blood",
+            source: vsrc.clone(),
+            presented: vpres,
+        })
+        let vtty = render_fault_with_context(vfault, vctx, .Tty)
+        assert vtty.contains("`str` has no `+`: interpolate")
+        assert vtty.contains("`\"$${a}$${b}\"`")
+        assert !vtty.contains("s.push(")
+        assert !vtty.contains("append in place")
+        if want_owned {
+            assert vtty.contains("`view str`")
+            assert vtty.contains("`.to_owned()`")
+        } else {
+            assert !vtty.contains(".to_owned()")
+            assert !vtty.contains(".push(")
+        }
+    }
+
+    let rsrc = "namespace t\ntype NonEmpty = str where self.len > 0\n"
+    rsrc.push("pub fn f(v: view NonEmpty) { let s = v; s += \"*\" }\n")
+    let rsurf = blood.resolve.parse_for_path("r.blood", rsrc)?
+    let ne_draft = blood.resolve.resolve_at(rsurf, 0, empty_names, "r.blood")?
+    let ne_sig = blood.check.sig_of(ne_draft.def, blood.Sigs.empty())?
+    let ne_hash = blood.Hash { a: 1, b: 0, c: 0, d: 0 }
+    let rnames = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] }
+    rnames.bindings.insert("t.NonEmpty", ne_hash)
+    rnames.by_hash.insert(ne_hash, ["t.NonEmpty"])
+    let rsigs = blood.Sigs.empty()
+    blood.Sigs.push_instance(mut rsigs, ne_hash, ne_sig, [])
+    let rpres = blood.resolve.resolve_presented_at(rsurf, 1, rnames, "r.blood")?
+    rsigs.slot = [0]
+    let rdiags = try {
+        let _ = blood.check.check(rpres.draft, rsigs)?
+        []
+    } catch {
+        blood.Rejected { diags } => diags
+        other => fail other
+    }
+    assert rdiags.len() == 1
+    assert rdiags[0].code is .InvalidOperator
+    let rfault = blood.drive_core.Fault.rejected(.Check, "t.f", rdiags)
+    let rctx: Option<DiagSpanContext> = .Some(.Presented {
+        path: "r.blood",
+        source: rsrc,
+        presented: rpres,
+    })
+    let rtty = render_fault_with_context(rfault, rctx, .Tty)
+    assert rtty.contains("`str` has no `+`: interpolate")
+    assert rtty.contains("`\"$${a}$${b}\"`")
+    assert !rtty.contains(".push(")
+    assert !rtty.contains(".to_owned()")
+    assert !rtty.contains("append in place")
 }
 
 test "render hint: overflowing float literals suggest float fixes instead of u32 to u64" {

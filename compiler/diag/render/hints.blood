@@ -765,24 +765,25 @@ priv enum DotRecv {
     Simd,
     SignedInt { bits: u8 },
     UnsignedInt,
-    StdResult,
-    StdOption,
+    StdResult { viewed: bool },
+    StdOption { viewed: bool },
     Other,
 }
 
-/// Classify the view-stripped receiver type of a `Code.DotCall` diagnostic for hint dispatch.
+/// Classify the receiver type of a `Code.DotCall` diagnostic, keeping `view` on `Result`/`Option`.
 priv fn dot_call_recv(d: blood.Diag, names: blood.drive_core.SlotNames) -> DotRecv {
     for arg in d.args {
         let .Ty(ty) = arg else { continue }
         let idx = blood.Ordinal.index(blood.ty_strip_view(ty.types, ty.root))
         if idx >= ty.types.nodes.len() { return .Other }
+        let viewed = idx != blood.Ordinal.index(ty.root)
         return match ty.types.nodes[idx] {
             .Simd => .Simd
             .Int { signed: true, bits } => .SignedInt { bits }
             .Int { signed: false, .. } => .UnsignedInt
             .Named { slot, .. } => match blood.drive_core.spell_slot(slot, names) {
-                .Some(name) if name == "std.Result" => .StdResult
-                .Some(name) if name == "std.Option" => .StdOption
+                .Some(name) if name == "std.Result" => .StdResult { viewed }
+                .Some(name) if name == "std.Option" => .StdOption { viewed }
                 _ => .Other
             }
             _ => .Other
@@ -822,13 +823,21 @@ priv fn dot_call_recv_hint(recv: DotRecv, member: str) -> str {
         "unwrap" => {
             let head = "Blood uses `fails` instead of panicking `.unwrap()`"
             match recv {
-                .StdResult => {
+                .StdResult { viewed } => {
                     let arm = "`let .Ok(v) = r else { ... }`"
-                    "$head: use `r?` to keep the error, $arm, or `match`"
+                    if viewed {
+                        "$head: use $arm or `match`"
+                    } else {
+                        "$head: use `r?` to keep the error, $arm, or `match`"
+                    }
                 }
-                .StdOption => {
+                .StdOption { viewed } => {
                     let arm = "`let .Some(v) = o else { ... }`"
-                    "$head: use `o.get()?`, `o ?? fallback`, or $arm"
+                    if viewed {
+                        "$head: use `o ?? fallback` or $arm"
+                    } else {
+                        "$head: use `o.get()?`, `o ?? fallback`, or $arm"
+                    }
                 }
                 _ => {
                     let opt = "use `o.get()?` or `o ?? fallback` on `Option<T>`"
@@ -839,11 +848,15 @@ priv fn dot_call_recv_hint(recv: DotRecv, member: str) -> str {
         }
         "expect" => {
             let head = "Blood has no panicking `.expect(msg)`"
-            let opt = "`o ?? fail MyError { ... }`, `o.get()?`, or `let .Some(v) = o else { ... }`"
-            let res = "`r?`, `let .Ok(v) = r else { fail MyError { ... } }`, or `r.ok()`"
+            let opt_arm = "`let .Some(v) = o else { ... }`"
+            let opt = "`o ?? fail MyError { ... }`, `o.get()?`, or $opt_arm"
+            let res_arm = "`let .Ok(v) = r else { fail MyError { ... } }`"
+            let res = "`r?`, $res_arm, or `match`"
             match recv {
-                .StdResult => "$head: use $res"
-                .StdOption => "$head: use $opt"
+                .StdResult { viewed: true } => "$head: use $res_arm or `match`"
+                .StdResult { viewed: false } => "$head: use $res"
+                .StdOption { viewed: true } => "$head: use `o ?? fail MyError { ... }` or $opt_arm"
+                .StdOption { viewed: false } => "$head: use $opt"
                 _ => "$head: on `Option<T>` use $opt; on `Result<T, E>` use $res"
             }
         }
@@ -1104,12 +1117,22 @@ priv fn while_true_hint(d: blood.Diag, resolved: Option<ResolvedSpan>) -> str {
 }
 
 /// `out += x` on `str` desugars in the parser to `out = out + x` with the `Binary` node sharing
-/// the `out += x` span. When `resolved` points at a `+=` on `str`, suggest in-place `.push(...)`.
+/// the `out += x` span. When `resolved` points at a `+=` on `str`, suggest in-place `.push(...)`;
+/// on `view str`, advise converting with `.to_owned()` first.
 priv fn str_add_assign_hint(d: blood.Diag, resolved: Option<ResolvedSpan>) -> str {
     if !(d.code is .InvalidOperator) || d.args.len() < 2 { return "" }
     let .Ty { ty } = d.args[0] else { return "" }
-    let idx = blood.Ordinal.index(blood.ty_strip_view(ty.types, ty.root))
-    if idx >= ty.types.nodes.len() || !(ty.types.nodes[idx] is .Str) { return "" }
+    let ridx = blood.Ordinal.index(ty.root)
+    if ridx >= ty.types.nodes.len() { return "" }
+    let viewed = match ty.types.nodes[ridx] {
+        .Str => false
+        .View { elem } => {
+            let eidx = blood.Ordinal.index(elem)
+            if eidx >= ty.types.nodes.len() || !(ty.types.nodes[eidx] is .Str) { return "" }
+            true
+        }
+        _ => return ""
+    }
     if !hint_word(d).starts_with("`str` has no `+`") { return "" }
     let .Some(res) = resolved else { return "" }
     let (lo, hi) = blood.drive_core.clamp_span(res.source, res.span.start, res.span.end)
@@ -1134,9 +1157,14 @@ priv fn str_add_assign_hint(d: blood.Diag, resolved: Option<ResolvedSpan>) -> st
         if plo != tlo || phi >= rlo || rhi > thi { continue }
         let (olo, ohi) = trim_trivia_bounds(res.source, phi, rlo)
         if olo + 2 > ohi || !std.text.matches_at(res.source, olo, "+=") { continue }
+        if viewed {
+            let msg = "convert to an owned `str` with `.to_owned()` before calling `.push(...)`"
+            return "`view str` has no `+=`: $msg"
+        }
         let target = res.source[plo..phi]
         let arg = res.source[rlo..rhi]
-        if target == arg {
+        let bare_target = strip_outer_parens(target)
+        if bare_target == strip_outer_parens(arg) {
             let msg = "clone the value into a separate binding, then call `.push(...)`"
             return "`str` has no `+=`: $msg"
         }
@@ -1144,7 +1172,7 @@ priv fn str_add_assign_hint(d: blood.Diag, resolved: Option<ResolvedSpan>) -> st
             && target.len() + arg.len() <= 60 {
             "$target.push($arg)"
         } else if !target.contains("\n") && target.len() <= 40 {
-            let rhs_name = if target == "x" { "more" } else { "x" }
+            let rhs_name = if bare_target == "x" { "more" } else { "x" }
             "$target.push($rhs_name)"
         } else {
             "out.push(x)"

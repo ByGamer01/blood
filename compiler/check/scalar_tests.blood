@@ -656,6 +656,48 @@ test "str plus str refuses with interpolation and push and other operators stay 
         assert !word.contains("append to an owned copy")
         assert !word.contains("a.clone()")
     }
+    let ne_hdr = "type NonEmpty = str where self.len > 0\n"
+    let ne_make = "${ne_hdr}fn make() -> NonEmpty { NonEmpty(\"a\") }\n"
+    for (vsrc, want_kind) in [
+        ("fn f(a: view str) -> str { a + \"y\" }", "view_str"),
+        ("fn f(a: view str) { let s = a; s += \"y\" }", "view_str"),
+        ("fn f(a: view str, b: view str) { let s = a; s += { s = b; \"x\" } }", "view_str"),
+        ("fn f(a: str, b: view str) -> str { let s = a.clone(); s += b; s }", "str"),
+        ("fn f(a: view (view str)) { let s = a; s += \"y\" }", "other"),
+        ("${ne_hdr}fn f(a: view NonEmpty) { let s = a; s += \"y\" }", "other"),
+        ("${ne_hdr}fn f(a: NonEmpty) { let s = a; s += \"y\" }", "other"),
+        ("${ne_make}fn f() -> str { make() + \"x\" }", "other"),
+        ("${ne_make}fn f() { let _ = make() + \"x\" }", "other"),
+    ] {
+        let (kind, word) = try { let _ = cp_source(vsrc)?; ("accepted", "") } catch {
+            blood.Rejected { diags } => {
+                if diags.len() > 0 && diags[0].code is .InvalidOperator
+                    && diags[0].args.len() == 2
+                    && diags[0].args[0] is .Ty { ty }
+                {
+                    let k = if ty.types.nodes[blood.Ordinal.index(ty.root)] is .Str {
+                        "str"
+                    } else if is_view_str_ty(ty.types, ty.root) {
+                        "view_str"
+                    } else { "other" }
+                    let text = if diags[0].args[1] is .Word { text } { text.clone() } else { "" }
+                    (k, text)
+                } else { ("bad", "") }
+            }
+            blood.Unsupported => ("unsupported", "")
+        }
+        assert kind == want_kind
+        assert word.contains("`\"$${a}$${b}\"`")
+        if want_kind == "str" {
+            assert word.contains("append in place with `s.push(b)`")
+        } else if want_kind == "view_str" {
+            assert word.contains("`.to_owned()`")
+            assert !word.contains("append in place")
+        } else {
+            assert !word.contains(".push(")
+            assert !word.contains(".to_owned()")
+        }
+    }
     for quiet in [
         "fn f(a: str) -> str { a - \"y\" }",
         "fn f(a: str) -> str { a * \"y\" }",
