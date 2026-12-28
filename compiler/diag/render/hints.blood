@@ -1122,17 +1122,9 @@ priv fn while_true_hint(d: blood.Diag, resolved: Option<ResolvedSpan>) -> str {
 priv fn str_add_assign_hint(d: blood.Diag, resolved: Option<ResolvedSpan>) -> str {
     if !(d.code is .InvalidOperator) || d.args.len() < 2 { return "" }
     let .Ty { ty } = d.args[0] else { return "" }
-    let ridx = blood.Ordinal.index(ty.root)
-    if ridx >= ty.types.nodes.len() { return "" }
-    let viewed = match ty.types.nodes[ridx] {
-        .Str => false
-        .View { elem } => {
-            let eidx = blood.Ordinal.index(elem)
-            if eidx >= ty.types.nodes.len() || !(ty.types.nodes[eidx] is .Str) { return "" }
-            true
-        }
-        _ => return ""
-    }
+    let .Some((base, depth)) = blood.ty_peel_view(ty.types, ty.root) else { return "" }
+    if depth > 1 || !(ty.types.nodes[blood.Ordinal.index(base)] is .Str) { return "" }
+    let viewed = depth == 1
     if !hint_word(d).starts_with("`str` has no `+`") { return "" }
     let .Some(res) = resolved else { return "" }
     let (lo, hi) = blood.drive_core.clamp_span(res.source, res.span.start, res.span.end)

@@ -228,17 +228,15 @@ priv fn hint_ty_arg(move nodes: Vec<blood.TyNode>, root: u64) -> blood.DiagArg {
 }
 
 priv fn dot_hint_on(
-    member: str,
-    move nodes: Vec<blood.TyNode>,
-    root: u64,
-    names: blood.drive_core.SlotNames,
+    member: str, move nodes: Vec<blood.TyNode>, root: u64, names: blood.drive_core.SlotNames,
 ) -> str {
-    let d = blood.Diag {
-        code: .DotCall,
-        site: .Whole,
-        args: [.Word { text: member.clone() }, hint_ty_arg(move nodes, root)],
-    }
-    diag_hint(d, names)
+    let args: Vec<blood.DiagArg> = [.Word { text: member.clone() }, hint_ty_arg(move nodes, root)]
+    diag_hint(blood.Diag { code: .DotCall, site: .Whole, args }, names)
+}
+
+priv fn assert_hint_has(got: str, want: [str], forbid: [str]) needs { std.test.Asserts } {
+    for w in want { assert got.contains(w) }
+    for f in forbid { assert !got.contains(f) }
 }
 
 test "render hint: signed bit-count methods match receiver width without sign-extension" {
@@ -289,84 +287,40 @@ test "render hint: unwrap and expect distinguish Result from Option" {
     let opt_node = blood.TyNode.Named { slot: blood.SlotPath { slots: [1] }, args: [] }
 
     let r_unwrap = dot_hint_on("unwrap", [res_node.clone()], 0, names)
-    assert r_unwrap.contains("`r?`")
-    assert r_unwrap.contains("`let .Ok(v) = r else { ... }`")
-    assert !r_unwrap.contains("r.value()")
-    assert !r_unwrap.contains("o.get()")
-
+    assert_hint_has(r_unwrap, ["`r?`", "`let .Ok(v) = r else { ... }`"], ["r.value()", "o.get()"])
     let r_expect = dot_hint_on("expect", [res_node.clone()], 0, names)
-    assert r_expect.contains("`r?`")
-    assert r_expect.contains(".Ok(v)")
-    assert r_expect.contains("`match`")
-    assert !r_expect.contains("r.ok()")
-    assert !r_expect.contains(".Some(v)")
-    assert !r_expect.contains("o.get()")
+    assert_hint_has(r_expect, ["`r?`", ".Ok(v)", "`match`"], ["r.ok()", ".Some(v)", "o.get()"])
 
-    let rv_nodes: Vec<blood.TyNode> = [
-        res_node,
-        .View { elem: blood.Ordinal.of(0) },
-        .View { elem: blood.Ordinal.of(1) },
-    ]
+    let rv_nodes: Vec<blood.TyNode> =
+        [res_node, .View { elem: blood.Ordinal.of(0) }, .View { elem: blood.Ordinal.of(1) }]
     for root in [1u64, 2] {
-        let rv_unwrap = dot_hint_on("unwrap", rv_nodes.clone(), root, names)
-        assert rv_unwrap.contains("`let .Ok(v) = r else { ... }`")
-        assert rv_unwrap.contains("`match`")
-        assert !rv_unwrap.contains("`r?`")
-        assert !rv_unwrap.contains("r.ok()")
-        let rv_expect = dot_hint_on("expect", rv_nodes.clone(), root, names)
-        assert rv_expect.contains(".Ok(v)")
-        assert rv_expect.contains("`match`")
-        assert !rv_expect.contains("`r?`")
-        assert !rv_expect.contains("r.ok()")
-        assert !rv_expect.contains(".Some(v)")
-        assert !rv_expect.contains("o.get()")
+        let rvu = dot_hint_on("unwrap", rv_nodes.clone(), root, names)
+        assert_hint_has(rvu, ["`let .Ok(v) = r else { ... }`", "`match`"], ["`r?`", "r.ok()"])
+        let rve = dot_hint_on("expect", rv_nodes.clone(), root, names)
+        assert_hint_has(rve, [".Ok(v)", "`match`"], ["`r?`", "r.ok()", ".Some(v)", "o.get()"])
     }
 
-    let o_unwrap = dot_hint_on("unwrap", [opt_node.clone()], 0, names)
-    assert o_unwrap.contains("`o.get()?`")
-    assert !o_unwrap.contains("`r?`")
-
+    assert_hint_has(dot_hint_on("unwrap", [opt_node.clone()], 0, names), ["`o.get()?`"], ["`r?`"])
     let o_expect = dot_hint_on("expect", [opt_node.clone()], 0, names)
-    assert o_expect.contains("`o ?? fail MyError { ... }`")
-    assert o_expect.contains("`o.get()?`")
-    assert o_expect.contains(".Some(v)")
-    assert !o_expect.contains(".Ok(v)")
+    assert_hint_has(o_expect, ["`o ?? fail MyError { ... }`", "`o.get()?`", ".Some(v)"], [".Ok(v)"])
 
     let ov_nodes: Vec<blood.TyNode> = [opt_node, .View { elem: blood.Ordinal.of(0) }]
-    let ov_unwrap = dot_hint_on("unwrap", ov_nodes.clone(), 1, names)
-    assert ov_unwrap.contains("`o ?? fallback`")
-    assert ov_unwrap.contains("`let .Some(v) = o else { ... }`")
-    assert !ov_unwrap.contains("o.get()")
-    let ov_expect = dot_hint_on("expect", move ov_nodes, 1, names)
-    assert ov_expect.contains("`o ?? fail MyError { ... }`")
-    assert ov_expect.contains("`let .Some(v) = o else { ... }`")
-    assert !ov_expect.contains("o.get()")
+    let ovu = dot_hint_on("unwrap", ov_nodes.clone(), 1, names)
+    assert_hint_has(ovu, ["`o ?? fallback`", "`let .Some(v) = o else { ... }`"], ["o.get()"])
+    let ove = dot_hint_on("expect", move ov_nodes, 1, names)
+    let some_let = "`let .Some(v) = o else { ... }`"
+    assert_hint_has(ove, ["`o ?? fail MyError { ... }`", some_let], ["o.get()"])
 
-    let bare_u = diag_hint(
-        blood.Diag { code: .DotCall, site: .Whole, args: [.Word { text: "unwrap" }] },
-        names,
-    )
-    assert bare_u.contains("`o.get()?`")
-    assert bare_u.contains("`r?`")
-    assert !bare_u.contains("r.value()")
-    let bare_e = diag_hint(
-        blood.Diag { code: .DotCall, site: .Whole, args: [.Word { text: "expect" }] },
-        names,
-    )
-    assert bare_e.contains(".Some(v)")
-    assert bare_e.contains(".Ok(v)")
-    assert bare_e.contains("`match`")
-    assert !bare_e.contains("r.ok()")
+    let bu = blood.Diag { code: .DotCall, site: .Whole, args: [.Word { text: "unwrap" }] }
+    assert_hint_has(diag_hint(bu, names), ["`o.get()?`", "`r?`"], ["r.value()"])
+    let be = blood.Diag { code: .DotCall, site: .Whole, args: [.Word { text: "expect" }] }
+    assert_hint_has(diag_hint(be, names), [".Some(v)", ".Ok(v)", "`match`"], ["r.ok()"])
 
     for idx in [2u16, 3, 4] {
         let user_node = blood.TyNode.Named { slot: blood.SlotPath { slots: [idx] }, args: [] }
         let uu = dot_hint_on("unwrap", [user_node.clone()], 0, names)
-        assert uu.contains("`o.get()?`")
-        assert uu.contains("`r?`")
-        assert !uu.contains("r.value()")
-        let ue = dot_hint_on("expect", [user_node], 0, names)
-        assert ue.contains(".Some(v)")
-        assert ue.contains(".Ok(v)")
+        assert_hint_has(uu, ["`o.get()?`", "`r?`"], ["r.value()"])
+        assert_hint_has(dot_hint_on("expect", [user_node], 0, names), [".Some(v)", ".Ok(v)"], [])
     }
 }
 
@@ -391,6 +345,23 @@ test "render hint: simd receivers suppress scalar dot_call hints and keep dep_hi
         ],
     }
     assert diag_hint(with_dep, names) == "add dep `math`"
+}
+
+priv fn render_invalid_op(
+    path: str, src: str, idx: u32, names: blood.Names, sigs: blood.Sigs,
+) -> (str, str) needs { std.test.Asserts } fails { blood.Rejected, blood.Unsupported } {
+    let surf = blood.resolve.parse_for_path(path, src)?
+    let presented = blood.resolve.resolve_presented_at(surf, idx, names, path)?
+    let diags = try { let _ = blood.check.check(presented.draft, sigs)?; [] } catch {
+        blood.Rejected { diags } => diags
+        other => fail other
+    }
+    assert diags.len() == 1
+    assert diags[0].code is .InvalidOperator
+    let fault = blood.drive_core.Fault.rejected(.Check, "t.f", diags)
+    let ctx: Option<DiagSpanContext> =
+        .Some(.Presented { path: path.clone(), source: src.clone(), presented })
+    (render_fault_with_context(fault, ctx, .Tty), render_fault_with_context(fault, ctx, .Json))
 }
 
 test "render hint: str += suggests in-place push while plain + stays quiet" {
@@ -421,39 +392,23 @@ test "render hint: str += suggests in-place push while plain + stays quiet" {
         let self_src = "namespace t\npub fn f() -> str { let out = \"a\"; $self_expr; out }\n"
         let slo = self_src.find(self_expr) ?? 0
         let self_span = resolved_span_at("a.blood", self_src, slo, slo + self_expr.len())
-        let self_hint = diag_hint_resolved(d, names, .Some(self_span))
-        assert !self_hint.contains(".push(out)")
-        assert !self_hint.contains(".push((out))")
-        assert self_hint.contains("separate binding")
-        assert self_hint.contains("`.push(...)`")
+        let sh = diag_hint_resolved(d, names, .Some(self_span))
+        assert_hint_has(sh, ["separate binding", "`.push(...)`"], [".push(out)", ".push((out))"])
     }
 
+    let vnodes: Vec<blood.TyNode> =
+        [.Str, .View { elem: blood.Ordinal.of(0) }, .View { elem: blood.Ordinal.of(1) }]
+    let word = blood.DiagArg.Word { text: "`str` has no `+`: interpolate" }
+    let span = resolved_span_at("a.blood", src, lo, hi)
     let vd = blood.Diag {
-        code: .InvalidOperator,
-        site: .Whole,
-        args: [
-            hint_ty_arg([.Str, .View { elem: blood.Ordinal.of(0) }], 1),
-            .Word { text: "`str` has no `+`: interpolate" },
-        ],
+        code: .InvalidOperator, site: .Whole, args: [hint_ty_arg(vnodes.clone(), 1), word.clone()],
     }
-    let v_hint = diag_hint_resolved(vd, names, .Some(resolved_span_at("a.blood", src, lo, hi)))
-    assert v_hint.contains("`.to_owned()`")
-    assert v_hint.contains("`.push(...)`")
-    assert !v_hint.contains("out.push(")
-    assert !v_hint.contains("append in place")
+    let vh = diag_hint_resolved(vd, names, .Some(span.clone()))
+    assert_hint_has(vh, ["`.to_owned()`", "`.push(...)`"], ["out.push(", "append in place"])
     let nested_vd = blood.Diag {
-        code: .InvalidOperator,
-        site: .Whole,
-        args: [
-            hint_ty_arg(
-                [.Str, .View { elem: blood.Ordinal.of(0) }, .View { elem: blood.Ordinal.of(1) }],
-                2,
-            ),
-            .Word { text: "`str` has no `+`: interpolate" },
-        ],
+        code: .InvalidOperator, site: .Whole, args: [hint_ty_arg(move vnodes, 2), word],
     }
-    let nested_span = resolved_span_at("a.blood", src, lo, hi)
-    assert diag_hint_resolved(nested_vd, names, .Some(nested_span)) == ""
+    assert diag_hint_resolved(nested_vd, names, .Some(span)) == ""
 
     let pad = "012345678901234567890123456789012345678901234567890123456789"
     for lhs in ["x", "(x)"] {
@@ -465,70 +420,11 @@ test "render hint: str += suggests in-place push while plain + stays quiet" {
         assert long_hint == "`str` has no `+=`: append in place with `$lhs.push(more)`"
     }
 
-    let surf = blood.resolve.parse_for_path("a.blood", src)?
     let empty_names = blood.resolve.spec_names([])
-    let presented = blood.resolve.resolve_presented_at(surf, 0, empty_names, "a.blood")?
-    let diags = try {
-        let _ = blood.check.check(presented.draft, blood.Sigs.empty())?
-        []
-    } catch {
-        blood.Rejected { diags } => diags
-        other => fail other
-    }
-    assert diags.len() == 1
-    let fault = blood.drive_core.Fault.rejected(.Check, "t.f", diags)
-    let ctx: Option<DiagSpanContext> = .Some(.Presented {
-        path: "a.blood",
-        source: src,
-        presented,
-    })
-    let tty = render_fault_with_context(fault, ctx, .Tty)
-    assert tty.contains("out.push(\"*\")")
-    assert tty.contains("append in place with `s.push(b)`")
-    assert !tty.contains("a.clone()")
-    assert !tty.contains("append to an owned copy")
-    let json = render_fault_with_context(fault, ctx, .Json)
-    assert json.contains("out.push(\\\"*\\\")")
-    assert json.contains("append in place with `s.push(b)`")
-    assert !json.contains("a.clone()")
-    assert !json.contains("append to an owned copy")
-
-    let rebind_src = "namespace t\npub fn f(a: view str, b: view str) "
-    rebind_src.push("{ let s = a; s += { s = b; \"x\" } }\n")
-    for (vsrc, want_owned) in [
-        ("namespace t\npub fn f(line: view str) { let s = line; s += \"*\" }\n", true),
-        (rebind_src, true),
-        ("namespace t\npub fn f(line: view (view str)) { let s = line; s += \"*\" }\n", false),
-    ] {
-        let vsurf = blood.resolve.parse_for_path("v.blood", vsrc)?
-        let vpres = blood.resolve.resolve_presented_at(vsurf, 0, empty_names, "v.blood")?
-        let vdiags = try {
-            let _ = blood.check.check(vpres.draft, blood.Sigs.empty())?
-            []
-        } catch {
-            blood.Rejected { diags } => diags
-            other => fail other
-        }
-        assert vdiags.len() == 1
-        assert vdiags[0].code is .InvalidOperator
-        let vfault = blood.drive_core.Fault.rejected(.Check, "t.f", vdiags)
-        let vctx: Option<DiagSpanContext> = .Some(.Presented {
-            path: "v.blood",
-            source: vsrc.clone(),
-            presented: vpres,
-        })
-        let vtty = render_fault_with_context(vfault, vctx, .Tty)
-        assert vtty.contains("`str` has no `+`: interpolate")
-        assert vtty.contains("`\"$${a}$${b}\"`")
-        assert !vtty.contains("s.push(")
-        assert !vtty.contains("append in place")
-        if want_owned {
-            assert vtty.contains("`view str`")
-            assert vtty.contains("`.to_owned()`")
-        } else {
-            assert !vtty.contains(".to_owned()")
-            assert !vtty.contains(".push(")
-        }
+    let (tty, json) = render_invalid_op("a.blood", src, 0, empty_names, blood.Sigs.empty())?
+    for (out, push_call) in [(tty, "out.push(\"*\")"), (json, "out.push(\\\"*\\\")")] {
+        assert_hint_has(out, [push_call.clone(), "append in place with `s.push(b)`"],
+            ["a.clone()", "append to an owned copy"])
     }
 
     let rsrc = "namespace t\ntype NonEmpty = str where self.len > 0\n"
@@ -542,29 +438,27 @@ test "render hint: str += suggests in-place push while plain + stays quiet" {
     rnames.by_hash.insert(ne_hash, ["t.NonEmpty"])
     let rsigs = blood.Sigs.empty()
     blood.Sigs.push_instance(mut rsigs, ne_hash, ne_sig, [])
-    let rpres = blood.resolve.resolve_presented_at(rsurf, 1, rnames, "r.blood")?
     rsigs.slot = [0]
-    let rdiags = try {
-        let _ = blood.check.check(rpres.draft, rsigs)?
-        []
-    } catch {
-        blood.Rejected { diags } => diags
-        other => fail other
+
+    let rebind_src = "namespace t\npub fn f(a: view str, b: view str) "
+    rebind_src.push("{ let s = a; s += { s = b; \"x\" } }\n")
+    let rendered: Vec<(str, bool)> = [
+        (render_invalid_op("r.blood", rsrc, 1, rnames, rsigs)?.0, false),
+    ]
+    for (vsrc, want_owned) in [
+        ("namespace t\npub fn f(line: view str) { let s = line; s += \"*\" }\n", true),
+        (rebind_src, true),
+        ("namespace t\npub fn f(line: view (view str)) { let s = line; s += \"*\" }\n", false),
+    ] {
+        let vtty = render_invalid_op("v.blood", vsrc, 0, empty_names, blood.Sigs.empty())?.0
+        rendered.push((vtty, want_owned))
     }
-    assert rdiags.len() == 1
-    assert rdiags[0].code is .InvalidOperator
-    let rfault = blood.drive_core.Fault.rejected(.Check, "t.f", rdiags)
-    let rctx: Option<DiagSpanContext> = .Some(.Presented {
-        path: "r.blood",
-        source: rsrc,
-        presented: rpres,
-    })
-    let rtty = render_fault_with_context(rfault, rctx, .Tty)
-    assert rtty.contains("`str` has no `+`: interpolate")
-    assert rtty.contains("`\"$${a}$${b}\"`")
-    assert !rtty.contains(".push(")
-    assert !rtty.contains(".to_owned()")
-    assert !rtty.contains("append in place")
+    for (vtty, want_owned) in rendered {
+        assert_hint_has(vtty, ["`str` has no `+`: interpolate", "`\"$${a}$${b}\"`"],
+            ["s.push(", "append in place"])
+        if want_owned { assert_hint_has(vtty, ["`view str` has no `+=`", "`.to_owned()`"], []) }
+        else { assert_hint_has(vtty, [], [".to_owned()", ".push("]) }
+    }
 }
 
 test "render hint: overflowing float literals suggest float fixes instead of u32 to u64" {
@@ -594,34 +488,17 @@ test "render hint: overflowing float literals suggest float fixes instead of u32
         assert rendered.contains(want_inf)
         assert !rendered.contains("u32")
     }
-    let f16_d = blood.Diag {
-        code: .LiteralOutOfRange,
-        site: .Whole,
-        args: [hint_ty_arg([.Float { bits: 16 }], 0), .Num { n: (1e5f64).to_bits() }],
+    for (bits, want_a, want_b, forbid) in [
+        ((1e5f64).to_bits(), "`f16`", "`f32` or `f64`", "u32"),
+        ((1e39f64).to_bits(), "`f16` and `f32`", "widen to `f64`", "`f32` or `f64`"),
+        (std.f64.INF, "`f16`, `f32`, and `f64`", "`f16`, `f32`, and `f64`", "widen"),
+    ] {
+        let f16_d = blood.Diag {
+            code: .LiteralOutOfRange,
+            site: .Whole,
+            args: [hint_ty_arg([.Float { bits: 16 }], 0), .Num { n: bits }],
+        }
+        let h = diag_hint(f16_d, names)
+        assert_hint_has(h, [want_a.clone(), want_b.clone()], [forbid.clone(), "u32"])
     }
-    let f16_hint = diag_hint(f16_d, names)
-    assert f16_hint.contains("`f16`")
-    assert f16_hint.contains("`f32` or `f64`")
-    assert !f16_hint.contains("u32")
-
-    let f16_over_f32 = blood.Diag {
-        code: .LiteralOutOfRange,
-        site: .Whole,
-        args: [hint_ty_arg([.Float { bits: 16 }], 0), .Num { n: (1e39f64).to_bits() }],
-    }
-    let f16_f32_hint = diag_hint(f16_over_f32, names)
-    assert f16_f32_hint.contains("`f16` and `f32`")
-    assert f16_f32_hint.contains("widen to `f64`")
-    assert !f16_f32_hint.contains("`f32` or `f64`")
-    assert !f16_f32_hint.contains("u32")
-
-    let f16_over_f64 = blood.Diag {
-        code: .LiteralOutOfRange,
-        site: .Whole,
-        args: [hint_ty_arg([.Float { bits: 16 }], 0), .Num { n: std.f64.INF }],
-    }
-    let f16_f64_hint = diag_hint(f16_over_f64, names)
-    assert f16_f64_hint.contains("`f16`, `f32`, and `f64`")
-    assert !f16_f64_hint.contains("widen")
-    assert !f16_f64_hint.contains("u32")
 }
