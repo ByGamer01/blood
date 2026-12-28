@@ -15,8 +15,8 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 - `assert` uses the built-in check in tests or with `std.test.Asserts` via `needs` or lexical
   `provide`; else traps. `==` can show both values. `Asserts.check` calls its layer.
 - Helpers: `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.
-- `dbg(expr)` returns `expr`, prints to stderr (silent: Wasm, release builds incl. `--emit ir`,
-  `blood build` without `--dev`). Deps: `std.Log`.
+- `dbg(expr)` returns `expr`, prints to stderr (silent: Wasm, release builds, `--emit ir` even
+  with `--dev`, `blood build` without `--dev`). Deps use `std.Log`.
 
 ## Test layers
 
@@ -47,6 +47,8 @@ No matching test exits `2`.
 
 ## `pkg/verify`
 
+Add it first with `blood pkg add verify --test` (into `test_deps`).
+
 ```blood
 test "zigzag" {
     verify.property(seed: 494, trials: 200) { mut t =>
@@ -59,6 +61,9 @@ test "zigzag" {
 - `verify.property(seed:, trials:) { mut t => ... }`/`verify.check` run tape properties
   (shrinking, `replay:`, `regress:`); `verify.compare` shrinks differential failures.
   `t.draw<T>()`, `pick(n)`, `uint_span(lo, hi)`, `vec(max, elem)`.
+- `verify.ReachTracker.new()` catches vacuous passes across trials: pre-declare sites with
+  `rt.expect(.Sometimes, name)` (or `.Always`, `.Reachable`), record `always`,
+  `always_or_unreachable`, `sometimes`, `reachable`, `unreachable`, then call `rt.assert_all()`.
 - `Model<S, A>`: `init`, `actions`, `step` (`Option<S>`), `check`. Bind once:
   `let sp = verify.spec<M, S, A>(model)`; drivers `explore`, `liveness`,
   `conform` (`Sut<S, A>`), `linearizable`, each also as `try_*`.
