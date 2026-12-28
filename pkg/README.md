@@ -63,6 +63,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
 - `regex`: regular expressions
 - `syntax`: a fast lexer for highlighting ten languages
+- `text.font` (early): TrueType/OpenType parser
 - `tree_sitter`: runs Tree-sitter grammars, with incremental edits
 
 ## Collections and numbers

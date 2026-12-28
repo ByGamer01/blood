@@ -1,15 +1,15 @@
-# font
+# text.font
 
 Early pre-alpha TrueType and OpenType parsing in pure Blood: zero FFI, zero `unsafe`, `caps: []`,
 no dependencies beyond `std`. `Face.from_bytes` is zero-copy over the caller's `[u8]`, and
 `Scratch` holds reusable buffers for steady-state outline extraction. Verification of
-zero-allocation paths uses `@budget(max_heap_allocs: 0)` in `font_tests.blood`.
+zero-allocation paths uses `@budget(max_heap_allocs: 0)` in `glyf_tests.blood`.
 
 ## Usage
 
 ```blood
-let face = font.Face.from_bytes(bytes)?
-let scratch = font.Scratch.new()
+let face = text.font.Face.from_bytes(bytes)?
+let scratch = text.font.Scratch.new()
 let metrics = face.metrics()
 let scaled = face.line_metrics(16.0)?
 if face.glyph_id(0x41) is .Some(gid) {
@@ -17,9 +17,9 @@ if face.glyph_id(0x41) is .Some(gid) {
 }
 ```
 
-`sink` implements `font.OutlineSink`; coordinates are unscaled font design units (Y-up).
+`sink` implements `text.font.OutlineSink`; coordinates are unscaled font design units (Y-up).
 
-`font.Store` owns validated font byte buffers and parsed face metadata keyed by `FaceId`, sharing
+`text.font.Store` owns validated font byte buffers and parsed face metadata keyed by `FaceId`, sharing
 one buffer across faces loaded from a collection and lending zero-copy `Face` views in O(1) without
 re-parsing. `Face.with_coordinates` and `Face.coordinates` are reserved for variable fonts;
 currently non-empty variation coordinates are rejected with `Error.Kind.UnsupportedVariation`.
@@ -101,7 +101,7 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 ## Related readers (planned consolidation)
 
 Three existing in-tree font readers are intentionally left untouched in this initial package PR
-and will be migrated onto `pkg/font` and retired in follow-up PRs:
+and will be migrated onto `pkg/text/font` and retired in follow-up PRs:
 
 - `pkg/math/tex/sfnt.blood`: SFNT and table reader.
 - `pkg/vt/protocol/glyph.blood`: standalone simple-`glyf` protocol decoder; keeps its own

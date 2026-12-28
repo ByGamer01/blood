@@ -1,7 +1,7 @@
 /// OpenType table parsers and query accessors: `head`, `maxp`, `hhea`, `hmtx`, `loca`, `cmap`
 /// (formats 0/4/6/12/14), `kern` (v0 format 0), `OS/2`, `name`, and `post`. `name` queries
 /// allocate an owned `str`; the other query accessors do not allocate.
-namespace font
+namespace text.font
 
 priv const MAX_KERN_SUBTABLES: u64 = 64
 
@@ -1176,7 +1176,7 @@ priv fn glyph_data_span(face: Face, gid: u16) -> Option<std.bytes.Span> {
 }
 
 priv fn decode_utf16be(bytes: [u8], off: u64, len: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(len)
+    let out = Vec.with_capacity<u8>(len)
     let end = off + len
     let p = off
     while p + 1 < end {
@@ -1208,7 +1208,7 @@ priv fn decode_utf16be(bytes: [u8], off: u64, len: u64) -> str {
 }
 
 priv fn decode_mac_roman(bytes: [u8], off: u64, len: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(len * 2)
+    let out = Vec.with_capacity<u8>(len * 2)
     let i: u64 = 0
     while i < len {
         let b = bytes[off + i]

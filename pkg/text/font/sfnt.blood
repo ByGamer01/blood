@@ -1,5 +1,5 @@
 /// SFNT container and TrueType Collection framing, checksum verification, and face parsing.
-namespace font
+namespace text.font
 
 /// Rejects font buffers larger than `MAX_FONT_BYTES`.
 priv fn check_font_len(bytes: [u8]) fails { Error } {

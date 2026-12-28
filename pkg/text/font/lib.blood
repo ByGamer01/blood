@@ -1,6 +1,6 @@
 /// TrueType and OpenType font parsing: zero-copy `Face.from_bytes`, glyph metrics,
 /// character mapping, kerning, table access and unscaled outline extraction.
-namespace font
+namespace text.font
 
 /// Maximum supported font byte length (256 MiB).
 pub const MAX_FONT_BYTES: u64 = 268_435_456
@@ -553,10 +553,10 @@ pub fn Store.insert_collection_into(
         let parsed = try {
             parse_face_data_budgeted(bytes.view_of(), i.to_u32(), mut work_left)?
         } catch {
-            e => {
+            Error { kind, at } => {
                 store.entries.truncate(saved_entries)
                 out.truncate(saved_out)
-                fail e
+                fail Error { kind, at }
             }
         }
         let .Some(id) = FaceId.from_u32(store.entries.len().to_u32()) else {
