@@ -442,6 +442,13 @@ priv fn Reader.commit(mut r: Reader, at: u64, next: u64) fails { Error } {
     r.advance_one(next)
 }
 
+@inline(always)
+priv fn Reader.peek_at(r: Reader) -> (u64, u8) fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    (at, r.src[at])
+}
+
 // Construction, inspection, and peeking.
 
 /// Creates a `Reader` over `src` with `Options.standard()`.
@@ -510,9 +517,7 @@ pub fn Reader.peek_byte(r: Reader) -> u8 fails { Error } {
 /// Peeks the next `Marker` without advancing `r`. Fails `InvalidFormat` on `0xc1`.
 @inline
 pub fn Reader.peek_marker(r: Reader) -> Marker fails { Error } {
-    let at = r.at
-    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     match Marker.from_byte(b) {
         .Some(m) => m,
         .None => fail Error { at, fault: .InvalidFormat { byte: b } },
@@ -524,10 +529,7 @@ pub fn Reader.peek_marker(r: Reader) -> Marker fails { Error } {
 /// `Kind.Timestamp`.
 @inline
 pub fn Reader.peek_kind(r: Reader) -> Kind fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     let .Some(k) = kind_of_byte(b) else { fail Error { at, fault: .InvalidFormat { byte: b } } }
     if k is .Ext && r.decode_timestamps_on() {
         let type_off: u64 = match b {
@@ -537,7 +539,7 @@ pub fn Reader.peek_kind(r: Reader) -> Kind fails { Error } {
             FMT_EXT32 => 5,
             _ => 0,
         }
-        if type_off != 0 && n - at > type_off
+        if type_off != 0 && r.src.len() - at > type_off
             && r.src[at + type_off].to_i8() == EXT_TYPE_TIMESTAMP
         {
             return .Timestamp
@@ -551,9 +553,7 @@ pub fn Reader.peek_kind(r: Reader) -> Kind fails { Error } {
 /// Reads `nil` (`0xc0`).
 @inline
 pub fn Reader.read_nil(mut r: Reader) fails { Error } {
-    let at = r.at
-    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     if b != FMT_NIL { fail err_unexpected(at, .Nil, b) }
     r.commit(at, at + 1)?
 }
@@ -561,23 +561,33 @@ pub fn Reader.read_nil(mut r: Reader) fails { Error } {
 /// Reads `bool` (`0xc2` false or `0xc3` true).
 @inline
 pub fn Reader.read_bool(mut r: Reader) -> bool fails { Error } {
-    let at = r.at
-    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     if b != FMT_FALSE && b != FMT_TRUE { fail err_unexpected(at, .Bool, b) }
     r.commit(at, at + 1)?
     b == FMT_TRUE
 }
 
+@inline(always)
+priv fn Reader.read_uint_tag(mut r: Reader, at: u64, b: u8) -> u64 fails { Error } {
+    let v = 0
+    let next = 0
+    load_uint_tag(r.src, at, b, mut v, mut next)?
+    r.commit(at, next)?
+    v
+}
+
+@inline(always)
+priv fn Reader.read_int_tag(mut r: Reader, at: u64, b: u8) -> i64 fails { Error } {
+    let v = 0
+    let next = 0
+    load_int_tag(r.src, at, b, mut v, mut next)?
+    r.commit(at, next)?
+    v
+}
+
 @cold
 priv fn Reader.read_uint64_slow(mut r: Reader, at: u64, b: u8) -> u64 fails { Error } {
-    if b == FMT_U32 || b == FMT_U64 {
-        let v = 0
-        let next = 0
-        load_uint_tag(r.src, at, b, mut v, mut next)?
-        r.commit(at, next)?
-        return v
-    }
+    if b == FMT_U32 || b == FMT_U64 { return r.read_uint_tag(at, b)? }
     if b >= FMT_I8 && b <= FMT_I64 {
         let sv = 0
         let next = 0
@@ -594,22 +604,13 @@ priv fn Reader.read_uint64_slow(mut r: Reader, at: u64, b: u8) -> u64 fails { Er
 /// Accepts positive fixint, `uint 8/16/32/64`, and non-negative `int 8/16/32/64`.
 @inline
 pub fn Reader.read_uint64(mut r: Reader) -> u64 fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
-    let v = 0
-    let next = 0
+    let (at, b) = r.peek_at()?
     if b <= 0x7f {
-        v = b.to_u64()
-        next = at + 1
-    } else if b == FMT_U8 || b == FMT_U16 {
-        load_uint_tag(r.src, at, b, mut v, mut next)?
-    } else {
-        return r.read_uint64_slow(at, b)?
+        r.commit(at, at + 1)?
+        return b.to_u64()
     }
-    r.commit(at, next)?
-    v
+    if b == FMT_U8 || b == FMT_U16 { return r.read_uint_tag(at, b)? }
+    r.read_uint64_slow(at, b)?
 }
 
 @cold
@@ -622,13 +623,7 @@ priv fn Reader.read_int64_slow(mut r: Reader, at: u64, b: u8) -> i64 fails { Err
         r.commit(at, next)?
         return uv.to_i64()
     }
-    if b == FMT_I32 || b == FMT_I64 {
-        let sv = 0
-        let next = 0
-        load_int_tag(r.src, at, b, mut sv, mut next)?
-        r.commit(at, next)?
-        return sv
-    }
+    if b == FMT_I32 || b == FMT_I64 { return r.read_int_tag(at, b)? }
     fail err_unexpected(at, .Int, b)
 }
 
@@ -636,22 +631,13 @@ priv fn Reader.read_int64_slow(mut r: Reader, at: u64, b: u8) -> i64 fails { Err
 /// Accepts positive/negative fixint, `int 8/16/32/64`, and in-range `uint 8/16/32/64`.
 @inline
 pub fn Reader.read_int64(mut r: Reader) -> i64 fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
-    let v = 0
-    let next = 0
+    let (at, b) = r.peek_at()?
     if b <= 0x7f || b >= 0xe0 {
-        v = b.to_i8().to_i64()
-        next = at + 1
-    } else if b == FMT_I8 || b == FMT_I16 {
-        load_int_tag(r.src, at, b, mut v, mut next)?
-    } else {
-        return r.read_int64_slow(at, b)?
+        r.commit(at, at + 1)?
+        return b.to_i8().to_i64()
     }
-    r.commit(at, next)?
-    v
+    if b == FMT_I8 || b == FMT_I16 { return r.read_int_tag(at, b)? }
+    r.read_int64_slow(at, b)?
 }
 
 @inline(always)
@@ -716,45 +702,43 @@ pub fn Reader.read_int32(mut r: Reader) -> i32 fails { Error } {
     r.read_int_bounded(std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
 }
 
-/// Reads a `float 32` (`0xca`).
-@inline
-pub fn Reader.read_f32(mut r: Reader) -> f32 fails { Error } {
-    let at = r.at
-    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
-    if b != FMT_F32 { fail err_unexpected(at, .F32, b) }
+@inline(always)
+priv fn Reader.read_f32_at(mut r: Reader, at: u64) -> f32 fails { Error } {
     let v = load_f32_at(r.src, at)?
     r.commit(at, at + 5)?
     v
 }
 
-/// Reads a `float 64` (`0xcb`).
-@inline
-pub fn Reader.read_f64(mut r: Reader) -> f64 fails { Error } {
-    let at = r.at
-    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
-    if b != FMT_F64 { fail err_unexpected(at, .F64, b) }
+@inline(always)
+priv fn Reader.read_f64_at(mut r: Reader, at: u64) -> f64 fails { Error } {
     let v = load_f64_at(r.src, at)?
     r.commit(at, at + 9)?
     v
 }
 
+/// Reads a `float 32` (`0xca`).
+@inline
+pub fn Reader.read_f32(mut r: Reader) -> f32 fails { Error } {
+    let (at, b) = r.peek_at()?
+    if b != FMT_F32 { fail err_unexpected(at, .F32, b) }
+    r.read_f32_at(at)?
+}
+
+/// Reads a `float 64` (`0xcb`).
+@inline
+pub fn Reader.read_f64(mut r: Reader) -> f64 fails { Error } {
+    let (at, b) = r.peek_at()?
+    if b != FMT_F64 { fail err_unexpected(at, .F64, b) }
+    r.read_f64_at(at)?
+}
+
 /// Reads either `float 32` (widened losslessly) or `float 64`.
 @inline
 pub fn Reader.read_float(mut r: Reader) -> f64 fails { Error } {
-    let at = r.at
-    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
-    let (v, next) = if b == FMT_F64 {
-        (load_f64_at(r.src, at)?, at + 9)
-    } else if b == FMT_F32 {
-        (load_f32_at(r.src, at)?.to_f64(), at + 5)
-    } else {
-        fail err_unexpected(at, .F64, b)
-    }
-    r.commit(at, next)?
-    v
+    let (at, b) = r.peek_at()?
+    if b == FMT_F64 { return r.read_f64_at(at)? }
+    if b == FMT_F32 { return r.read_f32_at(at)?.to_f64() }
+    fail err_unexpected(at, .F64, b)
 }
 
 // Typed string, binary, container, extension, and timestamp reads.
@@ -764,15 +748,12 @@ pub fn Reader.read_float(mut r: Reader) -> f64 fails { Error } {
 /// without save/restore rollback.
 @cold
 priv fn Reader.parse_str_span(r: Reader) -> (u64, u64) fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     let max = r.max_string_bytes.to_u64()
     let (start, end) = if is_fixstr(b) {
         let start = at + 1
         let len = (b & 0x1f).to_u64()
-        check_str_span(n, at, start, len, max)?
+        check_str_span(r.src.len(), at, start, len, max)?
         (start, start + len)
     } else if b >= FMT_STR8 && b <= FMT_STR32 {
         parse_long_str_span(r.src, at, b, max)?
@@ -793,28 +774,33 @@ priv fn Reader.read_str_bytes_slow(mut r: Reader) -> [u8] fails { Error } {
     r.src[start..end]
 }
 
+@inline(always)
+priv fn Reader.peek_fixstr(r: Reader) -> Option<(u64, u64)> {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n || !is_fixstr(r.src[at]) { return .None }
+    let len = (r.src[at] & 0x1f).to_u64()
+    let start = at + 1
+    if len <= r.max_string_bytes.to_u64()
+        && n - start >= len
+        && r.elements < r.max_elements.to_u64()
+    {
+        return .Some((start, len))
+    }
+    .None
+}
+
 /// Reads a MessagePack string as a zero-copy `[u8]` slice.
 /// Enforces `Options.max_string_bytes` and, when `Options.validate_utf8` is true, validates UTF-8
 /// without allocating (branchless SWAR ASCII fast path for `fixstr`, full SIMD fallback otherwise).
 @inline
 pub fn Reader.read_str_bytes(mut r: Reader) -> [u8] fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at < n {
-        let b = r.src[at]
-        if is_fixstr(b) {
-            let len = (b & 0x1f).to_u64()
-            let start = at + 1
-            if len <= r.max_string_bytes.to_u64()
-                && n - start >= len
-                && r.elements < r.max_elements.to_u64()
-                && (!r.validate_utf8_on() || is_ascii_short(r.src, start, len))
-            {
-                let end = start + len
-                r.advance_one(end)
-                return r.src[start..end]
-            }
-        }
+    if r.peek_fixstr() is .Some((start, len))
+        && (!r.validate_utf8_on() || is_ascii_short(r.src, start, len))
+    {
+        let end = start + len
+        r.advance_one(end)
+        return r.src[start..end]
     }
     r.read_str_bytes_slow()?
 }
@@ -830,23 +816,11 @@ priv fn Reader.read_str_slow(mut r: Reader) -> str fails { Error } {
 /// Reads a MessagePack string into an owned `str` (inline up to 23 bytes; always UTF-8 validated).
 @inline
 pub fn Reader.read_str(mut r: Reader) -> str fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at < n {
-        let b = r.src[at]
-        if is_fixstr(b) {
-            let len = (b & 0x1f).to_u64()
-            let start = at + 1
-            if len <= r.max_string_bytes.to_u64()
-                && n - start >= len
-                && r.elements < r.max_elements.to_u64()
-            {
-                let end = start + len
-                let s = decode_str_fast(r.src[start..end], start)?
-                r.advance_one(end)
-                return s
-            }
-        }
+    if r.peek_fixstr() is .Some((start, len)) {
+        let end = start + len
+        let s = decode_str_fast(r.src[start..end], start)?
+        r.advance_one(end)
+        return s
     }
     r.read_str_slow()?
 }
@@ -861,9 +835,7 @@ priv fn Reader.read_bin_at(mut r: Reader, at: u64, b: u8) -> [u8] fails { Error 
 /// Reads a MessagePack binary payload as a zero-copy `[u8]` slice (`bin 8/16/32`).
 @inline
 pub fn Reader.read_bin(mut r: Reader) -> [u8] fails { Error } {
-    let at = r.at
-    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     if b < FMT_BIN8 || b > FMT_BIN32 { fail err_unexpected(at, .Bin, b) }
     r.read_bin_at(at, b)?
 }
@@ -890,14 +862,11 @@ priv fn Reader.read_array_len_slow(mut r: Reader, at: u64, b: u8) -> u32 fails {
 /// Enforces `Options.max_array_len` and rejects impossible counts exceeding remaining input bytes.
 @inline
 pub fn Reader.read_array_len(mut r: Reader) -> u32 fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     if is_fixarray(b) {
         let count = (b & 0x0f).to_u64()
         let next = at + 1
-        check_array_count(n, at, next, count, r.max_array_len.to_u64())?
+        check_array_count(r.src.len(), at, next, count, r.max_array_len.to_u64())?
         r.commit(at, next)?
         return count.to_u32()
     }
@@ -917,14 +886,11 @@ priv fn Reader.read_map_len_slow(mut r: Reader, at: u64, b: u8) -> u32 fails { E
 /// Enforces `Options.max_map_len` and rejects impossible counts exceeding `remaining / 2`.
 @inline
 pub fn Reader.read_map_len(mut r: Reader) -> u32 fails { Error } {
-    let at = r.at
-    let n = r.src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
+    let (at, b) = r.peek_at()?
     if is_fixmap(b) {
         let count = (b & 0x0f).to_u64()
         let next = at + 1
-        check_map_count(n, at, next, count, r.max_map_len.to_u64())?
+        check_map_count(r.src.len(), at, next, count, r.max_map_len.to_u64())?
         r.commit(at, next)?
         return count.to_u32()
     }
@@ -982,10 +948,8 @@ pub fn Reader.read_timestamp(mut r: Reader) -> Timestamp fails { Error } {
 /// Enforces all configured length, element, UTF-8, and timestamp bounds. Performs zero heap
 /// allocations.
 pub fn Reader.next_event(mut r: Reader) -> Event fails { Error } {
-    let at = r.at
+    let (at, b) = r.peek_at()?
     let n = r.src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
-    let b = r.src[at]
 
     if b <= 0x7f {
         r.commit(at, at + 1)?
@@ -1029,30 +993,10 @@ pub fn Reader.next_event(mut r: Reader) -> Event fails { Error } {
             return .Bool(b == FMT_TRUE)
         },
         FMT_BIN8 | FMT_BIN16 | FMT_BIN32 => return .Bin(r.read_bin_at(at, b)?),
-        FMT_F32 => {
-            let v = load_f32_at(r.src, at)?
-            r.commit(at, at + 5)?
-            return .F32(v)
-        },
-        FMT_F64 => {
-            let v = load_f64_at(r.src, at)?
-            r.commit(at, at + 9)?
-            return .F64(v)
-        },
-        FMT_U8 | FMT_U16 | FMT_U32 | FMT_U64 => {
-            let v = 0
-            let next = 0
-            load_uint_tag(r.src, at, b, mut v, mut next)?
-            r.commit(at, next)?
-            return .Uint(v)
-        },
-        FMT_I8 | FMT_I16 | FMT_I32 | FMT_I64 => {
-            let v = 0
-            let next = 0
-            load_int_tag(r.src, at, b, mut v, mut next)?
-            r.commit(at, next)?
-            return Event.from_i64(v)
-        },
+        FMT_F32 => return .F32(r.read_f32_at(at)?),
+        FMT_F64 => return .F64(r.read_f64_at(at)?),
+        FMT_U8 | FMT_U16 | FMT_U32 | FMT_U64 => return .Uint(r.read_uint_tag(at, b)?),
+        FMT_I8 | FMT_I16 | FMT_I32 | FMT_I64 => return Event.from_i64(r.read_int_tag(at, b)?),
         FMT_STR8 | FMT_STR16 | FMT_STR32 => return .Str(r.read_str_bytes_slow()?),
         FMT_ARRAY16 | FMT_ARRAY32 => return .Array(r.read_array_len_slow(at, b)?),
         FMT_MAP16 | FMT_MAP32 => return .Map(r.read_map_len_slow(at, b)?),
@@ -1343,17 +1287,15 @@ priv fn take_prealloc(count: u64, cap_limit: u64, slot_shift: u64, mut budget: u
     take
 }
 
-/// Decodes a `fixstr` into `Value.Str`. Caller guarantees `is_fixstr(b)` and element budget.
+/// Decodes a `fixstr` into `Value.Str`. Caller guarantees `at < r.src.len()`, `is_fixstr(b)`, and
+/// element budget.
 @inline(always)
 priv fn Reader.read_fixstr_value(mut r: Reader, at: u64, b: u8) -> Value fails { Error } {
-    let src = r.src
-    let n = src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
     let start = at + 1
     let len = (b & 0x1f).to_u64()
-    check_str_span(n, at, start, len, r.max_string_bytes.to_u64())?
+    check_str_span(r.src.len(), at, start, len, r.max_string_bytes.to_u64())?
     let end = start + len
-    let s = decode_str_fast(src[start..end], start)?
+    let s = decode_str_fast(r.src[start..end], start)?
     r.advance_one(end)
     .Str(s)
 }
@@ -1390,9 +1332,7 @@ priv fn read_map_value(
     let entries = Vec.with_capacity<Entry>(cap)
     for _ in 0..count {
         // Handle `fixstr` keys directly so the map loop inlines `read_value_at` only once.
-        let kat = r.at
-        if kat >= r.src.len() { fail Error { at: kat, fault: .UnexpectedEof } }
-        let kb = r.src[kat]
+        let (kat, kb) = r.peek_at()?
         let key = if is_fixstr(kb) {
             r.check_element(kat)?
             r.read_fixstr_value(kat, kb)?
@@ -1417,20 +1357,8 @@ priv fn read_value_cold(
 ) -> Value fails { Error } {
     match b {
         FMT_BIN8 | FMT_BIN16 | FMT_BIN32 => .Bin(r.read_bin_owned()?),
-        FMT_U32 | FMT_U64 => {
-            let v = 0
-            let next = 0
-            load_uint_tag(r.src, at, b, mut v, mut next)?
-            r.advance_one(next)
-            .Uint(v)
-        },
-        FMT_I32 | FMT_I64 => {
-            let v = 0
-            let next = 0
-            load_int_tag(r.src, at, b, mut v, mut next)?
-            r.advance_one(next)
-            Value.from_i64(v)
-        },
+        FMT_U32 | FMT_U64 => .Uint(r.read_uint_tag(at, b)?),
+        FMT_I32 | FMT_I64 => Value.from_i64(r.read_int_tag(at, b)?),
         FMT_STR8 | FMT_STR16 | FMT_STR32 => .Str(r.read_str_slow()?),
         FMT_ARRAY16 | FMT_ARRAY32 => {
             r.check_depth(at, depth)?
@@ -1463,12 +1391,9 @@ priv fn read_value_cold(
 /// containers and rare or wide markers to dedicated out-of-line helpers.
 @inline(always)
 priv fn read_value_at(mut r: Reader, depth: u64, mut budget: u64) -> Value fails { Error } {
-    let src = r.src
-    let at = r.at
-    let n = src.len()
-    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let (at, b) = r.peek_at()?
     r.check_element(at)?
-    let b = src[at]
+    let src = r.src
 
     if is_fixstr(b) {
         return r.read_fixstr_value(at, b)?
@@ -1486,11 +1411,11 @@ priv fn read_value_at(mut r: Reader, depth: u64, mut budget: u64) -> Value fails
         let count = (b & 0x0f).to_u64()
         let next = at + 1
         if b < 0x90 {
-            check_map_count(n, at, next, count, r.max_map_len.to_u64())?
+            check_map_count(src.len(), at, next, count, r.max_map_len.to_u64())?
             r.advance_one(next)
             return read_map_value(mut r, count, depth + 1, mut budget)?
         }
-        check_array_count(n, at, next, count, r.max_array_len.to_u64())?
+        check_array_count(src.len(), at, next, count, r.max_array_len.to_u64())?
         r.advance_one(next)
         return read_array_value(mut r, count, depth + 1, mut budget)?
     }
@@ -1504,30 +1429,10 @@ priv fn read_value_at(mut r: Reader, depth: u64, mut budget: u64) -> Value fails
             r.advance_one(at + 1)
             return .Bool(b == FMT_TRUE)
         },
-        FMT_U8 | FMT_U16 => {
-            let v = 0
-            let next = 0
-            load_uint_tag(src, at, b, mut v, mut next)?
-            r.advance_one(next)
-            return .Uint(v)
-        },
-        FMT_I8 | FMT_I16 => {
-            let v = 0
-            let next = 0
-            load_int_tag(src, at, b, mut v, mut next)?
-            r.advance_one(next)
-            return Value.from_i64(v)
-        },
-        FMT_F32 => {
-            let v = load_f32_at(src, at)?
-            r.advance_one(at + 5)
-            return .F32(v)
-        },
-        FMT_F64 => {
-            let v = load_f64_at(src, at)?
-            r.advance_one(at + 9)
-            return .F64(v)
-        },
+        FMT_U8 | FMT_U16 => return .Uint(r.read_uint_tag(at, b)?),
+        FMT_I8 | FMT_I16 => return Value.from_i64(r.read_int_tag(at, b)?),
+        FMT_F32 => return .F32(r.read_f32_at(at)?),
+        FMT_F64 => return .F64(r.read_f64_at(at)?),
         FMT_FIXEXT4 | FMT_FIXEXT8 => {
             if r.decode_timestamps_on() {
                 let max_ext = r.max_ext_bytes.to_u64()
