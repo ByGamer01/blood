@@ -33,13 +33,14 @@ priv fn fires_for(rule: TriggerRule, target: ObjectRef, verb: RowVerb, mentioned
 
 /// Describe colliding FROM sources once, before rewriting trigger names.
 /// prepare_sources lowers USING, so keep the executable query intact.
-priv fn raise_source_cols(mut p: Pager, schema: Schema, q: Query, verb: RowVerb) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+priv fn raise_source_cols(mut p: Pager, schema: Schema, q: Query, verb: RowVerb,
+    trust_check: TrustCheck = .Enforce) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
     for src in q.sources {
         let shadows_new = verb != .Delete && qualifier_matches(src, "new")
         let shadows_old = verb != .Insert && qualifier_matches(src, "old")
         if !shadows_new && !shadows_old { continue }
         let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]),
-            describe_only: true, hash_key: schema.hash_key }
+            describe_only: true, trust_check, hash_key: schema.hash_key }
         let probe = q.clone()
         let cols: Vec<ColSpec> = []
         let ids: Vec<u64> = []
@@ -349,7 +350,8 @@ priv fn trigger_sub_scan_query(
 
 /// Return `(side, used_cols)` where `side` is `0` for neither `NEW.` nor `OLD.`,
 /// `1` for `NEW.` only, `2` for `OLD.` only. Fails `Unsupported` if a single subquery uses both.
-priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, verb: RowVerb) -> (u8, Vec<bool>) needs { std.sys.Fs } fails { Error } {
+priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, verb: RowVerb,
+    trust_check: TrustCheck = .Enforce) -> (u8, Vec<bool>) needs { std.sys.Fs } fails { Error } {
     let want_new = false
     let want_old = false
     let new_cols: Vec<bool> = Vec.filled(owner.cols.len(), false)
@@ -359,7 +361,7 @@ priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, 
         tables: [], retained: 0, statements: 0, params: [],
         pass: .Describe([]), no_values_merge: false,
         outer: .None, hash_key: s.hash_key,
-        describe_only: true, no_cte_cache: true,
+        describe_only: true, no_cte_cache: true, trust_check,
     }
     let statements: u64 = 0
     let root_sh: Option<ArmShadow> = .None
