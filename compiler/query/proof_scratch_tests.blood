@@ -629,7 +629,12 @@ test "warm blocked Access guards custom stage, speculative claims, sibling waits
             break_cut_frontier(mut w)
             assert try_short_circuit_blocked_access(mut f, mut s.reader.cache, owner, mut w, qstage, li, leaf_acc)? is .Fallback
             w.cut_frontier = .Exact
-            assert try_short_circuit_blocked_access(mut f, mut s.reader.cache, owner, mut w, qstage, li, leaf_acc)? is .Settled
+            let .Ready { sole: leaf_sole, fault: leaf_fault } =
+                try_short_circuit_blocked_access(mut f, mut s.reader.cache, owner, mut w, qstage, li, leaf_acc)?
+                else { fail NotFound {} }
+            assert leaf_sole == .Some(leaf_chk)
+            assert !w.computed.contains(leaf_acc)
+            flush_pending_blocked(mut f, mut s.reader.cache, mut w, owner.view().fence(), [PendingBlocked { idx: li, product: leaf_acc, sole: leaf_sole, fault: move leaf_fault }])?
             assert w.computed.contains(leaf_acc)
 
             // Duplicate read of the same refused loan still counts as a sole refusal; a synthetic
@@ -675,8 +680,73 @@ test "warm blocked Access guards custom stage, speculative claims, sibling waits
             w.computed.insert(right_acc, [blood_core.Output { facet: .Diagnostics, answer: .Blocked([9u8]) }])
             w.cut = .None
             assert try_short_circuit_blocked_access(mut f, mut s.reader.cache, owner, mut w, custom, ti, top_acc)? is .Fallback
-            assert try_short_circuit_blocked_access(mut f, mut s.reader.cache, owner, mut w, qstage, ti, top_acc)? is .Settled
+            let .Ready { sole: top_sole, fault: top_fault } =
+                try_short_circuit_blocked_access(mut f, mut s.reader.cache, owner, mut w, qstage, ti, top_acc)?
+                else { fail NotFound {} }
+            assert top_sole is .None
+            flush_pending_blocked(mut f, mut s.reader.cache, mut w, owner.view().fence(), [PendingBlocked { idx: ti, product: top_acc, sole: top_sole, fault: move top_fault }])?
+            assert w.computed.contains(top_acc)
             assert f.todo[ti].early.len() == 0
+        }
+    }
+}
+
+test "warm blocked Access batches wide refusal fanout under one rewind scan" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let req = cutoff_request()
+            let fan: u64 = 32
+            let src = "pub fn leaf(x: u64) -> u64 { x + 1 }\n"
+            for k in 0..fan { src.push("pub fn c$k(x: u64) -> u64 { leaf(x) + $k }\n") }
+            src.push("pub fn join(x: u64) -> u64 { leaf(x) + c0(x) }\n")
+            let good = real_check(src, req)?
+            assert good.is_clean()
+            good.close()
+
+            let s = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, req)?
+            defer s.close()
+            let owner = blood.store_v2.recover_tip("/store")?
+            let leaf_acc = member_product(find_def_id(mut s, "leaf", 128)?, .Access)
+            let join_acc = member_product(find_def_id(mut s, "join", 128)?, .Access)
+            let callers: Vec<blood_core.Product> = []
+            for k in 0..fan { callers.push(member_product(find_def_id(mut s, "c$k", 128)?, .Access)) }
+            if s.reader.cache.graph.runs.len() == 0 && s.reader.cache.image is .Some(_) {
+                load_directory(mut s.reader.cache)?
+            }
+            let intervals: Vec<(u32, u32)> = [(1u32, 100u32)]
+            for k in 1..fan {
+                let lo = (100 + k).to_u32()
+                intervals.push((lo, lo + 100u32))
+            }
+            s.reader.cache.graph.rewinds.insert(999_999u32, move intervals)
+
+            let w = Wave { domains: req.domains, parameters: Map.new(), ranked: true, had_issues: true, publication: .ReadOnly }
+            w.cut_queue = .Some(CutQueue {})
+            w.computed.insert(leaf_acc, [blood_core.Output { facet: .Diagnostics, answer: .Blocked([7u8]) }])
+            let f = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0) }
+            for c in callers { let _ = w.invalidated.insert(c); let _ = f.enqueue(c, 0) }
+            let _ = w.invalidated.insert(join_acc)
+            let ji = f.enqueue(join_acc, 0)
+            let band = member_rank(.Access)
+            let prod_before = s.reader.cache.stats.producers
+            let tasks: Vec<Claim> = []
+            let stopped = frontier_tasks(mut f, mut s.reader.cache, mut owner, mut w, QueryStage<WaveRecorder> {}, band, 1024, mut tasks)?
+            assert stopped
+            assert tasks.len() == 0
+            assert s.reader.cache.stats.producers == prod_before
+            for c in callers { assert wave_product_is_refused(w, c) }
+            assert !w.computed.contains(join_acc)
+            assert f.todo[ji].ahead is .Suspect
+            // All 32 siblings share one `clean_prefix` call (at most 2 fixpoint passes over `fan`
+            // intervals for the single `(1, 100)` lowering edge, not `fan * fan`).
+            assert w.rewind_visits > 0 && w.rewind_visits <= 2 * fan
+
+            f.wake(w)?
+            let _ = frontier_tasks(mut f, mut s.reader.cache, mut owner, mut w, QueryStage<WaveRecorder> {}, band, 1024, mut tasks)?
+            assert tasks.len() == 0
+            assert s.reader.cache.stats.producers == prod_before
+            assert wave_product_is_refused(w, join_acc)
         }
     }
 }
