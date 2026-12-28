@@ -651,7 +651,10 @@ test "str plus str refuses with interpolation and push and other operators stay 
             blood.Rejected { diags } => if diags.len() > 0 && diags[0].code is blood.Code.InvalidOperator && diags[0].args.len() == 2 && diags[0].args[1] is blood.DiagArg.Word { text } { text.clone() } else { "other" }
             blood.Unsupported { .. } => "unsupported"
         }
-        assert word.contains("`\"$${a}$${b}\"`") && word.contains("s.push(b)")
+        assert word.contains("`\"$${a}$${b}\"`")
+        assert word.contains("append in place with `s.push(b)`")
+        assert !word.contains("append to an owned copy")
+        assert !word.contains("a.clone()")
     }
     for quiet in [
         "fn f(a: str) -> str { a - \"y\" }",

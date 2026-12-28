@@ -901,7 +901,9 @@ pub fn scalar_closed_op(env: Env, mut s: State, op: std.meta.BinOp, lhs: u32, rh
     if !ok {
         let args: Vec<blood.DiagArg> = [scalar_arg(s.b.g.types, t)]
         if op is std.meta.BinOp.Add && n is blood.TyNode.Str {
-            args.push(blood.DiagArg.Word { text: "`str` has no `+`: interpolate, `\"$${a}$${b}\"` or `\"$${a}y\"`, or append to an owned copy, `let s = a.clone(); s.push(b)`" })
+            let head = "`str` has no `+`: interpolate, `\"$${a}$${b}\"` or `\"$${a}y\"`"
+            let tail = "or append in place with `s.push(b)`"
+            args.push(blood.DiagArg.Word { text: "$head, $tail" })
         }
         fail reject(at, blood.Code.InvalidOperator, args)
     }
