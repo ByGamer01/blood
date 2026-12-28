@@ -49,7 +49,7 @@ pub fn active_trap(d: Decl) -> u32 {
     let found: u32 = NO_NODE
     for i in 0..n {
         let ff = d.focus_flags[i]
-        if (d.kind[i] is NodeKind.Overlay) && (ff & FOCUS_TRAP) != 0 {
+        if (d.kind[i] is .Overlay) && (ff & FOCUS_TRAP) != 0 {
             found = i.to_u32()
         }
     }
@@ -63,7 +63,7 @@ pub fn active_trap_in_layout(d: Decl, l: Laid) -> u32 {
     let found: u32 = NO_NODE
     for i in 0..l.overlays.len() {
         let idx = l.overlays[i].to_u64()
-        if idx < n && (d.kind[idx] is NodeKind.Overlay) && (d.focus_flags[idx] & FOCUS_TRAP) != 0 {
+        if idx < n && (d.kind[idx] is .Overlay) && (d.focus_flags[idx] & FOCUS_TRAP) != 0 {
             found = idx.to_u32()
         }
     }
@@ -90,7 +90,7 @@ pub fn is_focusable(d: Decl, node: u32) -> bool {
 /// Whether `kind` requires non-empty inner content bounds (excluding border/padding) to be usable.
 @inline
 priv fn uses_inner_bounds(kind: NodeKind) -> bool {
-    (kind is NodeKind.Button) || (kind is NodeKind.Input)
+    kind is .Button | .Input
 }
 
 /// Whether laid-out `node` has collapsed out of view (empty visible content bounds for `Button`
@@ -119,12 +119,6 @@ priv fn is_collapsed_in_layout(d: Decl, l: Laid, node: u64) -> bool {
     }
 }
 
-/// Whether `node` holds a real identity, can receive focus, is enabled, and is not collapsed in `l`.
-@inline
-priv fn is_focusable_in_layout(d: Decl, l: Laid, node: u32) -> bool {
-    has_focus_identity(d, node) && !is_collapsed_in_layout(d, l, node.to_u64())
-}
-
 /// Whether laid-out `node` has non-empty own geometry (`inner` for `Button` and `Input`, `rect`
 /// otherwise).
 priv fn has_layout_size(d: Decl, l: Laid, node: u64) -> bool {
@@ -140,31 +134,10 @@ priv fn has_layout_size(d: Decl, l: Laid, node: u64) -> bool {
 /// non-empty `Scroll` viewport (rather than zero-sized itself or hidden by a collapsed container
 /// or non-scroll ancestor). Zero heap allocations (mirrors `node_bounds`'s 128-entry chain).
 priv fn tui_node_is_scroll_clipped(d: Decl, l: Laid, node: u64) -> bool {
-    let n = d.len()
-    if node >= n || l.rect.len() < n || l.inner.len() < n || l.pos_x.len() < n || l.pos_y.len() < n || l.in_x.len() < n || l.in_y.len() < n {
-        return false
-    }
-    if !has_layout_size(d, l, node) || l.cols == 0 || l.rows == 0 {
-        return false
-    }
+    if !has_layout_size(d, l, node) || l.cols == 0 || l.rows == 0 { return false }
     let chain: [u32; 128] = [0u32; 128]
-    let len = 0u64
-    let cur = node.to_u32()
-    let reached_top = false
-    while cur != NO_NODE && len < MAX_TREE_DEPTH {
-        let cu = cur.to_u64()
-        if cu >= n { return false }
-        chain[len] = cur
-        len = len + 1
-        if d.kind[cu] is NodeKind.Overlay {
-            reached_top = true
-            break
-        }
-        cur = d.parent[cu]
-    }
-    if !reached_top && cur != NO_NODE {
-        return false
-    }
+    let len = collect_ancestor_chain(d, l, node, mut chain)
+    if len == 0 { return false }
     let saw_scroll = false
     let has_clip = true
     let cx0 = 0i64
@@ -173,7 +146,7 @@ priv fn tui_node_is_scroll_clipped(d: Decl, l: Laid, node: u64) -> bool {
     let cy1 = l.rows.to_i64()
     let k = len
     while k > 1 {
-        k = k - 1
+        k -= 1
         let a = chain[k].to_u64()
         let st = d.style[a]
         let kind = d.kind[a]
@@ -193,7 +166,7 @@ priv fn tui_node_is_scroll_clipped(d: Decl, l: Laid, node: u64) -> bool {
             if vx1 <= vx0 || vy1 <= vy0 { return false }
             let ix0 = l.in_x[a]
             let iy0 = l.in_y[a]
-            let clip_w = if kind is NodeKind.Scroll {
+            let clip_w = if kind is .Scroll {
                 tui_scroll_content_w(d, l, a, inner.w.to_u64(), inner.h.to_u64())
             } else {
                 inner.w.to_u64()
@@ -203,7 +176,7 @@ priv fn tui_node_is_scroll_clipped(d: Decl, l: Laid, node: u64) -> bool {
             let nx1 = std.num.min<i64>(ix0 + clip_w.to_i64(), vx1)
             let ny1 = std.num.min<i64>(iy0 + inner.h.to_i64(), vy1)
             if nx1 <= nx0 || ny1 <= ny0 { return false }
-            if kind is NodeKind.Scroll {
+            if kind is .Scroll {
                 saw_scroll = true
                 // A non-empty Scroll viewport can reveal any child in its content space;
                 // drop the viewport clip and continue enforcing nested non-scroll clippers.
@@ -235,7 +208,7 @@ pub fn sync_collapsed_focus(mut d: Decl, l: Laid) {
     if l.rect.len() < n { return }
     for i in 0..n {
         let ff = d.focus_flags[i]
-        if (d.kind[i] is NodeKind.Overlay) && (ff & FOCUS_TRAP) != 0 && !is_laid_overlay(l, i.to_u32()) {
+        if (d.kind[i] is .Overlay) && (ff & FOCUS_TRAP) != 0 && !is_laid_overlay(l, i.to_u32()) {
             d.focus_flags[i] = ff & (0xffu8 ^ FOCUS_TRAP)
             ff = d.focus_flags[i]
         }
@@ -249,38 +222,25 @@ pub fn sync_collapsed_focus(mut d: Decl, l: Laid) {
     }
 }
 
-/// Whether `node` lies directly inside `trap`'s subtree without crossing a nested `Overlay`
-/// boundary (matching `focus_child` / `focus_advance`), or anywhere when `trap == NO_NODE`.
-priv fn focus_in_scope(d: Decl, trap: u32, node: u32) -> bool {
+/// Whether `node` belongs to the active focus scope (`trap == NO_NODE` means the whole tree),
+/// stopping at nested `Overlay` boundaries to match `focus_child` and `focus_advance`.
+pub fn in_focus_scope(d: Decl, trap: u32, node: u32) -> bool {
     if trap == NO_NODE { return true }
     let n = d.len()
-    let res: bool = loop (cur: u32 = node, guard: u64 = 0) {
-        if cur == NO_NODE || cur.to_u64() >= n || guard >= MAX_TREE_DEPTH {
-            break false
-        } else if cur == trap {
-            break true
-        } else if d.kind[cur.to_u64()] is NodeKind.Overlay {
-            break false
-        } else {
-            continue(d.parent[cur.to_u64()], guard + 1)
-        }
+    loop (cur: u32 = node, guard: u64 = 0) {
+        if cur == NO_NODE || cur.to_u64() >= n || guard >= MAX_TREE_DEPTH { break false }
+        if cur == trap { break true }
+        if d.kind[cur.to_u64()] is .Overlay { break false }
+        continue(d.parent[cur.to_u64()], guard + 1)
     }
-    res
 }
 
 /// First root node at or after `from` (a node whose `parent` is `NO_NODE`), or `NO_NODE`.
 priv fn next_root(d: Decl, from: u64) -> u32 {
-    let n = d.len()
-    let res: u32 = loop (i: u64 = from) {
-        if i >= n {
-            break NO_NODE
-        } else if d.parent[i] == NO_NODE {
-            break i.to_u32()
-        } else {
-            continue(i + 1)
-        }
+    for i in from..d.len() {
+        if d.parent[i] == NO_NODE { return i.to_u32() }
     }
-    res
+    NO_NODE
 }
 
 /// First traversable child of `cur`, skipping nested `Overlay` subtrees while trapped.
@@ -290,7 +250,7 @@ priv fn focus_child(d: Decl, cur: u32, trap: u32) -> u32 {
     let res: u32 = loop (c: u32 = d.first_child[cur.to_u64()], guard: u64 = 0) {
         if c == NO_NODE || guard > limit {
             break NO_NODE
-        } else if d.kind[c.to_u64()] is NodeKind.Overlay {
+        } else if d.kind[c.to_u64()] is .Overlay {
             continue(d.next_sibling[c.to_u64()], guard + 1)
         } else {
             break c
@@ -308,7 +268,7 @@ priv fn layer_depth(d: Decl, node: u32, trap: u32) -> u64 {
             break hops
         }
         let next_hops = hops + 1
-        if cur == trap || (d.kind[cur.to_u64()] is NodeKind.Overlay) {
+        if cur == trap || (d.kind[cur.to_u64()] is .Overlay) {
             break next_hops
         }
         continue(d.parent[cur.to_u64()], next_hops)
@@ -321,7 +281,7 @@ priv fn layer_depth(d: Decl, node: u32, trap: u32) -> u64 {
 /// on ascent so its siblings cannot bypass `MAX_TREE_DEPTH`.
 priv fn focus_advance(d: Decl, cur: u32, depth: u64, trap: u32) -> (u32, u64) {
     let child = focus_child(d, cur, trap)
-    let eff_depth = if trap == NO_NODE && (d.kind[cur.to_u64()] is NodeKind.Overlay) {
+    let eff_depth = if trap == NO_NODE && (d.kind[cur.to_u64()] is .Overlay) {
         0u64
     } else {
         depth
@@ -335,7 +295,7 @@ priv fn focus_advance(d: Decl, cur: u32, depth: u64, trap: u32) -> (u32, u64) {
                 break (NO_NODE, 0u64)
             } else if trap != NO_NODE && node == trap {
                 break (NO_NODE, 0u64)
-            } else if trap != NO_NODE && d.next_sibling[node.to_u64()] != NO_NODE && (d.kind[d.next_sibling[node.to_u64()].to_u64()] is NodeKind.Overlay) {
+            } else if trap != NO_NODE && d.next_sibling[node.to_u64()] != NO_NODE && (d.kind[d.next_sibling[node.to_u64()].to_u64()] is .Overlay) {
                 continue(d.next_sibling[node.to_u64()], dep, guard + 1)
             } else if d.next_sibling[node.to_u64()] != NO_NODE {
                 break (d.next_sibling[node.to_u64()], dep)
@@ -343,7 +303,7 @@ priv fn focus_advance(d: Decl, cur: u32, depth: u64, trap: u32) -> (u32, u64) {
                 break (next_root(d, node.to_u64() + 1), 0u64)
             } else {
                 let up = d.parent[node.to_u64()]
-                let next_dep = if trap == NO_NODE && (d.kind[up.to_u64()] is NodeKind.Overlay) {
+                let next_dep = if trap == NO_NODE && (d.kind[up.to_u64()] is .Overlay) {
                     layer_depth(d, up, trap)
                 } else if dep > 0 {
                     dep - 1
@@ -362,41 +322,28 @@ priv fn focus_start(d: Decl, trap: u32) -> u32 {
     if trap != NO_NODE { trap } else { next_root(d, 0u64) }
 }
 
-/// First focusable node in pre-order within scope, or `Id.none()`.
-priv fn first_focusable(d: Decl, trap: u32) -> tui.Id {
+/// First focusable node in pre-order within scope, using `f.layout_collapsed` when
+/// `f.layout_synced` is set, or `Id.none()`.
+/// Callers must have refreshed `f.layout_synced` for `d` before calling.
+priv fn first_focusable(f: FocusState, d: Decl, trap: u32) -> tui.Id {
     let limit = d.len()
-    let res: tui.Id = loop (cur: u32 = focus_start(d, trap), depth: u64 = 0u64, guard: u64 = 0u64) {
-        if cur == NO_NODE || guard > limit {
-            break tui.Id.none()
-        } else if is_focusable(d, cur) && focus_in_scope(d, trap, cur) {
+    let use_layout = f.layout_synced
+    loop (cur: u32 = focus_start(d, trap), depth: u64 = 0, guard: u64 = 0) {
+        if cur == NO_NODE || guard > limit { break tui.Id.none() }
+        if is_focusable_with(f, d, cur, use_layout) && in_focus_scope(d, trap, cur) {
             break d.id[cur.to_u64()]
-        } else {
-            let (nx, nd) = focus_advance(d, cur, depth, trap)
-            continue(nx, nd, guard + 1)
         }
+        let (nx, nd) = focus_advance(d, cur, depth, trap)
+        continue(nx, nd, guard + 1)
     }
-    res
 }
 
-/// First focusable node in pre-order within scope using laid-out geometry `l`, or `Id.none()`.
-priv fn first_focusable_with_layout(d: Decl, l: Laid, trap: u32) -> tui.Id {
-    let limit = d.len()
-    let res: tui.Id = loop (cur: u32 = focus_start(d, trap), depth: u64 = 0u64, guard: u64 = 0u64) {
-        if cur == NO_NODE || guard > limit {
-            break tui.Id.none()
-        } else if is_focusable_in_layout(d, l, cur) && focus_in_scope(d, trap, cur) {
-            break d.id[cur.to_u64()]
-        } else {
-            let (nx, nd) = focus_advance(d, cur, depth, trap)
-            continue(nx, nd, guard + 1)
-        }
+/// Returns the index of `target` in `ids[0..len]`, if present.
+priv fn find_trap_id(ids: Vec<tui.Id>, len: u64, target: tui.Id) -> Option<u64> {
+    for i in 0..len {
+        if ids[i] == target { return .Some(i) }
     }
-    res
-}
-
-/// Whether `node` belongs to the active focus scope (`trap == NO_NODE` means the whole tree).
-pub fn in_focus_scope(d: Decl, trap: u32, node: u32) -> bool {
-    focus_in_scope(d, trap, node)
+    .None
 }
 
 /// Synchronizes `f`'s overlay trap stack with `d`, returning the active trap node index.
@@ -420,18 +367,9 @@ priv fn sync_traps_with(mut f: FocusState, d: Decl, trap: u32, is_laid: u32 -> b
             false
         } else {
             let still = d.find(tid)
-            still != NO_NODE && is_laid(still) && (d.kind[still.to_u64()] is NodeKind.Overlay) && (d.focus_flags[still.to_u64()] & FOCUS_TRAP) != 0
+            still != NO_NODE && is_laid(still) && (d.kind[still.to_u64()] is .Overlay) && (d.focus_flags[still.to_u64()] & FOCUS_TRAP) != 0
         }
-        let dup = false
-        if alive {
-            for k in 0..w {
-                if f.trap_ids[k] == tid {
-                    dup = true
-                    break
-                }
-            }
-        }
-        if alive && !dup {
+        if alive && (find_trap_id(f.trap_ids, w, tid) is .None) {
             let eff_sv = if carry is .Some(c) { c } else { sv }
             carry = .None
             f.trap_ids[w] = tid
@@ -441,24 +379,13 @@ priv fn sync_traps_with(mut f: FocusState, d: Decl, trap: u32, is_laid: u32 -> b
             carry = .Some(sv)
         }
     }
-    while f.trap_ids.len() > w {
-        let _ = try { f.trap_ids.pop()? } catch { NotFound {} => tui.Id.none() }
-    }
-    while f.saved.len() > w {
-        let _ = try { f.saved.pop()? } catch { NotFound {} => tui.Id.none() }
-    }
+    f.trap_ids.truncate(w)
+    f.saved.truncate(w)
     if carry is .Some(restored) {
         f.current = restored
     }
     if trap != NO_NODE && (w == 0 || f.trap_ids[w - 1] != trap_id) {
-        let found: Option<u64> = .None
-        for ti in 0..w {
-            if f.trap_ids[ti] == trap_id {
-                found = .Some(ti)
-                break
-            }
-        }
-        if found is .Some(ti) {
+        if find_trap_id(f.trap_ids, w, trap_id) is .Some(ti) {
             // Reordered live overlay brought to top: rotate it above still-live siblings while
             // preserving the current top's focus for when this overlay closes again.
             let restore = f.saved[ti + 1]
@@ -491,32 +418,32 @@ priv fn fnv_mix(h: u64, v: u64) -> u64 {
 @inline
 priv fn sizing_bits(s: tui.Sizing) -> u64 {
     match s {
-        tui.Sizing.Hug => 0u64,
-        tui.Sizing.Fixed { cells } => 1u64 | (cells.to_u64() << 3u64),
-        tui.Sizing.Fill => 2u64 | (1u64 << 3u64),
-        tui.Sizing.FillWeight { weight } => 2u64 | (weight.to_u64() << 3u64),
-        tui.Sizing.Percent { percent } => 3u64 | (percent.to_u64() << 3u64),
+        .Hug => 0,
+        .Fixed(cells) => 1 | (cells.to_u64() << 3),
+        .Fill => 2 | (1 << 3),
+        .FillWeight(weight) => 2 | (weight.to_u64() << 3),
+        .Percent(percent) => 3 | (percent.to_u64() << 3),
     }
 }
 
 @inline
 priv fn kind_bits(k: NodeKind) -> u64 {
     match k {
-        NodeKind.Box => 0u64,
-        NodeKind.Row => 1u64,
-        NodeKind.Col => 2u64,
-        NodeKind.Text => 3u64,
-        NodeKind.RichText => 4u64,
-        NodeKind.Spacer => 5u64,
-        NodeKind.Divider => 6u64,
-        NodeKind.Button => 7u64,
-        NodeKind.Badge => 8u64,
-        NodeKind.Progress => 9u64,
-        NodeKind.Scroll => 10u64,
-        NodeKind.Overlay => 11u64,
-        NodeKind.Canvas => 12u64,
-        NodeKind.Input => 13u64,
-        NodeKind.DividerV => 14u64,
+        .Box => 0,
+        .Row => 1,
+        .Col => 2,
+        .Text => 3,
+        .RichText => 4,
+        .Spacer => 5,
+        .Divider => 6,
+        .Button => 7,
+        .Badge => 8,
+        .Progress => 9,
+        .Scroll => 10,
+        .Overlay => 11,
+        .Canvas => 12,
+        .Input => 13,
+        .DividerV => 14,
     }
 }
 
@@ -537,7 +464,7 @@ pub fn decl_fingerprint(d: Decl) -> u64 {
     for i in 0..n {
         let k = d.kind[i]
         let kb = kind_bits(k)
-        let is_ov = if k is NodeKind.Overlay { 1u64 } else { 0u64 }
+        let is_ov: u64 = if k is .Overlay { 1 } else { 0 }
         let ff = (d.focus_flags[i] & FP_FLAG_MASK).to_u64()
         h = fnv_mix(h, (d.parent[i].to_u64() << 16) | (ff << 8) | kb)
         h = fnv_mix(h, (d.first_child[i].to_u64() << 32) | d.next_sibling[i].to_u64())
@@ -602,7 +529,7 @@ priv fn effective_trap_with(f: FocusState, d: Decl, use_layout: bool) -> u32 {
     if use_layout {
         if f.layout_trap == NO_NODE { return NO_NODE }
         let lu = f.layout_trap.to_u64()
-        if lu < d.len() && (d.kind[lu] is NodeKind.Overlay) && (d.focus_flags[lu] & FOCUS_TRAP) != 0 && d.id[lu] == f.layout_trap_id {
+        if lu < d.len() && (d.kind[lu] is .Overlay) && (d.focus_flags[lu] & FOCUS_TRAP) != 0 && d.id[lu] == f.layout_trap_id {
             return f.layout_trap
         }
     }
@@ -631,9 +558,8 @@ pub fn FocusState.sync(mut f: FocusState, d: Decl) {
     f.layout_kept_scroll_clipped = tui.Id.none()
     let trap = sync_traps_with(mut f, d, active_trap(d)) { _n => true }
     let idx = d.find(f.current)
-    let valid = is_focusable(d, idx) && focus_in_scope(d, trap, idx)
-    if !valid {
-        f.current = first_focusable(d, trap)
+    if !(is_focusable(d, idx) && in_focus_scope(d, trap, idx)) {
+        f.current = first_focusable(f, d, trap)
     }
 }
 
@@ -665,10 +591,10 @@ pub fn FocusState.sync_with_layout(mut f: FocusState, d: Decl, l: Laid) {
     let collapsed = has_id && is_collapsed_in_layout(d, l, idx.to_u64())
     let scroll_clipped = collapsed && tui_node_is_scroll_clipped(d, l, idx.to_u64())
     let keep = has_id && (!collapsed || scroll_clipped)
-    if keep && focus_in_scope(d, trap, idx) {
+    if keep && in_focus_scope(d, trap, idx) {
         if has_layout && scroll_clipped { f.layout_kept_scroll_clipped = f.current }
     } else {
-        f.current = first_focusable_with_layout(d, l, trap)
+        f.current = first_focusable(f, d, trap)
     }
 }
 
@@ -695,7 +621,7 @@ priv fn focus_step(mut f: FocusState, d: Decl, dir: FocusDir) -> bool {
             let can = is_focusable_with(f, d, cur, use_layout)
             let id = d.id[cur.to_u64()]
             let cur_match = !id.is_none() && id == f.current
-            let in_scope = (can || cur_match) && focus_in_scope(d, trap, cur)
+            let in_scope = (can || cur_match) && in_focus_scope(d, trap, cur)
             let hit = can && in_scope
             let is_cur = cur_match && in_scope
             let first2 = if hit && first.is_none() { id } else { first }
@@ -743,7 +669,8 @@ pub fn FocusState.set(mut f: FocusState, d: Decl, target: tui.Id) -> bool {
     let use_layout = focus_layout_matches(f, d)
     let trap = effective_trap_with(f, d, use_layout)
     let idx = d.find(target)
-    let ok = idx != NO_NODE && is_focusable_with(f, d, idx, use_layout) && focus_in_scope(d, trap, idx)
+    let ok = idx != NO_NODE && is_focusable_with(f, d, idx, use_layout)
+        && in_focus_scope(d, trap, idx)
     if !ok { return false }
     let old = f.current
     f.current = target
