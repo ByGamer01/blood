@@ -104,7 +104,11 @@ if text.font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
   accumulating signed trapezoidal area into a reusable Q24.40 signed `i64` fixed-point grid (exact,
   associative addition so opposite edges cancel bit-for-bit regardless of order or winding depth),
   followed by a fused integer row prefix-sum, `u8` quantization
-  (`((min(|acc|, 2^40) * 255 + 2^39) >> 40)`), and zeroing pass. `Placement` is Y-down relative to
+  (`((min(|acc|, 2^40) * 255 + 2^39) >> 40)`), and zeroing pass. Because both modes integrate signed
+  winding area per pixel rather than exact non-zero sub-pixel coverage, overlapping
+  `|winding| >= 2` regions in a partially covered pixel can over-darken it toward `255`, and
+  disjoint opposite-winding sub-pixel contours sharing the same pixel can cancel (potentially
+  yielding an empty mask). `Placement` is Y-down relative to
   the baseline origin (`top` is negative for ascenders, so `pen_y + placed.top` is the top row).
   Empty, out-of-range, degenerate zero-area, and all-zero-coverage glyphs (whose quantized mask has
   no non-zero byte, including tiny positive `pixels_per_em` that round to zero coverage) clear `out`

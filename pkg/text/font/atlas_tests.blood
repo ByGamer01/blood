@@ -1,11 +1,6 @@
 /// Multi-page skyline `Atlas` configuration, placement, growth, LRU eviction, and reset tests.
 namespace text.font
 
-priv fn lcg_next(mut state: u32) -> u32 {
-    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
-    state
-}
-
 priv fn regions_separated(a: Atlas.Region, b: Atlas.Region, padding: u32) -> bool {
     if a.page != b.page {
         return true
@@ -103,11 +98,11 @@ test "places 140 varied atlas rectangles without overlap and preserves padding c
         padding,
     })?
     let placed: Vec<Atlas.Region> = Vec.with_capacity(140)
-    let state: u32 = 0x1234_5678
+    let rng = std.rand.seeded(0x1234_5678)
     let i: u64 = 0
     while i < 140 {
-        let rect_width = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
-        let rect_height = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
+        let rect_width = (1 + rng.below(28)).to_u16()
+        let rect_height = (1 + rng.below(28)).to_u16()
         let .Some(rect) = atlas.place(rect_width, rect_height, 1) else {
             assert false
             return
@@ -281,4 +276,98 @@ test "grows atlas pages vertically by doubling, allocates pages, evicts LRU, and
     assert mp.page(0) == .Some(Atlas.Page {
         width: 64, height: 40, generation: 3, last_used_frame: 7,
     })
+}
+
+priv fn skyline_is_valid(atlas: Atlas, page: u64) -> bool {
+    let nodes = atlas.pages[page].nodes.view_of()
+    if nodes.is_empty() {
+        return false
+    }
+    let cursor: u32 = 0
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = nodes[i]
+        if node.x != cursor || node.width == 0 {
+            return false
+        }
+        if i > 0 && nodes[i - 1].y == node.y {
+            return false
+        }
+        cursor += node.width
+        i += 1
+    }
+    cursor == atlas.config.width.to_u32()
+}
+
+test "handles fragmented 4096-node skylines, multi-node windows, and single-pass compaction" {
+    // 4096 width-1 nodes alternating heights 1 and 2, with a height-3 wall at x = 2048.
+    let frag = Atlas.new(Atlas.Config {
+        width: 4096, initial_height: 3, max_height: 3, max_pages: 1, padding: 0,
+    })?
+    let x: u16 = 0
+    while x < 4096 {
+        let h: u16 = if x == 2048 { 3 } else if (x & 1) == 0 { 1 } else { 2 }
+        assert frag.place(1, h, 1) == .Some(Atlas.Region { page: 0, x, y: 0, width: 1, height: h })
+        x += 1
+    }
+    assert frag.pages[0].nodes.len() == 4096
+    // Every 2049x1 window crosses x = 2048 (height 3) and must fail without mutating the page.
+    let rep: u64 = 0
+    while rep < 16 {
+        assert frag.place(2049, 1, 1) is .None
+        rep += 1
+    }
+    assert frag.pages[0].nodes.len() == 4096
+    // Left half [0, 2048) fits at y = 2, merges with x = 2048, and compacts the 2047-node tail.
+    assert frag.place(2048, 1, 1)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 2, width: 2048, height: 1 })
+    assert frag.pages[0].nodes.len() == 2048
+    assert skyline_is_valid(frag, 0)
+    // Right half [2049, 4096) fits at y = 2 and merges left into one full-width node.
+    assert frag.place(2047, 1, 1)
+        == .Some(Atlas.Region { page: 0, x: 2049, y: 2, width: 2047, height: 1 })
+    assert frag.pages[0].nodes.len() == 1
+    assert skyline_is_valid(frag, 0)
+
+    // Full-width 4096x1 placement covering all 4096 alternating nodes compacts to 1 node.
+    frag.reset()
+    x = 0
+    while x < 4096 {
+        let h: u16 = if (x & 1) == 0 { 1 } else { 2 }
+        assert frag.place(1, h, 2) == .Some(Atlas.Region { page: 0, x, y: 0, width: 1, height: h })
+        x += 1
+    }
+    assert frag.pages[0].nodes.len() == 4096
+    assert frag.place(4096, 1, 2)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 2, width: 4096, height: 1 })
+    assert frag.pages[0].nodes.len() == 1
+    assert frag.pages[0].nodes[0].y == 3 && frag.pages[0].nodes[0].width == 4096
+
+    // Multi-node sliding window (evicting an earlier peak), partial right trim, and left/right
+    // merges including a split that merges directly into its left neighbor with no shift.
+    let win = Atlas.new(Atlas.Config {
+        width: 20, initial_height: 10, max_height: 10, max_pages: 1, padding: 0,
+    })?
+    let cols: [(u16, u16); 4] = [(4, 2), (4, 5), (4, 1), (8, 3)]
+    for (cw, ch) in cols {
+        assert win.place(cw, ch, 1) is .Some(_)
+    }
+    // [0, 10) and [4, 14) hit peak y = 5; [8, 18) drops to max y = 3, trims [12, 20) to [18, 20),
+    // and merges left with [4, 8) at y = 5 -> [0, 4)@2, [4, 18)@5, [18, 20)@3.
+    assert win.place(10, 2, 1)
+        == .Some(Atlas.Region { page: 0, x: 8, y: 3, width: 10, height: 2 })
+    assert win.pages[0].nodes.len() == 3
+    assert win.pages[0].nodes[1].x == 4 && win.pages[0].nodes[1].width == 14
+    assert win.pages[0].nodes[2].x == 18 && win.pages[0].nodes[2].width == 2
+    assert skyline_is_valid(win, 0)
+    // Right merge: [0, 4)@2 + 4x3 -> [0, 18)@5, [18, 20)@3.
+    assert win.place(4, 3, 1)
+        == .Some(Atlas.Region { page: 0, x: 0, y: 2, width: 4, height: 3 })
+    assert win.pages[0].nodes.len() == 2
+    // Split + left merge: [18, 20)@3 + 1x2 -> [0, 19)@5, [19, 20)@3.
+    assert win.place(1, 2, 1)
+        == .Some(Atlas.Region { page: 0, x: 18, y: 3, width: 1, height: 2 })
+    assert win.pages[0].nodes.len() == 2
+    assert win.pages[0].nodes[0].width == 19 && win.pages[0].nodes[1].x == 19
+    assert skyline_is_valid(win, 0)
 }

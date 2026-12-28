@@ -1402,9 +1402,18 @@ priv fn rasterize_collected_into(
 ///
 /// Empty, out-of-range, degenerate zero-area, and all-zero-coverage glyphs (whose quantized mask
 /// has no non-zero byte, including tiny positive `pixels_per_em` that round to zero coverage)
-/// clear `out` and return a zeroed `Placement`. Non-TrueType faces fail with
-/// `Error.Kind.UnsupportedOutline`. Any failure leaves `out` completely untouched, and a failed
-/// accumulation never leaks dirty state into later calls.
+/// clear `out` and return a zeroed `Placement`. Because coverage integrates signed winding area per
+/// pixel in both modes, overlapping `|winding| >= 2` regions inside a partially covered pixel can
+/// over-darken it toward `255`, and disjoint opposite-winding sub-pixel contours sharing one pixel
+/// can cancel (potentially returning an empty mask).
+///
+/// Fails with `Error.Kind.InvalidSize` for non-finite or non-positive `pixels_per_em`,
+/// `Error.Kind.InvalidConfig` for out-of-range `subpixel_phase_x` or non-finite/out-of-range
+/// `ink_luminance`, `Error.Kind.UnsupportedOutline` for non-TrueType faces, and
+/// `Error.Kind.LimitExceeded` when a
+/// segment, bitmap, or raster-work cap is exceeded (plus any outline-decoding `Error` from `face`).
+/// Any failure leaves `out` completely untouched, and a failed accumulation never leaks dirty state
+/// into later calls.
 pub fn Rasterizer.rasterize_into(
     mut rasterizer: Rasterizer,
     face: Face,
