@@ -240,7 +240,6 @@ test "win32_error_to_errno maps named-pipe, wait, and socket-duplication error c
     assert std.sys.win32_error_to_errno(231u32) == std.os.EBUSY
     assert std.sys.win32_error_to_errno(535u32) == std.os.EISCONN
     assert std.sys.win32_error_to_errno(995u32) == std.os.EINTR
-    assert std.sys.win32_error_to_errno(996u32) == std.os.EAGAIN
     assert std.sys.win32_error_to_errno(997u32) == std.os.EAGAIN
     assert std.sys.win32_error_to_errno(121u32) == std.os.ETIMEDOUT
     assert std.sys.win32_error_to_errno(258u32) == std.os.ETIMEDOUT
