@@ -1217,11 +1217,9 @@ pub fn std.rt.win_open(path: str, flags: i32, _mode: u32) -> i32 fails { std.os.
     } catch {
         std.os.Errno { code } => code,
     }
-    let nul_ok: bool = match enc.storage {
-        std.sys.WinWideStorage.Stack => stk.units[enc.len] == 0u16,
-        std.sys.WinWideStorage.Heap => heap[enc.len] == 0u16,
+    if !win_wide_keep_alive_nul(enc, stk, heap.view_of()) {
+        fail std.os.Errno { code: std.os.EINVAL }
     }
-    if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
     if err_code != 0 { fail std.os.Errno { code: err_code } }
     fd_out
 }
