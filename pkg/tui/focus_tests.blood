@@ -34,13 +34,13 @@ priv fn test_build_trap(mut v: tui.View<FocusAction>, with_overlay: bool) {
 
 priv fn test_score(o: Option<i64>) -> i64 {
     match o {
-        Option.Some(value) => value,
-        Option.None => -1000000i64,
+        .Some(value) => value,
+        .None => -1000000,
     }
 }
 
 test "tui_focus_next_prev_wraps_and_skips_disabled" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Mono)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono)
     let v: tui.View<FocusAction> = tui.View.new<FocusAction>(32u64, 40u16, 12u16, pal)
     test_build_cycle(mut v)
     let id_a: tui.Id = v.decl.id[1u64]
@@ -64,7 +64,7 @@ test "tui_focus_next_prev_wraps_and_skips_disabled" {
 }
 
 test "tui_focus_trap_cycles_inside_and_restores_focus" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Mono)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono)
     let base_v: tui.View<FocusAction> = tui.View.new<FocusAction>(32u64, 60u16, 20u16, pal)
     test_build_trap(mut base_v, false)
     let open_v: tui.View<FocusAction> = tui.View.new<FocusAction>(32u64, 60u16, 20u16, pal)
@@ -92,7 +92,7 @@ test "tui_focus_trap_cycles_inside_and_restores_focus" {
 }
 
 test "tui_focus_stacked_traps_unwind_and_fallback_when_saved_missing" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Mono)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono)
     let v0: tui.View<FocusAction> = tui.View.new<FocusAction>(32u64, 40u16, 12u16, pal)
     v0.col_keyed("root") { v =>
         v.button("a", "A", FocusAction.Act)
@@ -180,10 +180,10 @@ test "tui_focus_matches_chord_modifiers_and_release" {
 
 test "tui_focus_fuzzy_score_orders_exact_prefix_boundary_scattered" {
     let empty: Option<i64> = tui.fuzzy_score("", "anything")
-    assert match empty { Option.Some(value) => value == 0i64, Option.None => false }
-    assert match tui.fuzzy_score("zzz", "abc") { Option.None => true, Option.Some(_) => false }
-    assert match tui.fuzzy_score("abcd", "abc") { Option.None => true, Option.Some(_) => false }
-    assert match tui.fuzzy_score("HK", "hello kitty") { Option.Some(_) => true, Option.None => false }
+    assert empty == .Some(0)
+    assert tui.fuzzy_score("zzz", "abc") is .None
+    assert tui.fuzzy_score("abcd", "abc") is .None
+    assert tui.fuzzy_score("HK", "hello kitty") is .Some(_)
     let exact: i64 = test_score(tui.fuzzy_score("abc", "abc"))
     let prefix: i64 = test_score(tui.fuzzy_score("abc", "abcdef"))
     let boundary: i64 = test_score(tui.fuzzy_score("abc", "alpha_beta_charlie"))
@@ -219,7 +219,7 @@ test "tui_focus_filter_commands_ranks_and_clears" {
 
 
 test "r2 fuzzy_score matches folded Unicode scalars without cross-scalar byte matching" {
-    assert tui.fuzzy_score("é", "àĩ") is Option.None
+    assert tui.fuzzy_score("é", "àĩ") is .None
     assert match tui.fuzzy_score("é", "É") { .Some(v) => v > 0i64, .None => false }
     assert match tui.fuzzy_score("İ", "İ") { .Some(v) => v > 0i64, .None => false }
     assert match tui.fuzzy_score("", "é") { .Some(v) => v == 0i64, .None => false }
@@ -264,77 +264,77 @@ test "r11 scroll clipping preserves focus while Tab traps disable zero-size and 
     let app: tui.TestApp<u32> = tui.TestApp.new_mono<u32>(20u16, 10u16)
 
     // Initial focus lands on `before`; Tab focuses `b0` inside the 3-row scroll viewport.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 0u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 0, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.current == id_before
-    assert app.press(terminal.KEY_TAB, 0u8) is Option.None
+    assert app.press(terminal.KEY_TAB, 0) is .None
     assert app.rt.focus.current == id_b0
 
     // Scrolling to offset_y = 5 clips b0 out of view: FOCUS_COLLAPSED is set and Enter is blocked,
     // yet focus stays on b0 instead of jumping to b5 or `before`.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, false, false) }
     let b0_node: u32 = app.rt.view.decl.find(id_b0)
     assert b0_node != NO_NODE && (app.rt.view.decl.focus_flags[b0_node.to_u64()] & FOCUS_COLLAPSED) != 0u8
     assert !is_focusable(app.rt.view.decl, b0_node)
     assert app.rt.focus.current == id_b0
-    assert app.press(terminal.KEY_ENTER, 0u8) is Option.None
+    assert app.press(terminal.KEY_ENTER, 0) is .None
 
     // Scrolling back to 0 leaves b0 focused and activatable again.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 0u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 0, .fixed(3), .Hug, true, false, false) }
     let b0_vis: u32 = app.rt.view.decl.find(id_b0)
     assert b0_vis != NO_NODE && is_focusable(app.rt.view.decl, b0_vis)
     assert app.rt.focus.current == id_b0
-    assert app.press(terminal.KEY_ENTER, 0u8) is Option.Some(_)
+    assert app.press(terminal.KEY_ENTER, 0) is .Some(_)
 
     // Tab from scrolled-out b0 advances to the next visible focusable node (b5), skipping b1..b4.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.current == id_b0
-    assert app.press(terminal.KEY_TAB, 0u8) is Option.None
+    assert app.press(terminal.KEY_TAB, 0) is .None
     assert app.rt.focus.current == id_b5
     let b5_node: u32 = app.rt.view.decl.find(id_b5)
     assert b5_node != NO_NODE && is_focusable(app.rt.view.decl, b5_node)
 
     // Scrolling back to 0 also preserves b5 when clipped below the viewport; re-focus b0 and
     // verify Shift-Tab from scrolled-out b0 moves back to `before`.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 0u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 0, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.current == id_b5
     assert app.rt.focus.set(app.rt.view.decl, id_b0)
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.current == id_b0
-    assert app.press(terminal.KEY_TAB, terminal.MOD_SHIFT) is Option.None
+    assert app.press(terminal.KEY_TAB, terminal.MOD_SHIFT) is .None
     assert app.rt.focus.current == id_before
 
     // A trap_focus overlay still captures focus from scrolled-out b0 and restores b0 on close.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 0u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 0, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.set(app.rt.view.decl, id_b0)
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.current == id_b0
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, true); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, false, true) }
     assert app.rt.focus.in_trap && app.rt.focus.current == id_m1
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, false, false) }
     assert !app.rt.focus.in_trap && app.rt.focus.current == id_b0
 
     // Disabling b0 while scrolled out moves focus away.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, true, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, true, false) }
     assert app.rt.focus.current == id_before
 
     // Zero inner layout size (pad_x = 1 with w = 1) moves focus away even inside a Scroll.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 0u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 0, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.set(app.rt.view.decl, id_b0)
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.fixed(1u16), true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .fixed(1), true, false, false) }
     assert app.rt.focus.current == id_before
 
     // A collapsed Scroll viewport (h = 0) moves focus away.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 0u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 0, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.set(app.rt.view.decl, id_b0)
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(0u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(0), .Hug, true, false, false) }
     assert app.rt.focus.current == id_before
 
     // Removing b0 while scrolled out moves focus away.
-    let _ = app.draw() { v => draw_scroll_list(mut v, 0u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 0, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.set(app.rt.view.decl, id_b0)
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, true, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, true, false, false) }
     assert app.rt.focus.current == id_b0
-    let _ = app.draw() { v => draw_scroll_list(mut v, 5u32, tui.Sizing.fixed(3u16), tui.Sizing.Hug, false, false, false); }
+    let _ = app.draw() { v => draw_scroll_list(mut v, 5, .fixed(3), .Hug, false, false, false) }
     assert app.rt.focus.current == id_before
 }
 
@@ -354,8 +354,8 @@ test "r11 bordered input with empty visible inner bounds cannot receive focus" {
     assert inp_node != NO_NODE && (app.rt.view.decl.focus_flags[inp_node.to_u64()] & FOCUS_COLLAPSED) != 0u8
     assert !is_focusable(app.rt.view.decl, inp_node)
     assert app.rt.focus.current == id_btn
-    assert app.press(terminal.KEY_TAB, 0u8) is Option.None && app.rt.focus.current == id_btn
-    assert app.click(1u16, 0u16) is Option.None && app.rt.focus.current == id_btn
+    assert app.press(terminal.KEY_TAB, 0) is .None && app.rt.focus.current == id_btn
+    assert app.click(1, 0) is .None && app.rt.focus.current == id_btn
     assert !app.rt.focus.set(app.rt.view.decl, id_inp)
 
     // Scroll clipping leaving only the input's top border visible blocks new focus (sync/Tab/click),
@@ -376,8 +376,8 @@ test "r11 bordered input with empty visible inner bounds cannot receive focus" {
     let sinp_node: u32 = sapp.rt.view.decl.find(sid_inp)
     assert sinp_node != NO_NODE && (sapp.rt.view.decl.focus_flags[sinp_node.to_u64()] & FOCUS_COLLAPSED) != 0u8
     assert sapp.rt.focus.current == sid_btn
-    assert sapp.press(terminal.KEY_TAB, 0u8) is Option.None && sapp.rt.focus.current == sid_btn
-    assert sapp.click(1u16, 0u16) is Option.None && sapp.rt.focus.current == sid_btn
+    assert sapp.press(terminal.KEY_TAB, 0) is .None && sapp.rt.focus.current == sid_btn
+    assert sapp.click(1, 0) is .None && sapp.rt.focus.current == sid_btn
     assert !sapp.rt.focus.set(sapp.rt.view.decl, sid_inp)
 
     let _ = sapp.draw() { v =>
@@ -470,7 +470,7 @@ test "r11 filter_commands ranks exact over scattered with stable ties on large i
 }
 
 test "r11 sync_with_layout evaluates collapsedness directly from layout without sync_collapsed_focus" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Mono)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono)
 
     // Zero-sized input (w = 0) before a visible button, with FOCUS_COLLAPSED intentionally unrefreshed.
     let vz: tui.View<FocusAction> = tui.View.new<FocusAction>(16u64, 20u16, 4u16, pal)
@@ -539,7 +539,7 @@ test "r11 sync_with_layout evaluates collapsedness directly from layout without 
 }
 
 test "r16 FocusState next/prev/set skip cached collapsed inputs and invalidate equal-length Decl traps" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Mono)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono)
     let vz: tui.View<FocusAction> = tui.View.new<FocusAction>(16u64, 20u16, 4u16, pal)
     vz.col_keyed("r", .fill()) { v =>
         v.input_box("zero", "hi", width: .fixed(0), height: .fixed(1))
@@ -656,7 +656,7 @@ priv fn r17_nest_boxes_and_ov(mut v: tui.View<FocusAction>, rem: u64, key: str) 
 }
 
 test "r17 non-trapping overlay at depth 127 resets focus layer depth without leaking to siblings" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Mono)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono)
     let v: tui.View<FocusAction> = tui.View.new<FocusAction>(256u64, 20u16, 5u16, pal)
     let go_idx: u32 = 0u32
     v.box_keyed("root", .fill()) { v =>
@@ -669,7 +669,7 @@ test "r17 non-trapping overlay at depth 127 resets focus layer depth without lea
     f.sync_with_layout(v.decl, laid)
     assert !f.current.is_none()
     let first: tui.Id = f.current
-    assert v.decl.find(first) == go_idx && (v.decl.kind[go_idx.to_u64()] is NodeKind.Button)
+    assert v.decl.find(first) == go_idx && v.decl.kind[go_idx.to_u64()] is .Button
     // Tabbing must stay on the single reachable overlay button, not reach `deep` at depth 128.
     let _ = f.next(v.decl)
     assert f.current == first
@@ -729,7 +729,7 @@ priv fn r18_nest_btn(mut v: tui.View<FocusAction>, rem: u64) -> u32 {
 }
 
 test "r18 covered overlay close prunes trap history, stays bounded, and depth 128 is out of scope" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Mono)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono)
     let id_r: tui.Id = tui.Id.root().child("root").child("r")
     let id_a1: tui.Id = tui.Id.root().child("root").child("a").child("1")
     let id_a2: tui.Id = tui.Id.root().child("root").child("a").child("2")
@@ -810,7 +810,7 @@ test "r18 covered overlay close prunes trap history, stays bounded, and depth 12
 }
 
 test "r22 tab preserves scroll-clipped focus when no visible focusable remains" {
-    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Truecolor)
+    let pal: tui.Theme = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Truecolor)
     let l: Laid = Laid.new(16u64)
     let f: FocusState = FocusState.new()
 
