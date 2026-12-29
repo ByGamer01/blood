@@ -240,7 +240,7 @@ priv struct PathOriginFlags {
 /// and `ScopeFrame` (preserving the direct key for `handle`, `heap`, and closure flags). When a
 /// collapsed path under a `ScopeFrame`-bearing root (`root_has_sf`) cannot resolve within
 /// `MAX_TYPE_DEPTH`, sets `(scope_frame: false, contains_scope_frame: true)` so liveness and
-/// open-store consumers keep it conservative (note `flow_seed_moved` skips `path_has_scope_frame`).
+/// open-store consumers keep it conservative while `flow_seed_moved` skips only bare frames.
 /// Pass `root_sf` / `root_cl` when a zero-step root's containment flag is already known.
 priv fn classify_projected_path(
     g: blood.cfg.Cfg,

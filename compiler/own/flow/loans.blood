@@ -263,7 +263,9 @@ priv fn flow_seed_moved(
 ) {
     let .Some(base) = flow_arg_path(ctx.g, ctx.d, arg) else { return }
     let .Some(path) = flow_extend(ctx.d, base, steps) else { return }
-    if path_has_scope_frame(ctx.d, path) { return }
+    // Skip only a bare `ScopeFrame`; `path_has_scope_frame` also matches composites holding other
+    // handles and over-approximates to `true` on `OriginRes.Cut`.
+    if path_is_scope_frame(ctx.d, path) { return }
     let src_ty = sg_arg_ty(ctx.g, arg)
     if ctx.has_storable {
         flow_note_borrow_free(ctx, src_ty, mut loans, mut type_borrow_checked)

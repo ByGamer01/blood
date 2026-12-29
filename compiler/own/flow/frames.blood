@@ -237,7 +237,8 @@ priv fn flow_resolve_frame_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTa
                     let split_bits: Vec<u64> = []
                     let has_split = false
                     for li in own_bits(holders, loans.metas.len()) {
-                        if flow_loan_is_split_half_frame_result(g, d, loans, li) {
+                        if flow_loan_is_split_half_frame_result(g, d, loans, li)
+                            || (loans.metas[li].handed_out && flow_loan_is_frame_backing(g, d, loans, li)) {
                             if !has_split { split_bits = Vec.filled(holders.len(), 0u64); has_split = true }
                             own_set(mut split_bits, 0, li)
                         }
@@ -348,6 +349,10 @@ priv fn flow_strip_self_frame_loans(d: BodyDomains, loans: LoanTable, dst: OwnPa
     let ext = [raw_bits[k] for k in 0..raw_bits.len()]
     for li in own_bits(raw_bits, loans.metas.len()) {
         let meta = loans.metas[li]
+        // A `handed_out` loan's lender is the moved composite (never a bare `ScopeFrame`); its
+        // real provenance lives in `meta.parents`, which may include a `SplitHalf` or sibling
+        // non-frame handle.
+        if meta.handed_out { continue }
         let self_loan = false
         for k in 0..meta.lender_len.to_u64() {
             let lender = loans.lender_pool[meta.lender_off.to_u64() + k]
@@ -795,7 +800,12 @@ priv struct PendingStore {
 priv fn flow_ext_frame_bits(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, bits: Vec<u64>) -> Vec<u64> {
     let ext = [bits[k] for k in 0..bits.len()]
     for li in own_bits(bits, loans.metas.len()) {
-        if flow_loan_is_frame_backing(g, d, loans, li) { own_clear(mut ext, 0, li) }
+        // Keep `handed_out` loans: `flow_escape_source` replaces a moved composite's held loans
+        // (such as `SplitHalf` or sibling non-frame handles) with the minted child loan, whose
+        // lender is the moved `ScopeFrame`-bearing argument.
+        if !loans.metas[li].handed_out && flow_loan_is_frame_backing(g, d, loans, li) {
+            own_clear(mut ext, 0, li)
+        }
     }
     ext
 }
