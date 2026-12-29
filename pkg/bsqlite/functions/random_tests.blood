@@ -343,3 +343,208 @@ test "c_bs_set_random_seed validates length, handle, poison, and read-only memor
         assert c_bs_set_random_seed(db, seed32) == ABI_MISUSE
     }
 }
+
+priv fn rt_step_count(mut st: Statement, mut db: Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0u64
+    loop {
+        match st.step(mut db)? {
+            .Row => n += 1u64,
+            .Done => break,
+        }
+    }
+    n
+}
+
+test "LIMIT and OFFSET with random and randomblob work when seeded and fail when unseeded" {
+    provide { std.sys.MemFs } {
+        let seed: [u8; 32] = [0x2du8; 32]
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "CREATE TABLE t(x INT);
+             INSERT INTO t VALUES (1), (2), (3), (4), (5);
+             CREATE TABLE dst(x INT);
+             CREATE TABLE trig_src(k INT);
+             CREATE TABLE trig_plain(x INT);
+             CREATE TABLE trig_sub(x INT);
+             CREATE TABLE trig_inner(x INT);
+             CREATE VIEW v_lim AS SELECT x FROM t ORDER BY x LIMIT length(randomblob(2));
+             CREATE TRIGGER tr_plain AFTER INSERT ON trig_src BEGIN
+                 INSERT INTO trig_plain SELECT x FROM t ORDER BY x LIMIT length(randomblob(2)) OFFSET length(randomblob(1));
+             END;
+             CREATE TRIGGER tr_sub AFTER INSERT ON trig_src BEGIN
+                 INSERT INTO trig_sub SELECT x FROM t WHERE x >= (SELECT 1) ORDER BY x LIMIT length(randomblob(2)) OFFSET (random() & 0) + 1;
+             END;
+             CREATE TRIGGER tr_inner AFTER INSERT ON trig_src BEGIN
+                 INSERT INTO trig_inner SELECT x FROM t WHERE x = (SELECT x FROM t ORDER BY x LIMIT length(randomblob(1)) OFFSET length(randomblob(2)));
+             END;"
+        )?
+
+        // Unseeded: direct, OFFSET, comma-swap, subquery, derived table, view, DML subquery, and trigger all fail closed.
+        assert (try db.query("SELECT x FROM t LIMIT abs(random() % 5)")) is .Err(.UnseededRandom)
+        assert (try db.query("SELECT 1 LIMIT length(randomblob(1))")) is .Err(.UnseededRandom)
+        assert (try db.query("SELECT x FROM t ORDER BY x LIMIT 2 OFFSET length(randomblob(1))")) is .Err(.UnseededRandom)
+        assert (try db.query("SELECT x FROM t ORDER BY x LIMIT (random() & 0) + 1, length(randomblob(2))")) is .Err(.UnseededRandom)
+        assert (try db.query("SELECT (SELECT x FROM t ORDER BY x LIMIT length(randomblob(1)))")) is .Err(.UnseededRandom)
+        assert (try db.query("SELECT x FROM t WHERE x IN (SELECT x FROM t LIMIT length(randomblob(1)))")) is .Err(.UnseededRandom)
+        assert (try db.query("SELECT * FROM (SELECT x FROM t LIMIT length(randomblob(1)))")) is .Err(.UnseededRandom)
+        assert (try db.query("SELECT * FROM v_lim")) is .Err(.UnseededRandom)
+        assert (try db.exec("INSERT INTO dst VALUES ((SELECT x FROM t ORDER BY x LIMIT length(randomblob(1))))")) is .Err(.UnseededRandom)
+        assert (try db.exec("INSERT INTO trig_src VALUES (1)")) is .Err(.UnseededRandom)
+        // Short-circuited OFFSET under LIMIT 0 and outer LIMIT 0 describe do not draw from the RNG.
+        assert db.query("SELECT 1 LIMIT 0 OFFSET random()")?.len() == 0u64
+        assert db.query("SELECT (SELECT x FROM t LIMIT length(randomblob(1))) LIMIT 0")?.len() == 0u64
+
+        // Prepared before seeding across start_read, start_bound_select, start_join, and subquery.
+        let st_notbl = db.prepare("SELECT 1 LIMIT (random() & 1)")?
+        let st_tbl_r = try db.prepare("SELECT x FROM t ORDER BY x LIMIT (random() & 1) + 1")
+        let st_tbl = match move st_tbl_r {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = try checked_finish(move st_notbl, mut db); fail e }
+        }
+        let st_join_r = try db.prepare("SELECT a.x FROM t a JOIN t b ON a.x = b.x ORDER BY a.x LIMIT (random() & 1) + 1")
+        let st_join = match move st_join_r {
+            .Ok(s) => move s,
+            .Err(e) => {
+                let _ = try checked_finish(move st_tbl, mut db)
+                let _ = try checked_finish(move st_notbl, mut db)
+                fail e
+            }
+        }
+        let st_sub_r = try db.prepare("SELECT (SELECT x FROM t ORDER BY x LIMIT length(randomblob(2)) OFFSET (random() & 0) + 1)")
+        let st_sub = match move st_sub_r {
+            .Ok(s) => move s,
+            .Err(e) => {
+                let _ = try checked_finish(move st_join, mut db)
+                let _ = try checked_finish(move st_tbl, mut db)
+                let _ = try checked_finish(move st_notbl, mut db)
+                fail e
+            }
+        }
+        let st_par_r = try db.prepare("SELECT x FROM t ORDER BY x LIMIT ? + (random() & 0) OFFSET length(randomblob(1))")
+        let st_par = match move st_par_r {
+            .Ok(s) => move s,
+            .Err(e) => {
+                let _ = try checked_finish(move st_sub, mut db)
+                let _ = try checked_finish(move st_join, mut db)
+                let _ = try checked_finish(move st_tbl, mut db)
+                let _ = try checked_finish(move st_notbl, mut db)
+                fail e
+            }
+        }
+        let prep_res = try {
+            assert (try st_notbl.step(mut db)) is .Err(.UnseededRandom)
+            let _ = try st_notbl.reset(mut db)
+            assert (try st_tbl.step(mut db)) is .Err(.UnseededRandom)
+            let _ = try st_tbl.reset(mut db)
+            assert (try st_join.step(mut db)) is .Err(.UnseededRandom)
+            let _ = try st_join.reset(mut db)
+            assert (try st_sub.step(mut db)) is .Err(.UnseededRandom)
+            let _ = try st_sub.reset(mut db)
+            st_par.bind(1, .Int(2))?
+            assert (try st_par.step(mut db)) is .Err(.UnseededRandom)
+            let _ = try st_par.reset(mut db)
+
+            // Seed now: verify each prepared statement draws exactly once per step/reset cycle.
+            db.set_random_seed(seed)?
+            let nonce: u64 = 0u64
+            for _ in 0u64..4u64 {
+                let blk = rt_expected_block(seed, nonce, 0u32)
+                let want = (std.bytes.load_u64_le(blk, 0) & 1u64)
+                assert rt_step_count(mut st_notbl, mut db)? == want
+                st_notbl.reset(mut db)?
+                nonce += 1u64
+            }
+            for _ in 0u64..4u64 {
+                let blk = rt_expected_block(seed, nonce, 0u32)
+                let want = (std.bytes.load_u64_le(blk, 0) & 1u64) + 1u64
+                assert rt_step_count(mut st_tbl, mut db)? == want
+                st_tbl.reset(mut db)?
+                nonce += 1u64
+            }
+            for _ in 0u64..4u64 {
+                let blk = rt_expected_block(seed, nonce, 0u32)
+                let want = (std.bytes.load_u64_le(blk, 0) & 1u64) + 1u64
+                assert rt_step_count(mut st_join, mut db)? == want
+                st_join.reset(mut db)?
+                nonce += 1u64
+            }
+            assert st_sub.step(mut db)? is .Row
+            assert st_sub.column(0)? is .Int(2)
+            st_sub.reset(mut db)?
+
+            st_par.bind(1, .Int(2))?
+            assert st_par.step(mut db)? is .Row
+            assert st_par.column(0)? is .Int(2)
+            assert st_par.step(mut db)? is .Row
+            assert st_par.column(0)? is .Int(3)
+            assert st_par.step(mut db)? is .Done
+            st_par.reset(mut db)?
+        }
+        let fp = try checked_finish(move st_par, mut db)
+        let fs = try checked_finish(move st_sub, mut db)
+        let fj = try checked_finish(move st_join, mut db)
+        let ft = try checked_finish(move st_tbl, mut db)
+        let fn0 = try checked_finish(move st_notbl, mut db)
+        prep_res?; fp?; fs?; fj?; ft?; fn0?
+
+        // Direct seeded queries: exact single-draw nonce check, OFFSET, comma-swap, params, subqueries, view, and triggers.
+        db.set_random_seed(seed)?
+        let r0 = std.bytes.load_u64_le(rt_expected_block(seed, 0u64, 0u32), 0).to_i64()
+        let rem0 = r0 % 5i64
+        let want0: u64 = (if rem0 < 0i64 { 0i64 - rem0 } else { rem0 }).to_u64()
+        assert db.query("SELECT x FROM t ORDER BY x LIMIT abs(random() % 5)")?.len() == want0
+        // Next random() must observe nonce 1 (LIMIT evaluated once, not twice).
+        let r1 = std.bytes.load_u64_le(rt_expected_block(seed, 1u64, 0u32), 0).to_i64()
+        assert rt_query_int(mut db, "SELECT random()")? == r1
+
+        assert db.query("SELECT 1 LIMIT length(randomblob(1))")?.len() == 1u64
+        let off_rs = db.query("SELECT x FROM t ORDER BY x LIMIT 2 OFFSET length(randomblob(1))")?
+        assert off_rs.len() == 2u64
+        assert off_rs.rows[0].vals[0] is .Int(2)
+        assert off_rs.rows[1].vals[0] is .Int(3)
+
+        let swap_rs = db.query("SELECT x FROM t ORDER BY x LIMIT length(randomblob(1)), length(randomblob(2))")?
+        assert swap_rs.len() == 2u64
+        assert swap_rs.rows[0].vals[0] is .Int(2)
+        assert swap_rs.rows[1].vals[0] is .Int(3)
+
+        let qp = db.query_params("SELECT x FROM t ORDER BY x LIMIT ? + (random() & 0)", [.Int(2)])?
+        assert qp.len() == 2u64
+
+        assert rt_query_int(mut db, "SELECT (SELECT x FROM t ORDER BY x LIMIT length(randomblob(3)) OFFSET length(randomblob(1)))")? == 2
+        assert db.query("SELECT (SELECT x FROM t LIMIT (random() & 0))")?.rows[0].vals[0] is .Null
+        assert rt_query_int(mut db, "SELECT count(*) FROM t WHERE x IN (SELECT x FROM t ORDER BY x LIMIT length(randomblob(2)))")? == 2
+        assert rt_query_int(mut db, "SELECT count(*) FROM (SELECT x FROM t ORDER BY x LIMIT length(randomblob(3)))")? == 3
+        let _ = db.exec("PRAGMA trusted_schema = OFF")?
+        assert rt_query_int(mut db, "SELECT count(*) FROM v_lim")? == 2
+        let _ = db.exec("PRAGMA trusted_schema = ON")?
+        assert rt_query_int(mut db, "SELECT count(*) FROM v_lim")? == 2
+
+        // Prepared DML subquery with LIMIT/OFFSET referencing ? and random()/randomblob().
+        let st_ins = db.prepare("INSERT INTO dst VALUES ((SELECT x FROM t ORDER BY x LIMIT ? + (random() & 0) OFFSET length(randomblob(1))))")?
+        let ins_res = try {
+            st_ins.bind(1, .Int(1))?
+            assert st_ins.step(mut db)? is .Done
+        }
+        let fi = try checked_finish(move st_ins, mut db)
+        ins_res?; fi?
+        assert rt_query_int(mut db, "SELECT x FROM dst")? == 2
+
+        // Trigger bodies (plain mu_source, subquery-bearing open_command, and nested trigger subquery).
+        let _ = db.exec("INSERT INTO trig_src VALUES (1)")?
+        assert rt_query_int(mut db, "SELECT sum(x) FROM trig_plain")? == 5
+        assert rt_query_int(mut db, "SELECT sum(x) FROM trig_sub")? == 5
+        assert rt_query_int(mut db, "SELECT x FROM trig_inner")? == 3
+
+        // EXISTS, correlated DML subquery (fresh draw per row), and compound LIMIT.
+        assert rt_query_int(mut db, "SELECT EXISTS (SELECT x FROM t LIMIT (random() & 0))")? == 0
+        assert rt_query_int(mut db, "SELECT EXISTS (SELECT x FROM t LIMIT length(randomblob(1)))")? == 1
+        let _ = db.exec("CREATE TABLE upd(k INT, v INT); INSERT INTO upd VALUES (1, 0), (2, 0), (3, 0);")?
+        db.set_random_seed(seed)?
+        let _ = db.exec("UPDATE upd SET v = (SELECT x FROM t WHERE t.x = upd.k LIMIT (random() & 1))")?
+        let r3 = std.bytes.load_u64_le(rt_expected_block(seed, 3u64, 0u32), 0).to_i64()
+        assert rt_query_int(mut db, "SELECT random()")? == r3
+        assert db.query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT length(randomblob(2))")?.len() == 2u64
+    }
+}

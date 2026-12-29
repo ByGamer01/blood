@@ -164,3 +164,54 @@ test "sql.sqlite.Open seeds writer, WAL readers, and reopened connections indepe
         assert rb_tok != w2_tok
     }
 }
+
+priv layer FailAfterRandom(counter: std.sync.Shared<std.sync.Atomic<u64>>, ok_calls: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let id: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(counter, |a: std.sync.Atomic<u64>| -> u64 {
+            std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+        })
+        if id >= ok_calls { fail std.os.Errno { code: std.os.EIO } }
+        Vec.filled(n, ((id + 1u64) & 0xffu64).to_u8())
+    }
+}
+
+test "sql.sqlite.Open falls back to seeded writer on reader seed failure and drops failed reader reopen" {
+    if !supports_wal_readers() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rand-rf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "rf.db")
+
+        provide { std.sys.Random.Fixed, Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE t(x INT); INSERT INTO t VALUES (7)")?
+        }
+
+        // Initial open: writer (0) and reader 1 (1) succeed, reader 2 (2) fails -> 0 readers, writer stays seeded.
+        let c1 = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move c1)
+        provide { FailAfterRandom(c1, 2u64) } {
+            let p1 = pool_open(db_path, 2u64, DEFAULT_BUSY_TIMEOUT_MS)?
+            defer pool_close(move p1)
+            assert pool_reader_count(p1) == 0u64
+            let w = acquire_writer(p1)?
+            let wr = try w.db.query("SELECT length(randomblob(16))")
+            release_writer(p1, move w, false)
+            assert wr?.rows[0].vals[0] is .Int(16)
+        }
+
+        // Reopen: writer (0) + 2 readers (1, 2) succeed; replacing a poisoned reader (3) fails -> slot dropped (2 -> 1).
+        let c2 = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move c2)
+        provide { FailAfterRandom(c2, 3u64) } {
+            let p2 = pool_open(db_path, 2u64, DEFAULT_BUSY_TIMEOUT_MS)?
+            defer pool_close(move p2)
+            assert pool_reader_count(p2) == 2u64
+            let r = match move std.sync.Channel.try_recv<Conn>(p2.readers) {
+                .Ok(c) => move c,
+                .Err(_) => fail sql.Error.Internal,
+            }
+            release_reader(p2, move r, true)
+            assert pool_reader_count(p2) == 1u64
+        }
+    }
+}

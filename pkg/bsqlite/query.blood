@@ -699,6 +699,14 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
     env.statements += 1
     if mode.depth == 0 && !(env.pass is .Describe) { stamp_sql_clock(mut p) }
     q.sql = live_sql(p)
+    env.sql = q.sql
+    if q.bounds.len() > 0 && !(env.pass is .Describe) && !env.describe_only {
+        let has_rand = limit_plan_has_random(q.bounds[0])
+        let vals: [OwnedVal] = if env.view_stack.len() > 0 { [] } else { env.params }
+        apply_limit_plan(mut q, q.bounds[0], vals, q.sql)?
+        q.bounds.clear()
+        if has_rand { env.used_nondet = true }
+    }
     q.lexical_probe = env.lexical_probe is .Active
     let start: u64 = env.tables.len()
     let first_cte = env.bindings.len()

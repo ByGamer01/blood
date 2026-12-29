@@ -78,6 +78,7 @@ priv struct Scope {
     priv trust_check: TrustCheck = .Enforce,
     priv saw_untrusted: bool = false,
     priv trust_rejected: bool = false,
+    priv sql: SqlState = SqlState {},
     priv hash_key: std.crypto.SipKey,
 }
 
@@ -408,7 +409,7 @@ priv fn bind_result(mut q: Query, target: ExprId, kind: SubqueryKind, rel: Relat
 priv fn parse_subquery(sub: Subquery, mut env: Scope) -> Query fails { Error } {
     if sub.values.len() > 0 {
         let c = parse_read(sub.sql, [], .Some(SlotSource { uses: sub.uses.view_of(), base: sub.base }))?
-        resolve_operands(mut c, sub.values.view_of())?
+        resolve_scoped_operands(mut c, sub.values.view_of(), mut env)?
         propagate_deferred_values(mut c, sub.values.view_of())
         return c
     }
@@ -1125,7 +1126,7 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
     if src.sql.len > 0 {
         let child: Query = if src.values.len() > 0 {
             let c = parse_read(src.sql, [], .Some(SlotSource { uses: src.uses.view_of(), base: src.base }))?
-            resolve_operands(mut c, src.values.view_of())?
+            resolve_scoped_operands(mut c, src.values.view_of(), mut env)?
             propagate_deferred_values(mut c, src.values.view_of())
             c
         } else { child_query(mut env, src.sql, src.base)? }
