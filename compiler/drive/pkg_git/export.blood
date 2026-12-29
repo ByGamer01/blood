@@ -143,7 +143,7 @@ priv fn pkg_git_export_workspace_manifests_staged(
     pkg_git_prefetch_missing_blobs(mirror_abs, tree_spec, .Some(root_paths), proto)?
     pkg_git_extract_manifest_blobs(mirror_abs, wt, root_entries, mut written)?
     let disk = blood.drive_core.system_disk()
-    let ws = try { blood.drive_core.pkg_read_workspace(mut disk, "$wt/workspace.blood")? } catch {
+    let ws = try { blood.drive_core.pkg_read_external_workspace(mut disk, "$wt/workspace.blood")? } catch {
         err => fail pkg_workspace_fault(err)
     }
     let patterns = pkg_ws_compile_patterns(ws.members)?
@@ -375,7 +375,7 @@ priv fn pkg_resolve_monorepo_member(repo_root: str, dep_name: str) -> Option<str
     let root = blood.drive_core.trim_trailing_seps(repo_root)
     let ws_path = "$root/workspace.blood"
     let disk = blood.drive_core.system_disk()
-    let ws = try { blood.drive_core.pkg_read_workspace(mut disk, ws_path)? } catch {
+    let ws = try { blood.drive_core.pkg_read_external_workspace(mut disk, ws_path)? } catch {
         blood.drive_core.WorkspaceFault.Missing { .. } => return .None
         err => fail pkg_workspace_fault(err)
     }
@@ -428,7 +428,7 @@ priv fn pkg_resolve_monorepo_member(repo_root: str, dep_name: str) -> Option<str
                     }
                     "$full/package.blood"
                 }
-                let manifest = try { blood.drive_core.pkg_read_package(mut disk, manifest_path)? } catch {
+                let manifest = try { blood.drive_core.pkg_read_external_package(mut disk, manifest_path)? } catch {
                     blood.drive_core.WorkspaceFault.Missing { .. } => continue
                     err => fail pkg_workspace_fault(err)
                 }

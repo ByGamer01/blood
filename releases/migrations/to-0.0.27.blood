@@ -55,6 +55,11 @@
 //   `std.compress.zstd.compress_with_scratch_into` keeps the same parameter and
 //   return types (reformatted onto multiple lines alongside new
 //   `compress_options_with_scratch_into`).
+// - Root `Grant` entries in `package.blood` and `workspace.blood` now require
+//   `source: .Blood` or `source: .Git { url, path? }` (matching `Dep.source`
+//   without revision or hash selectors). Add `source:` manually (required for
+//   pure-wrapper FFI grants), or remove the
+//   old `Grant` entry first and run `blood pkg lock` to print a new snippet.
 
 Migration {
     schema_version: 1
