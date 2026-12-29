@@ -365,20 +365,16 @@ priv fn pkg_git_write_manifest_file(dest_path: str, mode: str, body: [u8]) needs
     let fd = try { std.sys.Fs.open(dest_path, .CreateNew)? } catch {
         std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create manifest file $path: $kind" }
     }
-    let write_err: Option<std.sys.IoError> = if body.len > 0u64 {
-        try {
-            std.sys.Fs.write_all(fd, body)?
-            .None
-        } catch { e => .Some(e) }
-    } else {
-        .None
+    defer std.sys.Fs.close_quiet(move fd)
+    if body.len > 0u64 {
+        try { std.sys.Fs.write_all(fd, body)? } catch {
+            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot write manifest file $path: $kind" }
+        }
     }
-    if write_err is .None && mode == "100755" && !std.os.windows() {
-        let _ = try std.os.fchmod(fd.borrow().raw_fd(), 493u32)
-    }
-    std.sys.Fs.close_quiet(move fd)
-    if write_err is .Some(e) {
-        fail PkgFault { why: "cannot write manifest file ${e.path}: ${e.kind}" }
+    if mode == "100755" && !std.os.windows() {
+        try { std.os.fchmod(fd.borrow().raw_fd(), 0o755u32)? } catch {
+            std.os.Errno { code } => fail PkgFault { why: "cannot set mode on manifest file: ${blood.drive_core.io_code_text(dest_path, code)}" }
+        }
     }
 }
 
