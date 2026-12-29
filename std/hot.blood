@@ -6,8 +6,9 @@
 /// slots on a host that has one, or — freestanding `wasm32`, where `mmap` answers `MAP_FAILED` —
 /// a zeroed 64 KiB aligned heap carve of 1,024 slots published with its capacity in reserved slot
 /// 0, so bump allocation stays in bounds. Every verb validates slot bounds, 48-bit generation,
-/// 4-state atomic lifecycle (`FREE`/`IDLE`/`TAKEN`/`BUSY`), thread ownership (`current_tid`: a
-/// non-zero per-thread identity; fiber id in the VM), `(size_of<T>(), align_of<T>())`, and a 128-bit box
+/// 4-state atomic lifecycle (`FREE`/`IDLE`/`TAKEN`/`BUSY`), thread ownership (a non-zero,
+/// non-recycling per-thread lifetime ID cached in `std.rt.TLS_HOT_TID`; per-fiber in the VM),
+/// `(size_of<T>(), align_of<T>())`, and a 128-bit box
 /// tag binding nominal type identity (including phantom arguments) to the structural state ABI.
 /// These checks run before touching the heap cell, so arbitrary `u64` values,
 /// stale/recycled handles, same-layout type confusions, and unauthorized cross-thread accesses
@@ -50,8 +51,8 @@ namespace std.hot;
 /// ([[HotLeaseUnwindNode]]s, innermost first) currently holding a `BUSY` lease inside an
 /// `@export` frame. `@__blood_export_unwind` walks it before `_longjmp` and transitions every
 /// matching lease of the unwinding frame from `BUSY` to `TAKEN` (stamping this thread's
-/// `current_tid` as owner, matching `hot_slot_mark_taken`) so a trap in a callback never leaves
-/// a slot permanently `BUSY`.
+/// `std.rt.TLS_HOT_TID` as owner, matching `hot_slot_mark_taken`) so a trap in a callback never
+/// leaves a slot permanently `BUSY`.
 pub const TLS_HELD_HOT_LEASE: u64 = 264u64;
 
 /// `std.rt.RtTls` word 34 (byte 272): hot-lease trap-unwind ABI version stamped by
@@ -62,8 +63,9 @@ pub const TLS_HELD_HOT_LEASE: u64 = 264u64;
 pub const TLS_HOT_LEASE_UNWIND_ABI: u64 = 272u64;
 
 /// Protocol version stored in [[TLS_HOT_LEASE_UNWIND_ABI]] by a runtime whose
-/// `@__blood_export_unwind` runs `@__blood_hot_unwind`.
-pub const HOT_LEASE_UNWIND_ABI: u64 = 1u64;
+/// `@__blood_export_unwind` runs `@__blood_hot_unwind` (v2 stamps the non-recycling
+/// `std.rt.TLS_HOT_TID` lifetime ID instead of the `@__blood_tls_tid` address).
+pub const HOT_LEASE_UNWIND_ABI: u64 = 2u64;
 
 /// The trap-unwind protocol `std.hot` and `compiler/llvm/llvm_crash_unwind.blood`
 /// (`write_hot_unwind`) share, stated once: [[TLS_HELD_HOT_LEASE]], [[TLS_HOT_LEASE_UNWIND_ABI]],
@@ -107,7 +109,9 @@ priv fn hot_box_tag<T: ?Discard>() -> (u64, u64) {
     std.hash.blake3_tag(key, hot_type_id_lo<T>(), hot_type_id_hi<T>(), hot_state_abi_lo<T>(), hot_state_abi_hi<T>())
 }
 
-priv const BOX_DOMAIN: [u32; 8] = std.hash.derive_key_cv_short("blood.hot_box_tag.v1")
+/// v2 separates handles whose slot `owner_tid` holds a non-recycling `std.rt.TLS_HOT_TID` from
+/// older images that stored the `@__blood_tls_tid` address.
+priv const BOX_DOMAIN: [u32; 8] = std.hash.derive_key_cv_short("blood.hot_box_tag.v2")
 priv const BOX_KEY_0: u32 = BOX_DOMAIN[0]
 priv const BOX_KEY_1: u32 = BOX_DOMAIN[1]
 priv const BOX_KEY_2: u32 = BOX_DOMAIN[2]
