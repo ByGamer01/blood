@@ -479,7 +479,7 @@ priv struct ReflectionFile {
 @derive(Copy)
 priv struct ReflectionSymbolMatch {
     priv file: u64
-    priv kind: proto.gen.DescriptorMetadata.Symbol.Kind
+    priv kind: proto.gen.DescriptorMetadata.SymbolKind
 }
 
 /// Raw descriptors plus indexes for symbols, services and extensions. Registration validates all

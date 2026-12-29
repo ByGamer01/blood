@@ -18,11 +18,11 @@ pub struct DescriptorMetadata.File {
 
 pub struct DescriptorMetadata.Symbol {
     pub name: str
-    pub kind: DescriptorMetadata.Symbol.Kind
+    pub kind: DescriptorMetadata.SymbolKind
 }
 
 @derive(Copy, Eq)
-pub enum DescriptorMetadata.Symbol.Kind {
+pub enum DescriptorMetadata.SymbolKind {
     Message,
     Field,
     Oneof,
@@ -47,13 +47,13 @@ pub struct DescriptorMetadata.Options {
 }
 
 pub struct DescriptorMetadata.Error {
-    pub kind: DescriptorMetadata.Error.Kind
+    pub kind: DescriptorMetadata.ErrorKind
     pub at: u64
     pub message: str
 }
 
 @derive(Copy, Eq)
-pub enum DescriptorMetadata.Error.Kind {
+pub enum DescriptorMetadata.ErrorKind {
     InvalidDescriptor,
     FileLimit,
     NestingLimit,
@@ -114,7 +114,7 @@ priv fn MetadataBuilder.record_symbol(
     mut b: MetadataBuilder,
     scope: str,
     name: str,
-    kind: DescriptorMetadata.Symbol.Kind,
+    kind: DescriptorMetadata.SymbolKind,
     span: Span,
 ) fails { DescriptorMetadata.Error } {
     let qualified = b.claim_symbol(scope, name, span.offset)?
@@ -174,7 +174,7 @@ priv fn collect_message_metadata(
 }
 
 priv fn metadata_error(fault: DescFault) -> DescriptorMetadata.Error {
-    let kind: DescriptorMetadata.Error.Kind = match fault.kind {
+    let kind: DescriptorMetadata.ErrorKind = match fault.kind {
         .InvalidDescriptor => .InvalidDescriptor,
         .FileLimit => .FileLimit,
         .NestingLimit => .NestingLimit,
