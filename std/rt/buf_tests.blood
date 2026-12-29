@@ -1922,6 +1922,19 @@ test "tune_glibc_mmap covers 32 MiB + guard with 2x trim and skips under sanitiz
     tls_set(TLS_FLAGS, saved_tls)
 }
 
+test "pool_start settles ROOT_GLIBC_ONCE on Linux even below 128 KiB heap bytes" {
+    if !std.os.linux() || std.perf.steps() != 0u64 { return }
+    if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return }
+    if pool_state() == POOL_IDLE && !host_multi_threaded() {
+        let saved_hb: u64 = rt_state_get(STATE_HEAP_BYTES)
+        rt_state_set(STATE_HEAP_BYTES, 0u64)
+        std.rt.atomic_store_at<u32>(root_at(ROOT_GLIBC_ONCE), 0u32, std.sync.Ordering.Release)
+        let _ = pool_start()
+        rt_state_set(STATE_HEAP_BYTES, saved_hb)
+    }
+    assert std.rt.atomic_load_at<u32>(root_at(ROOT_GLIBC_ONCE), std.sync.Ordering.Acquire) == 1u32
+}
+
 test "an 8 MiB buffer regrows cleanly to 16 MiB keeping sentinels and zero guard" {
     let cap1: u64 = 1048576u64
     let h = buf_alloc_checked(cap1, 8u64, 0u64)
