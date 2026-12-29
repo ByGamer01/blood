@@ -2782,12 +2782,12 @@ test "P1: -U -r keeps a replacement's newline and --json sees $0 across the bloc
     let p_ol: [u8] = b"dir/f.txt"
     let cur_ol: PcreReplayCursor = PcreReplayCursor {}
     let out_ol: std.bytes.Bytes = std.bytes.Bytes.new()
-    let open_ol: bool = emit_multi_replace_block(mut out_ol, p_ol, d_ol, blk_ol, "X\nY\n", o_ol, fmt_ol, e_ol, true, mut cur_ol)
+    let open_ol: bool = emit_multi_replace_block(mut out_ol, p_ol, d_ol, blk_ol, "X\nY\n", o_ol, fmt_ol, e_ol, true, mut cur_ol, .None)
     assert !open_ol && (out_ol).to_str()? == "X\ndir/f.txt:Y\n"
     let empty_ol: std.bytes.Bytes = std.bytes.Bytes.new()
-    let empty_open: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, true, mut cur_ol)
+    let empty_open: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, true, mut cur_ol, .None)
     assert empty_open && empty_ol.len() == 0
-    let empty_stay: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, false, mut cur_ol)
+    let empty_stay: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, false, mut cur_ol, .None)
     assert !empty_stay && empty_ol.len() == 0
 }
 
@@ -3391,6 +3391,55 @@ test "multiline only-matching skips empty segments including replacements" {
     assert o_pc_z_ml == "[|x|]\n[||y]\n"
     let (_, o_pc_lb) = cli_run_slice(["-U", "-P", "-o", "-r", "[$1|$2]", r"(?<=q\n)(a)|(a)"], "q\na\nb\n", "f", true)?
     assert o_pc_lb == "[a|]\n"
+    // After--m -A tail lines keep the unclipped match end for -r capture/group-0 lookup and
+    // terminator consumption (both default regex and PCRE, including \K), while keeping clipped
+    // spans for unreplaced -o display. Expected outputs verified against ripgrep 16.0.0.
+    let (_, o_t_alt_o) = cli_run_slice(["-U", "-m1", "-A1", "-o", "-r", "[$1]", r"h|(a)\n|a"], "h\na\n", "f", true)?
+    assert o_t_alt_o == "[]\n[a]\n"
+    let (_, o_t_alt_r) = cli_run_slice(["-U", "-m1", "-A1", "-r", "[$1]", r"h|(a)\n|a"], "h\na\n", "f", true)?
+    assert o_t_alt_r == "[]\n[a]\n"
+    let (_, o_t_alt_p) = cli_run_slice(["-U", "-P", "-m1", "-A2", "-o", "-r", "[$1]", r"h|(a)\n|a"], "h\na\na\n", "f", true)?
+    assert o_t_alt_p == "[]\n[a]\n[a]\n"
+    let (_, o_t_alt_g0) = cli_run_slice(["-U", "-m1", "-A1", "-o", "-r", "[$0]", r"h|(a)\n|a"], "h\na\n", "f", true)?
+    assert o_t_alt_g0 == "[h]\n[a\n]\n"
+    let (_, o_t_alt_pg0) = cli_run_slice(["-U", "-P", "-m1", "-A1", "-o", "-r", "[$0]", r"h|(a)\n|a"], "h\na\n", "f", true)?
+    assert o_t_alt_pg0 == "[h]\n[a\n]\n"
+    let (_, o_t_wz_o) = cli_run_slice(["-U", "-o", "-m1", "-A1", "-r", "<$1>", r"(\w+)(?:\n|\z)"], "foo\nbar\nbaz\n", "f", true)?
+    assert o_t_wz_o == "<foo>\n<bar>\n"
+    let (_, o_t_wz_r) = cli_run_slice(["-U", "-m1", "-A1", "-r", "<$1>", r"(\w+)(?:\n|\z)"], "foo\nbar\nbaz\n", "f", true)?
+    assert o_t_wz_r == "<foo>\n<bar>\n"
+    let (_, o_t_wz_p) = cli_run_slice(["-U", "-P", "-o", "-m1", "-A1", "-r", "<$1>", r"(\w+)(?:\n|\z)"], "foo\nbar\nbaz\n", "f", true)?
+    assert o_t_wz_p == "<foo>\n<bar>\n"
+    let (_, o_t_opt_o) = cli_run_slice(["-U", "-o", "-m1", "-A1", "-r", "[$1]", r"([aq]\n?)"], "a\nq\nb\n", "f", true)?
+    assert o_t_opt_o == "[a\n]\n[q\n]\n"
+    let (_, o_t_opt_r) = cli_run_slice(["-U", "-m1", "-A1", "-r", "[$1]", r"([aq]\n?)"], "a\nq\nb\n", "f", true)?
+    assert o_t_opt_r == "[a\n]\n[q\n]\n"
+    let (_, o_t_span_o) = cli_run_slice(["-U", "-m1", "-A2", "-o", "-r", "[$1]", r"h|(a\nb)|a"], "h\na\nb\n", "f", true)?
+    assert o_t_span_o == "[]\n[a\nb]\nb\n"
+    let (_, o_t_span_raw) = cli_run_slice(["-U", "-m1", "-A1", "-o", r"h|(a\nb)|a"], "h\na\nb\n", "f", true)?
+    assert o_t_span_raw == "h\na\n"
+    let (_, o_t_empty) = cli_run_slice(["-U", "-m1", "-A1", "-r", "", r"h|(a)\n|a"], "h\na\n", "f", true)?
+    assert o_t_empty == "\n"
+    let (_, o_t_xnl) = cli_run_slice(["-U", "-m1", "-A1", "-r", "x\n", r"h|(a)\n|a"], "h\na\n", "f", true)?
+    assert o_t_xnl == "x\n\nx\n"
+    let (_, o_t_crlf_lf) = cli_run_slice(["-U", "--crlf", "-m1", "-A1", "-o", "-r", "x\r", r"h|(a)\n|a"], "h\na\n", "f", true)?
+    assert o_t_crlf_lf == "x\r\nx\r\r\n"
+    let (_, o_t_crlf_cr) = cli_run_slice(["-U", "--crlf", "-m1", "-A1", "-o", "-r", "x\r", r"h|(a)\r|a|Q\nQ"], "h\r\na\r\n", "f", true)?
+    assert o_t_crlf_cr == "x\r\r\nx\r\n"
+    let (_, o_t_crlf_both) = cli_run_slice(["-U", "--crlf", "-m1", "-A1", "-o", "-r", "x\r", r"h|(a)\r\n|a"], "h\r\na\r\n", "f", true)?
+    assert o_t_crlf_both == "x\r\r\nx\r\r\n"
+    let (_, o_t_pk_ov) = cli_run_slice(["-U", "-P", "-m1", "-A2", "-o", "-r", "[$1:$2]", r"h|p\K(a\npb)|p\K(b)|a"], "h\npa\npb\n", "f", true)?
+    assert o_t_pk_ov == "[:]\n[a\npb:]\n[:b]\n"
+    let (_, o_t_pk_seq) = cli_run_slice(["-U", "-P", "-m1", "-A2", "-o", "-r", "[$1]", r"h|p\K([ab])\n|[ab]"], "h\npa\npb\n", "f", true)?
+    assert o_t_pk_seq == "[]\n[a]\n[b]\n"
+    // Direct PCRE capture lookup on an unclipped tail span hits without restarting from byte 0.
+    let pm_tail: regex.PcreMatcher = regex.compile_pcre(r"h|(a)\n|a")?
+    let cur_direct: PcreReplayCursor = PcreReplayCursor { pos: 2 }
+    let .Some(cv_d) = pcre_captures_for_span(pm_tail, "h\na\na\n", Submatch { start: 2, end: 4 }, mut cur_direct) else { assert false; return }
+    assert cv_d.len() > 1
+    let .Some(sp_d) = cv_d[1] else { assert false; return }
+    assert sp_d.lo == 2 && sp_d.hi == 3
+    assert cur_direct.pos == 2 && !cur_direct.has_last_ne
 }
 
 test "multiline vimgrep skips zero-width matches at column 1" {
