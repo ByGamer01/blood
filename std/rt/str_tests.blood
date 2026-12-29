@@ -1280,6 +1280,19 @@ test "uncached str push and reserve grow with exact capacity, guard word, and he
     }
     str_free_val(pe, ce)
 
+    // Empty uncached heap string grown via str_reserve skips realloc and zeroes the guard word.
+    let empty_res = str_with_capacity(8192, 0)
+    let want_er = buf_bytes_cap(16_384)
+    let er_allocs = rt_state_get(STATE_HEAP_ALLOCS)
+    str_reserve(mut empty_res, 16_384, 0)
+    assert rt_state_get(STATE_HEAP_ALLOCS) == er_allocs + 1
+    cell_store_at<str>(place, move empty_res)
+    let (per, ler, cer) = str_place_parts(place)
+    assert ler == 0
+    assert cer == want_er
+    assert rt_load_u64(per, cer) == 0
+    str_free_val(per, cer)
+
     // Uncached str_reserve keeps bytes, zeroes the guard word, and charges one allocation.
     let reserved = str_grow_make_pattern(8192, 8192)
     let want_res = buf_bytes_cap(8192 + 9000)

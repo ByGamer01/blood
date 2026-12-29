@@ -1,17 +1,14 @@
-/// std.rt's headerless 24-byte `buf<T>` runtime: payload blocks `malloc`'s 16-byte aligned, or up
-/// to any explicit item alignment via the `*_aligned` entry points; legacy callers retain
-/// [[item_align]]'s size-derived alignment. A symmetric
-/// `class_of(bytes)` per-thread free cache over fifteen classes (32 and 64 B slabs plus 13
-/// guard-offset `1.5x + 8` classes), the sanitizers
-/// (`BLOOD_RT_SCRUB=1`: `0xDD` freed bytes, checked again when the cache hands a block back out;
-/// `BLOOD_RT_NOCACHE=1`, or ASan's runtime in the process: every block straight to the host's
-/// `malloc`/`free`, for ASan, `leaks` and Instruments), heap/copy budgets, growth, and deep copy.
-/// With the cache on, the 32- and 64-byte classes carve their fresh blocks from slabs
-/// ([[slab_take]]); every other block is one host allocation of its own size. A block goes back
-/// through [[block_release]], which tells a slab's block from the host's by its address alone ([[slab_holds]]), so neither
-/// ever reaches the wrong allocator and a free reads no memory to decide. On freestanding `wasm32`
-/// (`std.os.target_os() == 3u8`), `prune_target_blocks` folds the POSIX slab/cache/sanitizer paths
-/// out so allocation, growth, and release go straight to the freestanding wasm32 allocator.
+/// std.rt's headerless 24-byte `buf<T>` runtime: payload blocks aligned to at least 16 bytes, or up
+/// to any explicit item alignment via the `*_aligned` entry points; callers without an explicit
+/// alignment use [[item_align]]'s size-derived alignment. Provides fifteen logical
+/// `class_of(bytes)` capacity steps (32 and 64 B plus 13 guard-offset `1.5x + 8` classes),
+/// backing allocation through `std.rt.alloc` in default mode, the sanitizers
+/// (`BLOOD_RT_SCRUB=1`: `0xDD` freed bytes, checked again before reuse;
+/// `BLOOD_RT_NOCACHE=1`, or ASan/TSan in the process: every block straight to the host's
+/// `malloc`/`free`, for sanitizers, `leaks` and Instruments; `BLOOD_RT_GUARD=1`: page-guarded
+/// vault), heap/copy budgets, growth, and deep copy. On freestanding `wasm32`
+/// (`std.os.target_os() == 3u8`), `prune_target_blocks` folds the native allocator and sanitizer
+/// paths out so allocation, growth, and release go straight to the freestanding wasm32 allocator.
 namespace std.rt;
 
 /// The thread's flag word (`TLS_FLAGS`) without its sanitizer bits (0 and 29-31): bits 1-28.

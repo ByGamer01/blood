@@ -227,10 +227,18 @@ priv fn page_extend(seg: u64, page: u64, scrub: bool) -> bool {
 }
 
 /// Splices a detached `xthread_free` list onto `page.local_free` and decrements
-/// `page.used` by its exact length. Returns the number of blocks spliced.
+/// `page.used` by its exact length. Bounds the walk by `page.used` (at most
+/// `page.capacity`) and traps on a cycle or count overflow. Returns the number
+/// of blocks spliced.
 @overflow(wrap)
 priv fn page_splice_remote_list(page: u64, head: u64) -> u64 {
     if head == 0 {
+        return 0
+    }
+    let used = std.rt.cell_load_at<u32>(page + SD_USED).to_u64()
+    let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+    if used == 0 || used > cap {
+        trap_double_free()
         return 0
     }
     let count: u64 = 1
@@ -240,14 +248,17 @@ priv fn page_splice_remote_list(page: u64, head: u64) -> u64 {
         if nxt == 0 {
             break
         }
+        if count >= used {
+            trap_double_free()
+            return 0
+        }
         tail = nxt
         count += 1
     }
     let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
     std.rt.cell_store_at<u64>(tail, lf)
     std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, head)
-    let used = std.rt.cell_load_at<u32>(page + SD_USED)
-    std.rt.cell_store_at<u32>(page + SD_USED, used - count.to_u32())
+    std.rt.cell_store_at<u32>(page + SD_USED, (used - count).to_u32())
     count
 }
 
@@ -293,11 +304,18 @@ priv fn page_collect(page: u64, force_remote: bool) -> u64 {
             std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
         } else if force_remote {
             // Splice `local_free` in front of `free` when forcing a full collect.
+            let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+            let count: u64 = 1
             let tail = lf
             loop {
                 let nxt = std.rt.cell_load_at<u64>(tail)
                 if nxt == 0 { break }
+                if count >= cap {
+                    trap_double_free()
+                    return drained
+                }
                 tail = nxt
+                count += 1
             }
             std.rt.cell_store_at<u64>(tail, f)
             std.rt.cell_store_at<u64>(page + SD_FREE, lf)
@@ -509,7 +527,12 @@ priv fn page_free_remote(owner_heap: u64, page: u64, blk: u64) {
     loop {
         let st = old & DF_TAG_MASK
         if st != DF_USE_DELAYED {
-            std.rt.cell_store_at<u64>(blk, old & DF_PTR_MASK)
+            let head = old & DF_PTR_MASK
+            if blk == head {
+                trap_double_free()
+                return
+            }
+            std.rt.cell_store_at<u64>(blk, head)
             // Use `SeqCst` on `DF_DELAYED` pages to complete the Dekker handshake
             // against `heap_finish_to_idle` / `page_rearm_delayed` before reading `HEAP_STATE`.
             let (cur, ok) = if st == DF_DELAYED {

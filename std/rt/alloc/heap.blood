@@ -334,6 +334,11 @@ priv fn heap_push_delayed(h: u64, blk: u64) {
     let at = h + HEAP_DELAYED_FREE
     let old = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Relaxed)
     loop {
+        if blk == old {
+            fork_read_exit(g, fh)
+            trap_double_free()
+            return
+        }
         std.rt.cell_store_at<u64>(blk, old)
         let (cur, ok) = std.rt.atomic_cas_at<u64>(
             at, old, blk,
@@ -417,15 +422,24 @@ priv fn heap_drain_delayed(h: u64) -> u64 {
             // `blk` is the UNIQUE trigger that transitioned `xthread_free` `0 -> 1`.
             // Atomically swap `xthread_free` to `(0, DF_NO_DELAYED)` and drain its list.
             let old_xt = std.rt.atomic_swap_at<u64>(desc + SD_XTHREAD_FREE, DF_NO_DELAYED, std.sync.Ordering.AcqRel)
+            if (old_xt & DF_TAG_MASK) != DF_DELAYED {
+                trap_double_free()
+                return drained
+            }
             let xt_head = old_xt & DF_PTR_MASK
             if xt_head != 0 {
                 drained += page_splice_remote_list(desc, xt_head)
             }
             // Free the trigger block itself (may move from `BIN_FULL` or release `desc`).
             let lf = std.rt.cell_load_at<u64>(desc + SD_LOCAL_FREE)
+            let cur_used = std.rt.cell_load_at<u32>(desc + SD_USED)
+            if cur_used == 0 || blk == lf {
+                trap_double_free()
+                return drained
+            }
             std.rt.cell_store_at<u64>(blk, lf)
             std.rt.cell_store_at<u64>(desc + SD_LOCAL_FREE, blk)
-            let used = std.rt.cell_load_at<u32>(desc + SD_USED) - 1
+            let used = cur_used - 1
             std.rt.cell_store_at<u32>(desc + SD_USED, used)
             drained += 1
             if used == 0 {
@@ -433,6 +447,9 @@ priv fn heap_drain_delayed(h: u64) -> u64 {
             } else if (std.rt.cell_load_at<u8>(desc + SD_FLAGS) & PAGE_FLAG_IN_FULL) != 0 {
                 page_return_from_full(h, desc)
             }
+        } else {
+            trap_double_free()
+            return drained
         }
         blk = next
     }

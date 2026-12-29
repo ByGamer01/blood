@@ -417,7 +417,7 @@ pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str {
 }
 
 /// Grows an owned Tier 2/3 heap `str` block (`cap > std.rt.alloc.SMALL_MAX - BUF_GUARD_BYTES`,
-/// `len <= cap < total < BUF_CAP_LIMIT`) on non-wasm32 targets through [[buf_resize_aligned]],
+/// `0 < len <= cap < total < BUF_CAP_LIMIT`) on non-wasm32 targets through [[buf_resize_aligned]],
 /// letting `std.rt.alloc` resize in place or remap pages in plain mode instead of keeping both
 /// blocks live. Preserves `0..len`, zeroes the trailing guard word at `ncap`, and returns
 /// `(fresh, ncap)`.
@@ -444,7 +444,7 @@ priv fn str_realloc_grow(p: u64, len: u64, cap: u64, total: u64, site: u64) -> (
 @overflow(wrap)
 priv fn str_push_grow(p: u64, len: u64, cap: u64, q: u64, n: u64, site: u64) -> str {
     let is_heap = p != 0 && cap.to_i64() > 0
-    if std.os.target_os() != 3 && is_heap && len <= cap
+    if std.os.target_os() != 3 && is_heap && len > 0 && len <= cap
         && cap > std.rt.alloc.SMALL_MAX - BUF_GUARD_BYTES {
         if len >= BUF_CAP_LIMIT || n >= BUF_CAP_LIMIT - len {
             rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site)
@@ -579,7 +579,7 @@ pub fn str_clear(mut s: str) {
 /// existing bytes and length intact.
 ///
 /// - Heap-owned (`cap.to_i64() > 0` and `data != 0`): returns unchanged when `len <= cap` and
-///   `len + spare <= cap`; otherwise grows a Tier 2/3 block on non-wasm32 targets via
+///   `len + spare <= cap`; otherwise grows a non-empty Tier 2/3 block on non-wasm32 targets via
 ///   [[buf_resize_aligned]] (or allocates via [[str_alloc]], copies `0..len`, and frees the old
 ///   block) and writes the new header in place.
 /// - Inline SSO, empty, static (`cap == 0`), or borrowed (`STR_CAP_BORROWED`): returns unchanged
@@ -606,7 +606,7 @@ pub fn str_reserve(mut s: str, spare: u64, site: u64) {
         return ()
     }
     let (fresh, usable) = if std.os.target_os() != 3
-        && is_heap && len <= cap && cap > std.rt.alloc.SMALL_MAX - BUF_GUARD_BYTES {
+        && is_heap && len > 0 && len <= cap && cap > std.rt.alloc.SMALL_MAX - BUF_GUARD_BYTES {
         str_realloc_grow(p, len, cap, total, site)
     } else {
         let (grown, ncap) = str_alloc(total, site)

@@ -128,18 +128,16 @@ test "par_map: a wave wider than the CPUs the host grants still maps every item"
     for i: u64 in 0..4096u64 { assert outs[i] == i * i }
 }
 
-/// A word a wave's worker carves from a slab: every worker thread maps the chunk that serves it
-/// itself ([[slab_chunk_map]]), so no worker's slab depends on another thread's take.
+/// A short string formatted by a wave's worker using its own thread-local allocator state.
 priv fn wave_slab(job: u64) -> u64 {
     let carved: str = "w$job-"
     carved.push_u64(job)
     carved.len
 }
 
-/// Thirty waves whose workers carve slab blocks from chunks they mapped themselves: the caller
-/// still takes chunks of the one arena after all of them, and a table zeroed the way a fresh
-/// thread's starts claims one of its own ([[slab_chunk_claim]]).
-test "par_map: thirty waves of workers leave the one shared slab arena to the caller" {
+/// Thirty waves of worker allocations leave the caller able to allocate, free, and flush its own
+/// buffer memory after every wave.
+test "par_map: thirty waves of workers leave caller allocations usable" {
     let items = wave_items(64u64)
     for wave_n: u64 in 0..30u64 {
         let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(items.view_of(), wave_slab) }

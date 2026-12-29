@@ -37,6 +37,7 @@ priv const TEST_MAP_FIXED_NOREPLACE_LINUX: i32 = 0x100000
 @target(os: "linux", os: "macos")
 priv shareable extern service AtPthreadSyms {
     @c_symbol("blood_rt_alloc_at_heap_dir_worker") fn heap_dir_worker() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_alloc_at_remote_df_worker") fn remote_df_worker() -> std.ffi.CFn<u64>
 }
 
 /// Resets this forked child's allocator TLS and `RtRoot` slots to uninitialized.
@@ -2330,17 +2331,141 @@ priv fn at_case_trap_plain_dup_head() -> i32 {
     0
 }
 
+@c_fn("blood_rt_alloc_at_remote_df_worker")
+@overflow(wrap)
+priv fn at_remote_df_worker(ctx: u64) -> u64 {
+    if ctx == 0 {
+        return 0
+    }
+    // Attach and arm this worker's own heap so frees take the armed remote-free path.
+    let w = alloc(16)
+    if w != 0 {
+        free(w)
+    }
+    let p0 = std.rt.cell_load_at<u64>(ctx)
+    let p1 = std.rt.cell_load_at<u64>(ctx + 8)
+    let p2 = std.rt.cell_load_at<u64>(ctx + 16)
+    if p0 != 0 { free(p0) }
+    if p1 != 0 { free(p1) }
+    if p2 != 0 { free(p2) }
+    thread_exit()
+    0
+}
+
+@overflow(wrap)
+priv fn at_run_remote_frees(p0: u64, p1: u64, p2: u64) -> bool {
+    if std.os.target_os() >= 2 { return false }
+    // Keep `blood_rt_alloc_at_remote_df_worker` rooted for `close.blood`.
+    if false { let _ = at_remote_df_worker(0) }
+    let ctx = os_alloc_raw(4096)
+    if ctx == 0 { return false }
+    std.rt.cell_store_at<u64>(ctx, p0)
+    std.rt.cell_store_at<u64>(ctx + 8, p1)
+    std.rt.cell_store_at<u64>(ctx + 16, p2)
+    let sym = provide { AtPthreadSyms } { AtPthreadSyms.remote_df_worker() }
+    let tid: u64 = 0
+    let rc = provide { TestPthreadSys } { TestPthreadSys.create(mut tid, 0, sym, ctx) }
+    if rc != 0 {
+        os_free_raw(ctx, 4096)
+        return false
+    }
+    let _ = provide { TestPthreadSys } { TestPthreadSys.join(tid, 0) }
+    os_free_raw(ctx, 4096)
+    true
+}
+
+@overflow(wrap)
+priv fn at_case_trap_remote_dup_head() -> i32 {
+    let pin = alloc(64)
+    let p = alloc(64)
+    let g = global_peek()
+    if pin == 0 || p == 0 || g == 0 || !is_thread_armed() { return 0 }
+    if std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0 { return 0 }
+    let desc = slice_desc_at(p & SEG_MASK, (p & SEG_OFF_MASK) >> SLICE_SHIFT)
+    if !at_run_remote_frees(p, p, 0) { return 0 }
+    let _ = page_collect(desc, true)
+    0
+}
+
+@overflow(wrap)
+priv fn at_case_trap_remote_aba() -> i32 {
+    let pin1 = alloc(64)
+    let pin2 = alloc(64)
+    let a = alloc(64)
+    let b = alloc(64)
+    let g = global_peek()
+    if pin1 == 0 || pin2 == 0 || a == 0 || b == 0 || g == 0 || !is_thread_armed() { return 0 }
+    if std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0 { return 0 }
+    let desc = slice_desc_at(a & SEG_MASK, (a & SEG_OFF_MASK) >> SLICE_SHIFT)
+    if slice_desc_at(b & SEG_MASK, (b & SEG_OFF_MASK) >> SLICE_SHIFT) != desc { return 0 }
+    // `a -> b -> a` bypasses the head check and must trap in `page_splice_remote_list`.
+    if !at_run_remote_frees(a, b, a) { return 0 }
+    let _ = page_collect(desc, true)
+    0
+}
+
+@overflow(wrap)
+priv fn at_case_trap_remote_delayed_dup() -> i32 {
+    let pin = alloc(64)
+    let p = alloc(64)
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    let g = global_peek()
+    if pin == 0 || p == 0 || h == 0 || g == 0 || !is_thread_armed() { return 0 }
+    if std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0 { return 0 }
+    let desc = slice_desc_at(p & SEG_MASK, (p & SEG_OFF_MASK) >> SLICE_SHIFT)
+    let (armed, _) = page_rearm_delayed(desc)
+    if !armed { return 0 }
+    // First free claims `DF_DELAYED` onto `thread_delayed_free`; second pushes `p` onto `xthread_free`.
+    if !at_run_remote_frees(p, p, 0) { return 0 }
+    let _ = heap_drain_delayed(h)
+    0
+}
+
+@overflow(wrap)
+priv fn at_case_trap_local_aba_collect() -> i32 {
+    let pin1 = alloc(64)
+    let pin2 = alloc(64)
+    let a = alloc(64)
+    let b = alloc(64)
+    if pin1 == 0 || pin2 == 0 || a == 0 || b == 0 || !is_thread_armed() { return 0 }
+    let desc = slice_desc_at(a & SEG_MASK, (a & SEG_OFF_MASK) >> SLICE_SHIFT)
+    if slice_desc_at(b & SEG_MASK, (b & SEG_OFF_MASK) >> SLICE_SHIFT) != desc { return 0 }
+    if std.rt.cell_load_at<u64>(desc + SD_FREE) == 0 { return 0 }
+    free(a)
+    free(b)
+    free(a)
+    let _ = page_collect(desc, true)
+    0
+}
+
+priv fn at_is_trap_not_timeout(rc: i32) -> bool {
+    // `test_wait_child` returns `-14` for `SIGALRM`, `-200` for fork failure, `-201` for wait error.
+    rc != 0 && rc != -14 && rc != -200 && rc != -201
+}
+
 test "alloc regressions: edge cases and double-free guards" {
     let rc = at_run_in_child(AT_CASE_M1_REGRESS)
     std.test.assert_msg(rc == 0, "regress failed: rc=${rc}")
     if std.os.target_os() < 2 {
         let t1 = at_run_in_child(AT_CASE_TRAP_SCRUB_UNEXT)
-        std.test.assert_msg(t1 != 0, "expected trap on unextended scrub free, got rc=${t1}")
+        std.test.assert_msg(at_is_trap_not_timeout(t1), "expected trap on unextended scrub free, got rc=${t1}")
         let t2 = at_run_in_child(AT_CASE_TRAP_EXT_LEFT_DF)
-        std.test.assert_msg(t2 != 0, "expected trap on left-coalesced extent double free, got rc=${t2}")
+        std.test.assert_msg(at_is_trap_not_timeout(t2), "expected trap on left-coalesced extent double free, got rc=${t2}")
         let t3 = at_run_in_child(AT_CASE_TRAP_PLAIN_DUP_HEAD)
-        std.test.assert_msg(t3 != 0, "expected trap on armed immediate duplicate free, got rc=${t3}")
+        std.test.assert_msg(at_is_trap_not_timeout(t3), "expected trap on armed immediate duplicate free, got rc=${t3}")
     }
+}
+
+test "alloc regressions: normal-mode remote and cyclic double frees trap without hanging" {
+    if std.os.target_os() >= 2 { return }
+    let r1 = test_run_child(5, || { at_case_trap_remote_dup_head() })
+    std.test.assert_msg(at_is_trap_not_timeout(r1), "expected trap on remote immediate double free, got rc=${r1}")
+    let r2 = test_run_child(5, || { at_case_trap_remote_aba() })
+    std.test.assert_msg(at_is_trap_not_timeout(r2), "expected trap on remote A-B-A double free, got rc=${r2}")
+    let r3 = test_run_child(5, || { at_case_trap_remote_delayed_dup() })
+    std.test.assert_msg(at_is_trap_not_timeout(r3), "expected trap on remote delayed-trigger double free, got rc=${r3}")
+    let r4 = test_run_child(5, || { at_case_trap_local_aba_collect() })
+    std.test.assert_msg(at_is_trap_not_timeout(r4), "expected trap on local A-B-A force collect, got rc=${r4}")
 }
 
 @overflow(wrap)
