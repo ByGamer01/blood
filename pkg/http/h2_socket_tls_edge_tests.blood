@@ -455,6 +455,7 @@ priv fn h2_tls_edge_server(
     server.close()
     match negotiated {
         http.Negotiated.Http2 { peer } => {
+            assert peer.peer_cert_der() is .None
             let ok = if delayed {
                 h2_nodeadline_tls_server_run(mut peer, deadline)
             } else {
@@ -491,8 +492,14 @@ priv fn h2_tls_edge_client(
     let started: u64 = std.sys.Clock.now()
     let deadline = if no_deadline { std.u64.MAX } else { http.read_deadline(started, 5000) }
     let sock: http.H2Socket = try {
-        http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+        if no_deadline {
+            http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)?
+        } else {
+            let settings = tls.ClientConfig { server_name: tls.ServerName.parse(url.host)?, roots }
+            http.H2Socket.connect_tls(url, policy, move settings, http.H2Config.streaming(), deadline)?
+        }
     } catch { _ => return Result.Err { error: "connect" } }
+    assert sock.peer_cert_der() is .None
     let connect_elapsed: u64 = std.sys.Clock.now() - started
     let ok = if no_deadline {
         h2_nodeadline_tls_client_run(mut sock, port)

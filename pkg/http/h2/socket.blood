@@ -48,6 +48,48 @@ pub fn H2Socket.connect(url: Url, policy: H2Policy, roots: tls.TrustStore, confi
     socket
 }
 
+/// Dial HTTPS with explicit TLS identity and trust settings. The URL determines the dial
+/// target and authority, not the TLS server name. Empty ALPN defaults to h2; otherwise
+/// the offer must include h2. Only a positive h2 selection succeeds. Consumes the config.
+pub fn H2Socket.connect_tls(
+    url: Url, policy: H2Policy, move client_config: tls.ClientConfig, config: H2Config, deadline: u64,
+) -> H2Socket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, HostLookup }
+    fails { FetchError } {
+    if !(url.scheme is .Https) {
+        client_config.wipe()
+        fail FetchError.Insecure { url: url_text(url) }
+    }
+    if fetch_valid_host(url.host) is .None {
+        client_config.wipe()
+        fail FetchError.BadUrl { url: url_text(url) }
+    }
+    let settings = move client_config
+    if settings.alpn.is_empty() { settings.alpn = ["h2"] }
+    if !settings.alpn.contains("h2") { settings.wipe(); fail alpn_error() }
+    let addrs = fetch_addresses(policy.allow_private_ips, url) catch {
+        err => { settings.wipe(); fail err },
+    }
+    let client = Option.Some(tls.Client.from_config(move settings))
+    defer fetch_client_close(move client)
+    let io = socket_dial(addrs, url, client, "h2", deadline)?
+    let socket = h2_socket(move io, .Client, config)
+    socket.authority = h2_authority_of(url)
+    socket
+}
+
+/// Accept TLS with client certificate validation at `now`. Close non-h2 connections.
+pub fn H2Socket.accept_tls(
+    move fd: std.os.Fd, server: tls.TlsServer, config: H2Config, now: std.time.Timestamp, deadline: u64,
+) -> H2Socket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    match accept_tls_at(move fd, server, config, now, deadline)? {
+        .Http2(peer) => peer,
+        .Http1(peer) => { peer.close(); fail alpn_error() },
+    }
+}
+
+/// Borrow the verified client leaf DER. None for cleartext, client sockets or no client cert.
+pub fn H2Socket.peer_cert_der(socket: H2Socket) -> Option<[u8]> { socket_peer_cert_der(socket.io) }
+
 /// Take ownership of an accepted prior-knowledge socket.
 pub fn H2Socket.accept(move fd: std.os.Fd, config: H2Config) -> H2Socket
     needs { std.sys.Net, std.sys.Poll } fails { FetchError } {

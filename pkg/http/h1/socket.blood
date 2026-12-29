@@ -669,6 +669,17 @@ pub fn Socket.alpn(s: Socket) -> Option<str> {
     }
 }
 
+priv fn socket_peer_cert_der(io: SocketIO) -> Option<[u8]> {
+    let stream: view tls.io.Stream = match io.transport {
+        .Clear => return .None,
+        .Tls(stream) => stream,
+    }
+    stream.peer_cert_der()
+}
+
+/// Borrow the verified client leaf DER. None for cleartext, client sockets or no client cert.
+pub fn Socket.peer_cert_der(s: Socket) -> Option<[u8]> { socket_peer_cert_der(s.io) }
+
 /// Number of unread plaintext bytes already buffered in memory.
 pub fn Socket.buffered(s: Socket) -> u64 {
     s.rx.len() - s.rx_at
@@ -880,9 +891,27 @@ pub enum Negotiated {
 
 pub struct H1Server { priv io: SocketIO }
 
+/// Borrow the verified client leaf DER, if the client authenticated with a certificate.
+pub fn H1Server.peer_cert_der(peer: H1Server) -> Option<[u8]> { socket_peer_cert_der(peer.io) }
+
 /// Takes ownership of `fd` on all paths. Configure `server` for ["h2",
 /// "http/1.1"]. Only a positive ALPN "h2" selection admits HTTP/2.
 pub fn accept_tls(move fd: std.os.Fd, server: tls.TlsServer, config: H2Config, deadline: u64) -> Negotiated
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    accept_tls_inner(move fd, server, config, .None, deadline)?
+}
+
+/// Like [[accept_tls]], with wall time for client certificate validation. The absolute
+/// handshake deadline still uses monotonic nanoseconds.
+pub fn accept_tls_at(
+    move fd: std.os.Fd, server: tls.TlsServer, config: H2Config, now: std.time.Timestamp, deadline: u64,
+) -> Negotiated needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    accept_tls_inner(move fd, server, config, .Some(now), deadline)?
+}
+
+priv fn accept_tls_inner(
+    move fd: std.os.Fd, server: tls.TlsServer, config: H2Config, now: Option<std.time.Timestamp>, deadline: u64,
+) -> Negotiated
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { FetchError } {
     if std.tasks.scope_cancelled() {
         std.sys.Net.close(move fd) ?? ()
@@ -910,7 +939,10 @@ pub fn accept_tls(move fd: std.os.Fd, server: tls.TlsServer, config: H2Config, d
         fetch_close_socket(move peer, mut poll)
         fail FetchError.Cancelled {}
     }
-    let hs = tls.io.Handshake.server_manual(server, move peer, seed)
+    let hs = match now {
+        .None => tls.io.Handshake.server_manual(server, move peer, seed),
+        .Some(ts) => tls.io.Handshake.server_manual_at(server, move peer, seed, ts),
+    }
     fetch_zero_bytes(mut seed)
     let (io, alpn) = socket_handshake(move hs, move poll, deadline)?
     if std.tasks.scope_cancelled() {
