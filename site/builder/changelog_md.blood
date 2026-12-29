@@ -4,8 +4,7 @@ namespace bl_site
 const CL_MD_MAX_DEPTH: u64 = 8u64
 
 /// Exact boilerplate sentences already covered by the `/changelog` masthead warning.
-/// Sentences carrying package lists, TLS guidance, or release-specific notes are intentionally
-/// absent so they are never stripped.
+/// Sentences with package lists, TLS guidance, or release-specific notes are omitted so they stay.
 const CL_PREALPHA_BOILERPLATE: [str; 9] = [
     "Blood is early pre-alpha and will change significantly with no backward compatibility before 1.0.",
     "Blood is early pre-alpha and will change with no backward compatibility before 1.0.",
@@ -19,84 +18,90 @@ const CL_PREALPHA_BOILERPLATE: [str; 9] = [
 ]
 
 @derive(Copy)
-priv enum ClMdMode {
-    ReleaseTop
-    Fragment { depth: u64 }
-}
+priv enum ClMdMode { ReleaseTop, Fragment { depth: u64 } }
 
-priv struct ClMdDetailsOpen {
-    open: bool,
-    has_summary: bool,
-    summary: str,
-}
+@derive(Copy)
+priv enum ClInlineKind { Text, Cell }
 
-priv struct ClMdSoloImage {
-    dest: str,
-    title: str,
-    alt: str,
-}
-
-priv fn cl_md_depth(mode: ClMdMode) -> u64 {
-    match mode { .ReleaseTop => 0u64, .Fragment { depth } => depth }
-}
+priv struct ClMdIndex { in_fence: Vec<bool>, close_of: Vec<u64>, has_breaking: bool }
+priv struct ClMdDetailsOpen { open: bool, has_summary: bool, summary: str }
+priv struct ClMdSoloImage { dest: str, title: str, alt: str }
 
 priv fn cl_md_render_meta(src: str, mode: ClMdMode) -> (str, bool) {
     let lines = std.text.lines(src)
-    let has_breaking = cl_md_scan_breaking(lines)
-    let close_of = cl_md_pair_details(lines)
+    let idx = cl_md_index_lines(lines)
     let out = std.bytes.Bytes.with_capacity(src.len() * 2u64 + 64u64)
-    cl_md_render_range(mut out, lines, close_of, 0u64, lines.len(), mode)
+    cl_md_render_range(mut out, lines, idx, 0u64, lines.len(), mode)
     let raw = std.text.from_utf8_lossy(out.view_of())
-    (std.text.trim(raw).clone(), has_breaking)
+    let html = std.text.trim(raw).clone()
+    (html, idx.has_breaking)
 }
 
-priv fn cl_md_scan_breaking(lines: Vec<str>) -> bool {
-    let fch: u8 = 0u8
-    let flen: u64 = 0u64
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if fch != 0u8 {
-            if cl_fence_close(line, fch, flen) { fch = 0u8; flen = 0u64 }
-            continue
-        }
-        let (opened, ch, cnt) = cl_fence_open(line)
-        if opened { fch = ch; flen = cnt; continue }
-        let t = line.trim()
-        let lvl = cl_md_heading_level(t)
-        if lvl > 0u64 && lvl <= 3u64 && cl_md_heading_kind(t[lvl..t.len()].trim()) == "breaking" {
-            return true
-        }
+/// Returns the content byte offset after a leading bullet/ordered list marker (0 when absent).
+priv fn cl_md_list_marker_end(line: str) -> u64 {
+    let n = line.len()
+    let p: u64 = 0u64
+    while p < 3u64 && p < n && line.byte(p) == ' ' { p += 1u64 }
+    if p >= n { return 0u64 }
+    let b = line.byte(p)
+    let q: u64 = if b == '-' || b == '*' || b == '+' {
+        p + 1u64
+    } else {
+        let d: u64 = p
+        while d < n && d - p < 9u64 && cl_md_is_digit(line.byte(d)) { d += 1u64 }
+        if d > p && d < n && (line.byte(d) == '.' || line.byte(d) == ')') { d + 1u64 } else { 0u64 }
     }
-    false
+    if q == 0u64 || q >= n || (line.byte(q) != ' ' && line.byte(q) != '\t') { return 0u64 }
+    let r: u64 = q + 1u64
+    while r < n && r - q < 4u64 && line.byte(r) == ' ' { r += 1u64 }
+    r
 }
 
-/// Pairs bare `<details>` openers with matching `</details>` lines in one O(N) fence-aware pass.
-priv fn cl_md_pair_details(lines: Vec<str>) -> Vec<u64> {
+/// One O(N) pass: tracks fenced code (including inside list items), pairs bare `<details>`
+/// delimiters with a stack, and records whether any heading marks breaking changes.
+priv fn cl_md_index_lines(lines: Vec<str>) -> ClMdIndex {
     let n = lines.len()
+    let in_fence: Vec<bool> = []
     let close_of: Vec<u64> = []
-    for _ in 0..n { close_of.push(std.u64.MAX) }
+    for _ in 0..n { in_fence.push(false); close_of.push(std.u64.MAX) }
     let stack: Vec<u64> = []
     let fch: u8 = 0u8
     let flen: u64 = 0u64
+    let findent: u64 = 0u64
+    let has_breaking = false
     for i in 0..n {
         let line = lines[i]
         if fch != 0u8 {
-            if cl_fence_close(line, fch, flen) { fch = 0u8; flen = 0u64 }
+            let sp: u64 = 0u64
+            while sp < findent && sp < line.len() && line.byte(sp) == ' ' { sp += 1u64 }
+            if findent > 0u64 && sp < findent && !line.trim().is_empty() {
+                fch = 0u8; flen = 0u64; findent = 0u64
+            } else {
+                in_fence[i] = true
+                if cl_fence_close(line[sp..line.len()], fch, flen) { fch = 0u8; flen = 0u64; findent = 0u64 }
+                continue
+            }
+        }
+        let off = cl_md_list_marker_end(line)
+        let (opened, ch, cnt) = cl_fence_open(line[off..line.len()])
+        if opened {
+            in_fence[i] = true; fch = ch; flen = cnt; findent = off
             continue
         }
-        let (opened, ch, cnt) = cl_fence_open(line)
-        if opened { fch = ch; flen = cnt; continue }
         let t = line.trim()
         if t == "</details>" {
-            if stack.len() > 0u64 {
-                let open_idx = stack.pop() ?? std.u64.MAX
-                if open_idx < n { close_of[open_idx] = i }
-            }
+            let open_idx = stack.pop() ?? std.u64.MAX
+            if open_idx < n { close_of[open_idx] = i }
         } else if cl_md_parse_details_open(t) is .Some(_) {
             stack.push(i)
+        } else if !has_breaking {
+            let lvl = cl_md_heading_level(t)
+            if lvl > 0u64 && lvl <= 3u64 && cl_md_heading_kind(t[lvl..t.len()].trim()) == "breaking" {
+                has_breaking = true
+            }
         }
     }
-    close_of
+    ClMdIndex { in_fence, close_of, has_breaking }
 }
 
 priv fn cl_md_escape(mut out: std.bytes.Bytes, s: str) {
@@ -116,57 +121,56 @@ priv fn cl_md_flush_chunk(mut out: std.bytes.Bytes, mut chunk: std.bytes.Bytes) 
     let src = std.text.from_utf8_lossy(chunk.view_of())
     chunk.clear()
     if src.trim().is_empty() { return }
-    md.parse_events(src, .Gfm, |batch, mut inlines| {
-        cl_md_render_batch(mut out, mut inlines, batch)
-    })
+    md.parse_events(src, .Gfm, |batch, mut inlines| { cl_md_render_batch(mut out, mut inlines, batch) })
 }
 
-priv fn cl_md_render_range(mut out: std.bytes.Bytes, lines: Vec<str>, close_of: Vec<u64>, start: u64, end: u64, mode: ClMdMode) {
-    let depth = cl_md_depth(mode)
+priv fn cl_md_strip_quote_prefix(line: str) -> str {
+    let s = std.text.trim_start(line)
+    if s.len() <= 1u64 { return "" }
+    let off: u64 = if s.byte(1u64) == ' ' { 2u64 } else { 1u64 }
+    s[off..s.len()].clone()
+}
+
+priv fn cl_md_emit_details(mut out: std.bytes.Bytes, attrs: str, summary: str, body_html: str) {
+    out.push_str("<details ")
+    out.push_str(attrs)
+    out.push_str(">\n<summary><span>")
+    cl_md_inline_text(mut out, summary)
+    out.push_str("</span></summary>\n<div class=\"cl-details-body\">\n")
+    out.push_str(std.text.trim(body_html))
+    out.push_str("\n</div>\n</details>\n")
+}
+
+priv fn cl_md_render_range(mut out: std.bytes.Bytes, lines: Vec<str>, idx: ClMdIndex, start: u64, end: u64, mode: ClMdMode) {
+    let depth: u64 = match mode { .ReleaseTop => 0u64, .Fragment { depth: d } => d }
     let is_release_top = mode is .ReleaseTop
     let chunk = std.bytes.Bytes.new()
-    let fch: u8 = 0u8
-    let flen: u64 = 0u64
     let i: u64 = start
     while i < end {
         let line = lines[i]
-        if fch != 0u8 {
-            if cl_fence_close(line, fch, flen) { fch = 0u8; flen = 0u64 }
-            chunk.push_str(line)
-            chunk.push_byte('\n')
-            i += 1u64
-            continue
-        }
-        let (opened, ch, cnt) = cl_fence_open(line)
-        if opened {
-            fch = ch
-            flen = cnt
-            chunk.push_str(line)
-            chunk.push_byte('\n')
-            i += 1u64
-            continue
-        }
-        let trimmed = line.trim()
-        if depth < CL_MD_MAX_DEPTH && close_of[i] < end {
-            if cl_md_parse_details_open(trimmed) is .Some(dopen) {
-                cl_md_flush_chunk(mut out, mut chunk)
-                let close_idx = close_of[i]
-                cl_md_render_details(mut out, lines, close_of, i + 1u64, close_idx, dopen, depth + 1u64)
-                i = close_idx + 1u64
-                continue
+        if !idx.in_fence[i] {
+            let trimmed = line.trim()
+            if depth < CL_MD_MAX_DEPTH && idx.close_of[i] < end {
+                if cl_md_parse_details_open(trimmed) is .Some(dopen) {
+                    cl_md_flush_chunk(mut out, mut chunk)
+                    let close_idx = idx.close_of[i]
+                    cl_md_render_details(mut out, lines, idx, i + 1u64, close_idx, dopen, depth + 1u64)
+                    i = close_idx + 1u64
+                    continue
+                }
             }
-        }
-        if trimmed.starts_with(">") {
-            let first_q = if trimmed.len() > 1u64 { std.text.trim_start(trimmed[1u64..trimmed.len()]) } else { "" }
-            let kind = cl_md_alert_kind(first_q)
-            if !kind.is_empty() {
+            if trimmed.starts_with(">") {
+                let kind = cl_md_alert_kind(cl_md_strip_quote_prefix(line))
+                if kind.is_empty() {
+                    while i < end && !idx.in_fence[i] && lines[i].trim().starts_with(">") {
+                        chunk.push_str(lines[i]); chunk.push_byte('\n'); i += 1u64
+                    }
+                    continue
+                }
                 cl_md_flush_chunk(mut out, mut chunk)
                 let qlines: Vec<str> = []
-                while i < end && lines[i].trim().starts_with(">") {
-                    let q = lines[i].trim()
-                    if q.len() > 1u64 { qlines.push(std.text.trim_start(q[1u64..q.len()]).clone()) }
-                    else { qlines.push("") }
-                    i += 1u64
+                while i < end && !idx.in_fence[i] && lines[i].trim().starts_with(">") {
+                    qlines.push(cl_md_strip_quote_prefix(lines[i])); i += 1u64
                 }
                 let body_lines: Vec<str> = if is_release_top && kind == "warning" {
                     cl_md_strip_prealpha_warning(qlines)
@@ -175,12 +179,10 @@ priv fn cl_md_render_range(mut out: std.bytes.Bytes, lines: Vec<str>, close_of: 
                     for k in 1u64..qlines.len() { kept.push(qlines[k].clone()) }
                     kept
                 }
-                if is_release_top && kind == "warning" && !cl_md_has_nonblank(body_lines, 0u64, body_lines.len()) {
-                    continue
-                }
-                let qclose = cl_md_pair_details(body_lines)
+                if is_release_top && kind == "warning" && !cl_md_has_nonblank(body_lines) { continue }
+                let qidx = cl_md_index_lines(body_lines)
                 let sub = std.bytes.Bytes.new()
-                cl_md_render_range(mut sub, body_lines, qclose, 0u64, body_lines.len(), .Fragment { depth: depth + 1u64 })
+                cl_md_render_range(mut sub, body_lines, qidx, 0u64, body_lines.len(), .Fragment { depth: depth + 1u64 })
                 let sub_html = std.text.from_utf8_lossy(sub.view_of())
                 out.push_str("<aside class=\"cl-callout cl-callout-")
                 out.push_str(kind)
@@ -191,33 +193,28 @@ priv fn cl_md_render_range(mut out: std.bytes.Bytes, lines: Vec<str>, close_of: 
                 out.push_str("</aside>\n")
                 continue
             }
-        }
-        if is_release_top && cl_md_heading_level(trimmed) == 2u64 {
-            let htxt = trimmed[2u64..trimmed.len()].trim()
-            if cl_md_heading_kind(htxt) == "breaking" {
-                let (sec_end, has_body, has_details) = cl_md_scan_section(lines, close_of, i + 1u64, end)
-                if has_body && !has_details {
-                    cl_md_flush_chunk(mut out, mut chunk)
-                    let sub = std.bytes.Bytes.new()
-                    cl_md_render_range(mut sub, lines, close_of, i + 1u64, sec_end, .Fragment { depth: 1u64 })
-                    let sub_html = std.text.from_utf8_lossy(sub.view_of())
-                    out.push_str("<details class=\"cl-details cl-breaking\" data-kind=\"breaking\">\n<summary><span>")
-                    cl_md_inline_text(mut out, htxt)
-                    out.push_str("</span></summary>\n<div class=\"cl-details-body\">\n")
-                    out.push_str(std.text.trim(sub_html))
-                    out.push_str("\n</div>\n</details>\n")
-                    i = sec_end
-                    continue
+            if is_release_top && cl_md_heading_level(trimmed) == 2u64 {
+                let htxt = trimmed[2u64..trimmed.len()].trim()
+                if cl_md_heading_kind(htxt) == "breaking" {
+                    let (sec_end, has_body, has_details) = cl_md_scan_section(lines, idx, i + 1u64, end)
+                    if has_body && !has_details {
+                        cl_md_flush_chunk(mut out, mut chunk)
+                        let sub = std.bytes.Bytes.new()
+                        cl_md_render_range(mut sub, lines, idx, i + 1u64, sec_end, .Fragment { depth: 1u64 })
+                        cl_md_emit_details(mut out, "class=\"cl-details cl-breaking\" data-kind=\"breaking\"", htxt, std.text.from_utf8_lossy(sub.view_of()))
+                        i = sec_end
+                        continue
+                    }
                 }
             }
         }
-        chunk.push_str(line)
-        chunk.push_byte('\n')
-        i += 1u64
+        chunk.push_str(line); chunk.push_byte('\n'); i += 1u64
     }
     cl_md_flush_chunk(mut out, mut chunk)
 }
 
+/// Strips exact boilerplate sentences from the first line of each warning block, keeping all
+/// subsequent lines untouched so bullets and fenced code blocks are never flattened.
 priv fn cl_md_strip_prealpha_warning(qlines: Vec<str>) -> Vec<str> {
     let kept: Vec<str> = []
     let n = qlines.len()
@@ -227,45 +224,44 @@ priv fn cl_md_strip_prealpha_warning(qlines: Vec<str>) -> Vec<str> {
         if i >= n { break }
         let p_start = i
         while i < n && !qlines[i].trim().is_empty() { i += 1u64 }
-        let joined = std.bytes.Bytes.new()
-        for k in p_start..i {
-            if k > p_start { joined.push_byte(' ') }
-            joined.push_str(qlines[k].trim())
-        }
-        let rem = cl_md_strip_boilerplate_prefix(std.text.from_utf8_lossy(joined.view_of()))
-        if !rem.is_empty() {
+        let first = cl_md_strip_boilerplate_prefix(qlines[p_start])
+        let has_rest = p_start + 1u64 < i
+        if !first.is_empty() || has_rest {
             if !kept.is_empty() { kept.push("") }
-            if rem == std.text.from_utf8_lossy(joined.view_of()) {
-                for k in p_start..i { kept.push(qlines[k].clone()) }
-            } else {
-                kept.push(rem)
-            }
+            if !first.is_empty() { kept.push(first) }
+            for k in (p_start + 1u64)..i { kept.push(qlines[k].clone()) }
         }
     }
     kept
 }
 
-priv fn cl_md_strip_boilerplate_prefix(para: str) -> str {
-    let cur: str = para.trim().clone()
+/// Advances a byte offset over repeated exact boilerplate sentences in O(N), copying once.
+priv fn cl_md_strip_boilerplate_prefix(line: str) -> str {
+    let n = line.len()
+    let pos: u64 = 0u64
+    while pos < n && cl_md_is_space(line.byte(pos)) { pos += 1u64 }
+    let matched_any = false
     let changed = true
-    while changed && !cur.is_empty() {
+    while changed && pos < n {
         changed = false
         for s in CL_PREALPHA_BOILERPLATE {
-            if cur.starts_with(s) && (cur.len() == s.len() || cl_md_is_space(cur.byte(s.len()))) {
-                cur = cur[s.len()..cur.len()].trim().clone()
-                changed = true
+            let sl = s.len()
+            if pos + sl <= n && std.text.matches_at(line, pos, s) && (pos + sl == n || cl_md_is_space(line.byte(pos + sl))) {
+                pos += sl
+                while pos < n && cl_md_is_space(line.byte(pos)) { pos += 1u64 }
+                matched_any = true; changed = true
                 break
             }
         }
     }
-    cur
+    if !matched_any { return line.clone() }
+    if pos >= n { "" } else { line[pos..n].clone() }
 }
 
 priv fn cl_md_parse_summary_line(t: str) -> Option<str> {
     if t.len() < 19u64 || !t.starts_with("<summary>") || !t.ends_with("</summary>") { return .None }
     let inner = t[9u64..(t.len() - 10u64)]
-    if inner.contains("</summary>") { return .None }
-    .Some(inner.trim().clone())
+    if inner.contains("</summary>") { .None } else { .Some(inner.trim().clone()) }
 }
 
 priv fn cl_md_parse_details_open(t: str) -> Option<ClMdDetailsOpen> {
@@ -280,70 +276,41 @@ priv fn cl_md_parse_details_open(t: str) -> Option<ClMdDetailsOpen> {
     }
 }
 
-priv fn cl_md_render_details(mut out: std.bytes.Bytes, lines: Vec<str>, close_of: Vec<u64>, start: u64, end: u64, dopen: ClMdDetailsOpen, depth: u64) {
+priv fn cl_md_render_details(mut out: std.bytes.Bytes, lines: Vec<str>, idx: ClMdIndex, start: u64, end: u64, dopen: ClMdDetailsOpen, depth: u64) {
     let summary: str = if dopen.has_summary { dopen.summary.clone() } else { "Details" }
     let body_start: u64 = start
     if !dopen.has_summary {
         let p: u64 = start
         while p < end && lines[p].trim().is_empty() { p += 1u64 }
-        if p < end {
-            if cl_md_parse_summary_line(lines[p].trim()) is .Some(s) {
-                summary = s
-                body_start = p + 1u64
-            }
+        if p < end && (cl_md_parse_summary_line(lines[p].trim()) is .Some(s)) {
+            summary = s; body_start = p + 1u64
         }
     }
     if summary.is_empty() { summary = "Details" }
     let sub = std.bytes.Bytes.new()
-    cl_md_render_range(mut sub, lines, close_of, body_start, end, .Fragment { depth })
-    let sub_html = std.text.from_utf8_lossy(sub.view_of())
-    out.push_str("<details class=\"cl-details\"")
-    if dopen.open { out.push_str(" open") }
-    out.push_str(">\n<summary><span>")
-    cl_md_inline_text(mut out, summary)
-    out.push_str("</span></summary>\n<div class=\"cl-details-body\">\n")
-    out.push_str(std.text.trim(sub_html))
-    out.push_str("\n</div>\n</details>\n")
+    cl_md_render_range(mut sub, lines, idx, body_start, end, .Fragment { depth })
+    let attrs = if dopen.open { "class=\"cl-details\" open" } else { "class=\"cl-details\"" }
+    cl_md_emit_details(mut out, attrs, summary, std.text.from_utf8_lossy(sub.view_of()))
 }
 
-/// Scans a top-level `##` section, skipping fenced code and matched `<details>` blocks.
-/// Returns `(section_end, has_nonblank_body, has_matched_details)`.
-priv fn cl_md_scan_section(lines: Vec<str>, close_of: Vec<u64>, from: u64, end: u64) -> (u64, bool, bool) {
-    let fch: u8 = 0u8
-    let flen: u64 = 0u64
+priv fn cl_md_scan_section(lines: Vec<str>, idx: ClMdIndex, from: u64, end: u64) -> (u64, bool, bool) {
     let has_body = false
     let has_details = false
     let i: u64 = from
     while i < end {
-        let line = lines[i]
-        if fch != 0u8 {
-            has_body = true
-            if cl_fence_close(line, fch, flen) { fch = 0u8; flen = 0u64 }
-            i += 1u64
-            continue
-        }
-        let (opened, ch, cnt) = cl_fence_open(line)
-        if opened { has_body = true; fch = ch; flen = cnt; i += 1u64; continue }
-        if close_of[i] < end {
-            has_body = true
-            has_details = true
-            i = close_of[i] + 1u64
-            continue
-        }
-        let t = line.trim()
-        if t == "---" { return (i, has_body, has_details) }
+        if idx.in_fence[i] { has_body = true; i += 1u64; continue }
+        if idx.close_of[i] < end { has_body = true; has_details = true; i = idx.close_of[i] + 1u64; continue }
+        let t = lines[i].trim()
         let lvl = cl_md_heading_level(t)
-        if lvl > 0u64 && lvl <= 2u64 { return (i, has_body, has_details) }
+        if t == "---" || (lvl > 0u64 && lvl <= 2u64) { return (i, has_body, has_details) }
         if !t.is_empty() { has_body = true }
         i += 1u64
     }
     (end, has_body, has_details)
 }
 
-priv fn cl_md_has_nonblank(lines: Vec<str>, start: u64, end: u64) -> bool {
-    for i in start..end {
-        if !lines[i].trim().is_empty() { return true }
-    }
+priv fn cl_md_has_nonblank(lines: Vec<str>) -> bool {
+    for i in 0..lines.len() { if !lines[i].trim().is_empty() { return true } }
     false
 }
 
@@ -398,17 +365,15 @@ priv fn cl_md_render_batch(mut out: std.bytes.Bytes, mut inlines: md.Inlines, ba
         match batch.events[i] {
             .Quote(count) => { for _ in 0..count { out.push_str("<blockquote>") } }
             .EndQuote(count) => { for _ in 0..count { out.push_str("</blockquote>\n") } }
-            .Item { kind, position, task: _ } => {
+            .Item { kind, position, task } => {
                 if position is .First(_) {
                     match kind {
                         .Bullet => out.push_str("<ul>"),
-                        .Ordered(st) => {
-                            if st == 1u64 { out.push_str("<ol>") }
-                            else { out.push_str("<ol start=\"$st\">") }
-                        }
+                        .Ordered(st) => out.push_str(if st == 1u64 { "<ol>" } else { "<ol start=\"$st\">" }),
                     }
                 }
                 out.push_str("<li>")
+                match task { .Checked => out.push_str("[x] "), .Unchecked => out.push_str("[ ] "), .None => {} }
             }
             .EndItem => out.push_str("</li>"),
             .EndList { kind, count } => {
@@ -417,35 +382,23 @@ priv fn cl_md_render_batch(mut out: std.bytes.Bytes, mut inlines: md.Inlines, ba
             }
             .Heading { level, text } => {
                 let raw = text.slice(batch.text)
-                let htxt = std.text.from_utf8_lossy(raw)
                 let tag = if level <= 2u64 { "h3" } else { "h4" }
-                let kind = cl_md_heading_kind(htxt)
-                out.push_byte('<')
-                out.push_str(tag)
-                if !kind.is_empty() {
-                    out.push_str(" data-kind=\"")
-                    out.push_str(kind)
-                    out.push_byte('"')
-                }
+                let kind = cl_md_heading_kind(std.text.from_utf8_lossy(raw))
+                out.push_byte('<'); out.push_str(tag)
+                if !kind.is_empty() { out.push_str(" data-kind=\""); out.push_str(kind); out.push_byte('"') }
                 out.push_byte('>')
-                let _ = cl_md_render_inlines(mut out, mut inlines, raw, true, false)
-                out.push_str("</")
-                out.push_str(tag)
-                out.push_str(">\n")
+                let _ = cl_md_render_inlines(mut out, mut inlines, raw, .Text)
+                out.push_str("</"); out.push_str(tag); out.push_str(">\n")
             }
             .Para { text, .. } => {
                 let raw = text.slice(batch.text)
                 if md.is_tight_para(batch.events, i) {
-                    let _ = cl_md_render_inlines(mut out, mut inlines, raw, true, false)
+                    let _ = cl_md_render_inlines(mut out, mut inlines, raw, .Text)
                 } else {
                     let buf = std.bytes.Bytes.new()
-                    match cl_md_render_inlines(mut buf, mut inlines, raw, true, false) {
+                    match cl_md_render_inlines(mut buf, mut inlines, raw, .Text) {
                         .Some(img) => cl_md_render_figure(mut out, img),
-                        .None => {
-                            out.push_str("<p>")
-                            out.push_str(std.text.from_utf8_lossy(buf.view_of()))
-                            out.push_str("</p>\n")
-                        }
+                        .None => { out.push_str("<p>"); out.push_str(std.text.from_utf8_lossy(buf.view_of())); out.push_str("</p>\n") }
                     }
                 }
             }
@@ -458,11 +411,7 @@ priv fn cl_md_render_batch(mut out: std.bytes.Bytes, mut inlines: md.Inlines, ba
             }
             .Raw(text) => {
                 let s = std.text.from_utf8_lossy(text.slice(batch.text))
-                if !s.trim().is_empty() {
-                    out.push_str("<p>")
-                    cl_md_escape(mut out, s.trim())
-                    out.push_str("</p>\n")
-                }
+                if !s.trim().is_empty() { out.push_str("<p>"); cl_md_escape(mut out, s.trim()); out.push_str("</p>\n") }
             }
             .Table { text, layout } => cl_md_render_table(mut out, mut inlines, batch, text, layout),
         }
@@ -475,7 +424,7 @@ priv fn cl_md_render_table(mut out: std.bytes.Bytes, mut inlines: md.Inlines, ba
     out.push_str("<table><thead><tr>")
     for c in layout.start..layout.end {
         out.push_str("<th>")
-        let _ = cl_md_render_inlines(mut out, mut inlines, batch.columns[c].cell.slice(tbytes), true, true)
+        let _ = cl_md_render_inlines(mut out, mut inlines, batch.columns[c].cell.slice(tbytes), .Cell)
         out.push_str("</th>")
     }
     out.push_str("</tr></thead>")
@@ -490,12 +439,12 @@ priv fn cl_md_render_table(mut out: std.bytes.Bytes, mut inlines: md.Inlines, ba
             if row.len() == 0u64 { continue }
             cells.clear()
             md.split_table_row(row, mut cells)
+            // Render only present cells (no synthetic padding) to avoid rows x cols blowup.
+            let ncells = if cells.len() < ncols { cells.len() } else { ncols }
             out.push_str("<tr>")
-            for k in 0..ncols {
+            for k in 0..ncells {
                 out.push_str("<td>")
-                if k < cells.len() {
-                    let _ = cl_md_render_inlines(mut out, mut inlines, cells[k].slice(row), true, true)
-                }
+                let _ = cl_md_render_inlines(mut out, mut inlines, cells[k].slice(row), .Cell)
                 out.push_str("</td>")
             }
             out.push_str("</tr>")
@@ -505,19 +454,15 @@ priv fn cl_md_render_table(mut out: std.bytes.Bytes, mut inlines: md.Inlines, ba
     out.push_str("</table>\n")
 }
 
+/// Parses one inline string via `pkg/md` (v0.0.23 exposes `md.Inlines` only inside `parse_events`).
 priv fn cl_md_inline_text(mut out: std.bytes.Bytes, text: str) {
     let raw = std.bytes.of_str(text)
     let done = false
     md.parse_events("x", .Gfm, |_b, mut inlines| {
-        if !done {
-            done = true
-            let _ = cl_md_render_inlines(mut out, mut inlines, raw.view_of(), true, false)
-        }
+        if !done { done = true; let _ = cl_md_render_inlines(mut out, mut inlines, raw.view_of(), .Text) }
     })
 }
 
-/// Renders inline events from `pkg/md`. Returns `.Some(img)` when the entire input is one
-/// standalone image (so paragraph callers can wrap it in `<figure>` with optional `<figcaption>`).
 priv struct ClInlineState {
     link_open: Vec<bool>,
     img_depth: u64,
@@ -528,25 +473,18 @@ priv struct ClInlineState {
     solo_img: Option<ClMdSoloImage>,
 }
 
-priv fn cl_md_render_inlines(mut out: std.bytes.Bytes, mut inlines: md.Inlines, raw: [u8], allow_refs: bool, is_cell: bool) -> Option<ClMdSoloImage> {
-    let st = ClInlineState {
-        link_open: [],
-        img_depth: 0u64,
-        img_dest: "",
-        img_title: "",
-        img_alt: std.bytes.Bytes.new(),
-        top_items: 0u64,
-        solo_img: .None,
-    }
-    if is_cell {
-        inlines.parse_cell(raw) { ev => cl_md_on_inline(mut st, mut out, ev, allow_refs) }
-    } else {
-        inlines.parse(raw) { ev => cl_md_on_inline(mut st, mut out, ev, allow_refs) }
+/// Renders inline events from `pkg/md`. Returns `.Some(img)` when the entire input is one
+/// standalone image (so paragraph callers can wrap it in `<figure>` with optional `<figcaption>`).
+priv fn cl_md_render_inlines(mut out: std.bytes.Bytes, mut inlines: md.Inlines, raw: [u8], kind: ClInlineKind) -> Option<ClMdSoloImage> {
+    let st = ClInlineState { link_open: [], img_depth: 0u64, img_dest: "", img_title: "", img_alt: std.bytes.Bytes.new(), top_items: 0u64, solo_img: .None }
+    match kind {
+        .Cell => inlines.parse_cell(raw) { ev => cl_md_on_inline(mut st, mut out, ev) },
+        .Text => inlines.parse(raw) { ev => cl_md_on_inline(mut st, mut out, ev) },
     }
     if st.top_items == 1u64 { st.solo_img } else { .None }
 }
 
-priv fn cl_md_on_inline(mut st: ClInlineState, mut out: std.bytes.Bytes, ev: md.Inline, allow_refs: bool) {
+priv fn cl_md_on_inline(mut st: ClInlineState, mut out: std.bytes.Bytes, ev: md.Inline) {
     if st.img_depth > 0u64 {
         match ev {
             .Image { .. } => { st.img_depth += 1u64 }
@@ -554,10 +492,9 @@ priv fn cl_md_on_inline(mut st: ClInlineState, mut out: std.bytes.Bytes, ev: md.
                 st.img_depth -= 1u64
                 if st.img_depth == 0u64 {
                     let alt = std.text.from_utf8_lossy(st.img_alt.view_of())
-                    cl_md_push_inline_image(mut out, st.img_dest, alt, st.img_title)
-                    if st.top_items == 1u64 {
-                        st.solo_img = .Some(ClMdSoloImage { dest: st.img_dest.clone(), title: st.img_title.clone(), alt })
-                    }
+                    let src = cl_safe_img_src(st.img_dest)
+                    if src.is_empty() { cl_md_escape(mut out, alt) } else { cl_md_push_img(mut out, " class=\"cl-img\"", src, alt, st.img_title) }
+                    if st.top_items == 1u64 { st.solo_img = .Some(ClMdSoloImage { dest: st.img_dest.clone(), title: st.img_title.clone(), alt }) }
                 }
             }
             .Text(b) => st.img_alt.push_str(std.text.from_utf8_lossy(b)),
@@ -573,103 +510,64 @@ priv fn cl_md_on_inline(mut st: ClInlineState, mut out: std.bytes.Bytes, ev: md.
     if st.top_items > 1u64 { st.solo_img = .None }
     let in_link = st.link_open.len() > 0u64
     match ev {
-        .Text(b) => cl_md_emit_plain(mut out, std.text.from_utf8_lossy(b), allow_refs && !in_link),
+        .Text(b) => cl_md_emit_plain(mut out, std.text.from_utf8_lossy(b), !in_link),
         .Code(b) => {
             let raw_code = std.text.from_utf8_lossy(b)
             let num = cl_md_issue_ref_num(raw_code)
-            if !num.is_empty() && !in_link {
-                cl_md_push_issue(mut out, num)
-            } else {
-                out.push_str("<code>")
-                cl_md_escape(mut out, raw_code)
-                out.push_str("</code>")
-            }
+            if !num.is_empty() && !in_link { cl_md_push_issue(mut out, num) }
+            else { out.push_str("<code>"); cl_md_escape(mut out, raw_code); out.push_str("</code>") }
         }
         .Html(b) => cl_md_escape(mut out, std.text.from_utf8_lossy(b)),
         .Autolink { kind, text: b, .. } => {
             let s = std.text.from_utf8_lossy(b)
             let href = if !in_link && (kind is .Uri) { cl_safe_href(s) } else { "" }
             if !href.is_empty() {
-                out.push_str("<a href=\"")
-                cl_md_escape(mut out, href)
-                out.push_str("\" target=\"_blank\" rel=\"noopener\">")
-                cl_md_escape(mut out, s)
-                out.push_str("</a>")
-            } else {
-                cl_md_escape(mut out, s)
-            }
+                cl_md_open_link(mut out, href); cl_md_escape(mut out, s); out.push_str("</a>")
+            } else { cl_md_escape(mut out, s) }
         }
         .Open(tag) => out.push_str(match tag { .Em => "<em>", .Strong => "<strong>", .Del => "<del>" }),
         .Close(tag) => out.push_str(match tag { .Em => "</em>", .Strong => "</strong>", .Del => "</del>" }),
         .Link { dest, .. } => {
             let href = cl_safe_href(std.text.from_utf8_lossy(dest))
-            if !href.is_empty() {
-                out.push_str("<a href=\"")
-                cl_md_escape(mut out, href)
-                out.push_byte('"')
-                if href.starts_with("https://") { out.push_str(" target=\"_blank\" rel=\"noopener\"") }
-                out.push_byte('>')
-                st.link_open.push(true)
-            } else {
-                st.link_open.push(false)
-            }
+            if !href.is_empty() { cl_md_open_link(mut out, href); st.link_open.push(true) }
+            else { st.link_open.push(false) }
         }
-        .EndLink => {
-            if st.link_open.pop() ?? false { out.push_str("</a>") }
-        }
+        .EndLink => { if st.link_open.pop() ?? false { out.push_str("</a>") } }
         .Image { dest, title, .. } => {
             st.img_dest = std.text.from_utf8_lossy(dest)
-            st.img_title = match title {
-                .Some(t) => std.text.from_utf8_lossy(t).trim().clone(),
-                .None => "",
-            }
-            st.img_alt.clear()
-            st.img_depth = 1u64
+            st.img_title = match title { .Some(t) => std.text.from_utf8_lossy(t).trim().clone(), .None => "" }
+            st.img_alt.clear(); st.img_depth = 1u64
         }
         .EndImage => {}
         .Break(kind) => out.push_str(if kind is .Hard { "<br>\n" } else { " " }),
     }
 }
+
+priv fn cl_md_open_link(mut out: std.bytes.Bytes, href: str) {
+    out.push_str("<a href=\"")
+    cl_md_escape(mut out, href)
+    out.push_byte('"')
+    if href.starts_with("https://") { out.push_str(" target=\"_blank\" rel=\"noopener\"") }
+    out.push_byte('>')
+}
+
+priv fn cl_md_push_img(mut out: std.bytes.Bytes, cls: str, src: str, alt: str, title: str) {
+    out.push_str("<img"); out.push_str(cls); out.push_str(" src=\""); cl_md_escape(mut out, src)
+    out.push_str("\" alt=\""); cl_md_escape(mut out, alt); out.push_byte('"')
+    if !title.is_empty() { out.push_str(" title=\""); cl_md_escape(mut out, title); out.push_byte('"') }
+    out.push_str(" loading=\"lazy\" decoding=\"async\">")
+}
+
 priv fn cl_md_render_figure(mut out: std.bytes.Bytes, img: ClMdSoloImage) {
     let src = cl_safe_img_src(img.dest)
     if src.is_empty() {
-        if !img.alt.is_empty() {
-            out.push_str("<p>")
-            cl_md_escape(mut out, img.alt)
-            out.push_str("</p>\n")
-        }
+        if !img.alt.is_empty() { out.push_str("<p>"); cl_md_escape(mut out, img.alt); out.push_str("</p>\n") }
         return
     }
-    out.push_str("<figure class=\"cl-figure\"><img src=\"")
-    cl_md_escape(mut out, src)
-    out.push_str("\" alt=\"")
-    cl_md_escape(mut out, img.alt)
-    out.push_str("\" loading=\"lazy\" decoding=\"async\">")
-    if !img.title.is_empty() {
-        out.push_str("<figcaption>")
-        cl_md_escape(mut out, img.title)
-        out.push_str("</figcaption>")
-    }
+    out.push_str("<figure class=\"cl-figure\">")
+    cl_md_push_img(mut out, "", src, img.alt, "")
+    if !img.title.is_empty() { out.push_str("<figcaption>"); cl_md_escape(mut out, img.title); out.push_str("</figcaption>") }
     out.push_str("</figure>\n")
-}
-
-priv fn cl_md_push_inline_image(mut out: std.bytes.Bytes, dest: str, alt: str, title: str) {
-    let src = cl_safe_img_src(dest)
-    if src.is_empty() {
-        cl_md_escape(mut out, alt)
-        return
-    }
-    out.push_str("<img class=\"cl-img\" src=\"")
-    cl_md_escape(mut out, src)
-    out.push_str("\" alt=\"")
-    cl_md_escape(mut out, alt)
-    out.push_byte('"')
-    if !title.is_empty() {
-        out.push_str(" title=\"")
-        cl_md_escape(mut out, title)
-        out.push_byte('"')
-    }
-    out.push_str(" loading=\"lazy\" decoding=\"async\">")
 }
 
 priv fn cl_md_emit_plain(mut out: std.bytes.Bytes, s: str, allow_refs: bool) {
