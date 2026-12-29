@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 59 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 60 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -631,6 +631,8 @@ typedef struct WinShell {
     uint64_t          next_tick_ns;
     int               script_step;
     int               script_len;
+    // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
+    int               max_frames;
     int               live_frame_limit;
     uint32_t          live_frames_presented;
     bool              live_quit_sent;
@@ -2339,6 +2341,12 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
+        case WM_DISPLAYCHANGE:
+            ui_gpu_refresh_cleartype();
+            (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+            signal_wake(s);
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             apply_dwm_border(s);
             (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
@@ -2848,6 +2856,21 @@ static bool env_flag_set(const wchar_t *name) {
     return n > 0u && n < 16u && buf[0] != L'0' && buf[0] != L'\0';
 }
 
+static size_t next_win_token(const wchar_t **pp, wchar_t *out, size_t cap) {
+    const wchar_t *p = *pp;
+    while (*p == L' ' || *p == L'\t') p++;
+    size_t n = 0u;
+    bool in_q = false;
+    while (*p && (in_q || (*p != L' ' && *p != L'\t'))) {
+        if (*p == L'"') { in_q = !in_q; p++; continue; }
+        if (n + 1u < cap) out[n++] = *p;
+        p++;
+    }
+    out[n] = L'\0';
+    *pp = p;
+    return n;
+}
+
 static void parse_win_cmdline(WinShell *s) {
     const wchar_t *cmd = GetCommandLineW();
     if (!cmd) return;
@@ -2858,49 +2881,31 @@ static void parse_win_cmdline(WinShell *s) {
         while (*p == L' ' || *p == L'\t') p++;
         if (!*p) break;
         wchar_t tok[512];
-        size_t tn = 0u;
-        bool in_q = false;
-        while (*p && (in_q || (*p != L' ' && *p != L'\t'))) {
-            if (*p == L'"') {
-                in_q = !in_q;
-                p++;
-                continue;
-            }
-            if (tn + 1u < 512u) tok[tn++] = *p;
-            p++;
-        }
-        tok[tn] = L'\0';
+        (void)next_win_token(&p, tok, 512u);
         if (first) { first = false; continue; }
         if (wcscmp(tok, L"--headless-daemon") == 0) {
             s->headless_daemon = true;
             s->custom_headless = true;
         } else if (wcscmp(tok, L"--headless-render") == 0) {
-            while (*p == L' ' || *p == L'\t') p++;
-            if (*p) {
-                wchar_t arg[1024];
-                size_t an = 0u;
-                bool aq = false;
-                while (*p && (aq || (*p != L' ' && *p != L'\t'))) {
-                    if (*p == L'"') { aq = !aq; p++; continue; }
-                    if (an + 1u < 1024u) arg[an++] = *p;
-                    p++;
-                }
-                arg[an] = L'\0';
-                int n8 = WideCharToMultiByte(CP_UTF8, 0u, arg, (int)an, s->png_buf, (int)sizeof(s->png_buf) - 1, NULL, NULL);
+            wchar_t arg[1024];
+            size_t an = next_win_token(&p, arg, 1024u);
+            if (an > 0u) {
+                int n8 = WideCharToMultiByte(
+                    CP_UTF8, 0u, arg, (int)an, s->png_buf, (int)sizeof(s->png_buf) - 1, NULL, NULL
+                );
                 if (n8 > 0) {
                     s->png_buf[n8] = '\0';
                     s->png_path = s->png_buf;
                 }
             }
         } else if (wcscmp(tok, L"--frames") == 0) {
-            while (*p == L' ' || *p == L'\t') p++;
-            if (*p) {
+            wchar_t arg[64];
+            if (next_win_token(&p, arg, 64u) > 0u) {
                 wchar_t *endp = NULL;
-                long v = wcstol(p, &endp, 10);
-                if (endp && endp != p) {
+                long v = wcstol(arg, &endp, 10);
+                if (endp && endp != arg && *endp == L'\0') {
                     s->script_len = v < 16 ? 16 : (v > 100000 ? 100000 : (int)v);
                     s->live_frame_limit = v < 1 ? 1 : (v > 100000 ? 100000 : (int)v);
-                    p = endp;
                 }
             }
         }
@@ -3356,7 +3361,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
 }
 
 // -----------------------------------------------------------------------------
-// Headless scripted event generator & poll helpers
+// Opt-in headless smoke script (BLOOD_UI_HEADLESS_SCRIPT=1) & poll helpers
 // -----------------------------------------------------------------------------
 static uint64_t headless_next_event(WinShell *s, HostEvent *ev_buf) {
     HostEvent ev;
@@ -3831,6 +3836,18 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     bool ok = false;
     if (s->png_path || s->headless_daemon) {
         s->headless = true;
+        if (s->headless_daemon) {
+            s->max_frames = 0;
+        } else if (!s->custom_headless) {
+            wchar_t script_buf[4];
+            DWORD script_n = GetEnvironmentVariableW(L"BLOOD_UI_HEADLESS_SCRIPT", script_buf, 4u);
+            if (script_n == 1u && script_buf[0] == L'1') {
+                s->max_frames = 0;
+            } else {
+                s->custom_headless = true;
+                s->max_frames = s->live_frame_limit;
+            }
+        }
         s->scale = (kind & UI_WINDOW_SCALE_1X) != 0uLL ? 1.0f : 2.0f;
         UiWinSurface surf = {
             .kind = UI_WIN_SURFACE_HEADLESS,
@@ -4243,6 +4260,7 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
     };
     AcquireSRWLockExclusive(&s->mu);
     s->custom_headless = true;
+    s->max_frames = 0;
     bool ok = push_locked(s, ev);
     if (ok && s->wake_event) (void)SetEvent(s->wake_event);
     ReleaseSRWLockExclusive(&s->mu);
@@ -4262,6 +4280,15 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         bool explicit_wake = s->wake_signaled;
         s->wake_signaled = false;
         if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);
+        if (custom && !ui_shell_core_is_closing(&s->core) && empty && s->max_frames > 0) {
+            bool done = s->script_step >= s->max_frames;
+            if (!done) s->script_step++;
+            uint64_t quit_ts = done ? mono_ns() : 0uLL;
+            ReleaseSRWLockExclusive(&s->mu);
+            if (!done) return 0uLL;
+            ev_buf[0] = (HostEvent){ .kind = EV_QUIT, .t_ns = quit_ts };
+            return 1uLL;
+        }
         ReleaseSRWLockExclusive(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
@@ -5574,11 +5601,22 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
     return 4uLL;
 }
 
+static void win_invalidate_cap_frame_for_image(WinShell *s, uint32_t img) {
+    WinCaptionFrame *cf = &s->cap_frame;
+    if (!cf->valid || cf->in_n == 0u) return;
+    if (!cf->images || cf->in_n > cf->images_cap) { cf->valid = false; return; }
+    for (uint32_t i = 0u; i < cf->in_n; i++) {
+        if (cf->images[i].image == img) { cf->valid = false; return; }
+    }
+}
+
 // 15. blood_ui_image
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0uLL;
-    return (uint64_t)ui_gpu_upload_image(s->gpu, (uint32_t)image, rgba, rgba_len, (uint32_t)w, (uint32_t)h);
+    uint32_t slot = ui_gpu_upload_image(s->gpu, (uint32_t)image, rgba, rgba_len, (uint32_t)w, (uint32_t)h);
+    if (slot != 0u) win_invalidate_cap_frame_for_image(s, slot);
+    return (uint64_t)slot;
 }
 
 // 16. blood_ui_image_release
@@ -5754,10 +5792,12 @@ uint64_t blood_ui_upload_external_pixels(
         || w > UINT32_MAX || h > UINT32_MAX || row_bytes > UINT32_MAX || order > UINT32_MAX) {
         return 0uLL;
     }
-    return ui_gpu_upload_external_pixels(
+    bool ok = ui_gpu_upload_external_pixels(
         s->gpu, (uint32_t)slot, pixels, pixels_len,
         (uint32_t)w, (uint32_t)h, (uint32_t)row_bytes, (uint32_t)order
-    ) ? 1uLL : 0uLL;
+    );
+    if (ok) win_invalidate_cap_frame_for_image(s, UI_IMAGE_EXTERNAL | (uint32_t)slot);
+    return ok ? 1uLL : 0uLL;
 }
 
 // 27. blood_ui_clear_external_texture
@@ -6088,6 +6128,20 @@ uint64_t blood_ui_unwatch_fd(uint64_t watch) {
 // 47. blood_ui_font_features (unsupported on Windows; returns 0 cleanly)
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len;
+    return 0uLL;
+}
+
+// blood_ui_show_alert (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_show_alert(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *message, uint64_t message_len,
+    const uint8_t *confirm, uint64_t confirm_len,
+    const uint8_t *cancel, uint64_t cancel_len,
+    uint64_t flags
+) {
+    (void)host; (void)title; (void)title_len; (void)message; (void)message_len;
+    (void)confirm; (void)confirm_len; (void)cancel; (void)cancel_len; (void)flags;
     return 0uLL;
 }
 
