@@ -536,7 +536,115 @@ test "Windows win_pwrite and win_pread handle POSIX-unlinked and overlapped file
     }
 }
 
+priv fn win_test_concurrent_pio_and_seq(raw: i32) needs { std.sys.Threads } fails { std.os.Errno, std.sys.IoError } {
+    let worker = match std.sys.Thread.spawn(raw, { move worker_fd =>
+        let pbuf: [u8; 4] = [0; 4]
+        for _ in 0..128 {
+            let wrote = try std.rt.win_pwrite(worker_fd, b"PPPP", 4096)
+            if !(wrote is .Ok(4)) { return false }
+            let read_n = try std.rt.win_pread(worker_fd, mut pbuf, 4096)
+            if !(read_n is .Ok(4)) { return false }
+            if pbuf[0..4] != b"PPPP" { return false }
+        }
+        true
+    }) {
+        .Ok(t) => t,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: _, error } = move err
+            fail error
+        },
+    }
+    let main_res: Result<bool, std.os.Errno> = try {
+        let ok = std.rt.win_lseek(raw, 0, std.os.SEEK_SET)? == 0
+        for i in 0..64u64 {
+            std.rt.win_write_all(raw, b"SSSS")?
+            if std.rt.win_lseek(raw, 0, std.os.SEEK_CUR)? != (i + 1) * 4 { ok = false }
+        }
+        let rbuf: [u8; 4] = [0; 4]
+        for i in 0..64u64 {
+            let off = i * 4
+            if std.rt.win_lseek(raw, off.to_i64(), std.os.SEEK_SET)? != off { ok = false }
+            if std.rt.win_lseek(raw, 0, std.os.SEEK_CUR)? != off { ok = false }
+            if std.rt.win_read(raw, mut rbuf)? != 4 { ok = false }
+            if rbuf[0..4] != b"SSSS" { ok = false }
+            if std.rt.win_lseek(raw, 0, std.os.SEEK_CUR)? != off + 4 { ok = false }
+        }
+        ok
+    }
+    let worker_ok = std.sys.Thread.join(move worker)
+    assert worker_ok
+    assert main_res?
+    {
+        let pin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        assert win_overlapped_aux_handle(pin) == 0
+    }
+    let tail: [u8; 4] = [0; 4]
+    assert std.rt.win_pread(raw, mut tail, 4096)? == 4
+    assert tail[0..4] == b"PPPP"
+    assert std.rt.win_pread(raw, mut tail, 4100)? == 0
+}
+
+test "Windows positional fallback serializes with concurrent sequential read, write, and seek" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live } {
+        let dir = std.os.temp_dir("/tmp", "b2_win_pio_conc")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // Non-stdio POSIX-unlinked descriptor (per-slot cursor lock).
+        let unlinked = std.path.join(dir, "unlinked.bin")
+        {
+            let rw = std.sys.Fs.open(unlinked, .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move rw)
+            std.sys.Fs.remove(unlinked)?
+            win_test_concurrent_pio_and_seq(rw.borrow().raw_fd())?
+        }
+
+        // Synchronous exclusive-share stdio descriptor (shared stdio disk cursor lock).
+        let stdio_path = std.path.join(dir, "stdio_sync.bin")
+        std.sys.Fs.write(stdio_path, b"")?
+        let wide = std.sys.utf8_to_utf16_nul(stdio_path)
+        let sh = winp_create_file(
+            winp_slice_u16_ptr(wide.view_of()),
+            WINP_GENERIC_READ | WINP_GENERIC_WRITE,
+            0, 0, WINP_OPEN_EXISTING, WINP_FILE_ATTRIBUTE_NORMAL,
+        )
+        let _ = std.u64.black_box(wide.len())
+        assert sh != 0
+        assert sh != WINP_INVALID_HANDLE
+        assert win_handle_is_synchronous(sh)
+        let sfd = win_stdio_test_wrap_fd(
+            .File, sh, std.os.WIN_FD_FLAG_RDWR | std.os.WIN_FD_FLAG_STDIO,
+        )?
+        defer { let _ = (try win_fd_close(sfd)).ok() }
+        win_test_concurrent_pio_and_seq(sfd)?
+    }
+}
+
+test "WinFdSlot resets recycled freelist offset 24 to unlocked cursor futex" {
+    let flags = std.os.WIN_FD_FLAG_RDWR | WIN_FD_FLAG_TEST_NOCLOSE
+    let a = win_fd_alloc_flags(.File, 0x5001, flags)?
+    let b = win_fd_alloc_flags(.File, 0x5002, flags)?
+    win_fd_close(a)?
+    // Pushing `b` after `a` stores non-zero `next_free = a` (>= 3) at `b`'s offset 24.
+    win_fd_close(b)?
+    let c = win_fd_alloc_flags(.File, 0x5003, flags)?
+    defer { let _ = (try win_fd_close(c)).ok() }
+    let d = win_fd_alloc_flags(.File, 0x5004, flags)?
+    defer { let _ = (try win_fd_close(d)).ok() }
+    for fd in [c, d] {
+        let pin = win_fd_pin(fd)?
+        defer win_fd_unpin(move pin)
+        assert win_stdio_test_cursor_lock_word(pin.slot_addr) == std.sync.MUTEX_UNLOCKED
+    }
+}
+
 namespace std.rt
+
+/// Reads the per-slot cursor futex word for the recycled-slot reset test.
+priv fn std.win_stdio_test_cursor_lock_word(slot_addr: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(wfd_cursor_lock_addr(slot_addr), .Acquire)
+}
 
 /// Forwards to [[win_overlapped_disk_io_locked]] for the `FILE_BEGIN` cursor-advance test.
 priv fn std.win_stdio_test_disk_write_locked(

@@ -45,24 +45,15 @@ pub fn std.rt.win_read(raw: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
                 pin.handle, .Read, win_fs_u8_ptr(buf), chunk, kind, mut accepted,
             )?
         }
-        let got: Option<std.rt.WinU32Out> = std.rt.win_u32_out_some()
-        let ok: i32 = provide { std.rt.WinKernelSys } {
-            std.rt.WinKernelSys.read_file(
-                std.rt.win_opt_ptr(pin.handle),
-                std.rt.win_opt_ptr(win_fs_u8_ptr(buf)),
-                chunk,
-                mut got,
-                Option.None,
-            )
+        let lock_a = if pin.kind is std.os.WinFdKind.File {
+            std.rt.win_slot_cursor_lock_addr(pin.slot_addr)
+        } else {
+            0
         }
-        if ok == 0 {
-            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            if std.rt.win_read_fail_bytes(gle, std.rt.win_u32_out_value(got)) is .Some(value) {
-                return value
-            }
-            fail std.os.Errno { code: std.rt.win32_error_to_errno(gle) }
-        }
-        std.rt.win_u32_out_value(got).to_u64()
+        let outcome = std.rt.win_file_io_locked(
+            lock_a, pin.handle, .Read, win_fs_u8_ptr(buf), chunk, .None,
+        )
+        std.rt.win_io_finish(.Read, outcome)?
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -346,6 +337,32 @@ priv fn std.rt.win_file_io_raw(
     }
 }
 
+/// Issues one synchronous `ReadFile` or `WriteFile` and captures `GetLastError()` on failure,
+/// holding the pre-resolved `u32` futex at `lock_a` when `lock_a != 0`. Step-uncounted with no
+/// counted callees so a recoverable step-budget trap cannot strand the lock.
+priv fn std.rt.win_file_io_locked(
+    lock_a: u64,
+    handle: u64,
+    dir: WinIoDir,
+    buf_addr: u64,
+    chunk: u32,
+    ov_ptr: Option<std.rt.WinPtr>,
+) -> WinOverlappedOutcome {
+    if !(std.os.target() is .Windows) {
+        return .Failed { code: WIN_ERR_CALL_NOT_IMPLEMENTED, transferred: 0 }
+    }
+    if lock_a != 0 { std.rt.mutex_lock_raw(lock_a) }
+    defer { if lock_a != 0 { std.rt.mutex_unlock_raw(lock_a) } }
+    let out = std.rt.win_u32_out_some()
+    let ok = std.rt.win_file_io_raw(handle, dir, buf_addr, chunk, mut out, ov_ptr)
+    let transferred = std.rt.win_u32_out_value(out)
+    if ok != 0 {
+        return .Done(transferred)
+    }
+    let code = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+    .Failed { code, transferred }
+}
+
 /// Executes one `ReadFile` or `WriteFile` using a stack `OVERLAPPED` at `off` bound to non-zero
 /// `h_event` (tagged with [[WIN_OVERLAPPED_EVENT_NO_IOCP]] to bypass IOCP delivery).
 /// Step-uncounted from submission through terminal completion so a recoverable step-budget trap
@@ -464,12 +481,15 @@ priv fn win_stdio_io_once(
             fail std.os.Errno { code: std.os.ENOMEM }
         }
     }
-    let out = std.rt.win_u32_out_some()
-    if std.rt.win_file_io_raw(handle, dir, buf_addr, chunk, mut out, .None) != 0 {
-        return std.rt.win_u32_out_value(out).to_u64()
+    // Resolve the stdio disk cursor lock before entering the step-uncounted critical section so
+    // synchronous disk transfers serialize with stdio `win_lseek` and positional fallback calls.
+    let disk_lock = if kind is .Disk { win_overlapped_disk_lock_addr() } else { 0 }
+    let outcome = std.rt.win_file_io_locked(disk_lock, handle, dir, buf_addr, chunk, .None)
+    if outcome is .Done(got) {
+        return got.to_u64()
     }
-    let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-    if gle == WIN_ERR_INVALID_PARAMETER
+    if outcome is .Failed { code: gle, .. }
+        && gle == WIN_ERR_INVALID_PARAMETER
         && (kind is .Disk || kind is .Other)
         && !win_handle_is_synchronous(handle)
     {
@@ -478,16 +498,14 @@ priv fn win_stdio_io_once(
         let ev = raw_ev | WIN_OVERLAPPED_EVENT_NO_IOCP
         if kind is .Disk {
             // Serialize in-process cursor query, I/O, and advance; Windows does not update
-            // `CurrentByteOffset` for `FILE_FLAG_OVERLAPPED` files. Resolve the lock slot
-            // before entering the step-uncounted critical section.
-            let lock_a = win_overlapped_disk_lock_addr()
+            // `CurrentByteOffset` for `FILE_FLAG_OVERLAPPED` files.
             return std.rt.win_overlapped_disk_io_locked(
-                lock_a, handle, dir, buf_addr, chunk, ev, mut accepted,
+                disk_lock, handle, dir, buf_addr, chunk, ev, mut accepted,
             )?
         }
         return std.rt.win_overlapped_io(handle, dir, buf_addr, chunk, 0, ev)?
     }
-    std.rt.win_io_finish(dir, .Failed { code: gle, transferred: std.rt.win_u32_out_value(out) })?
+    std.rt.win_io_finish(dir, outcome)?
 }
 
 /// Handle-mode dispatch for [[std.rt.win_positional_io_locked]].
@@ -500,7 +518,7 @@ priv enum WinPositionalMode {
 /// Runs one positional `ReadFile` or `WriteFile` directly on `handle` under the pre-resolved
 /// futex at `lock_a`, saving and restoring `handle`'s file pointer with `SetFilePointerEx`.
 /// Step-uncounted with no counted callees so a recoverable step-budget trap cannot strand the
-/// process-wide lock.
+/// cursor lock.
 priv fn std.rt.win_positional_io_locked(
     lock_a: u64,
     handle: u64,
@@ -567,11 +585,22 @@ priv fn std.rt.win_positional_io_locked(
     }
 }
 
+/// Resolves the `u32` cursor futex for a pinned `File` descriptor before entering a
+/// step-uncounted lock region: stdio descriptors share the process-wide stdio disk lock (matching
+/// raw-handle [[win_stdio_io_once]] callers), while non-stdio descriptors use their per-slot lock.
+priv fn win_file_cursor_lock_addr(pin: WinFdPin) -> u64 {
+    if (pin.flags & std.os.WIN_FD_FLAG_STDIO) != 0 {
+        win_overlapped_disk_lock_addr()
+    } else {
+        std.rt.win_slot_cursor_lock_addr(pin.slot_addr)
+    }
+}
+
 /// Shared positional I/O fallback when `ReOpenFile` cannot provide an overlapped auxiliary handle
 /// (for example a POSIX-unlinked open file or an exclusive-share handle), or when `win_pread`
 /// cannot obtain an FLS event for the auxiliary handle.
 priv fn win_positional_io_fallback(
-    handle: u64,
+    pin: WinFdPin,
     dir: WinIoDir,
     buf_addr: u64,
     chunk: u32,
@@ -580,17 +609,18 @@ priv fn win_positional_io_fallback(
     if !(std.os.target() is .Windows) { fail std.os.Errno { code: std.os.ENOSYS } }
     // Resolve handle mode, optional FLS event, and lock slot before entering the step-uncounted
     // critical section so no counted call runs while locked.
-    let mode = if win_handle_is_synchronous(handle) {
+    let mode = if win_handle_is_synchronous(pin.handle) {
         WinPositionalMode.Sync
     } else {
         WinPositionalMode.Overlapped { raw_ev: std.rt.win_fls_io_event() }
     }
-    let lock_a = win_overlapped_disk_lock_addr()
-    std.rt.win_positional_io_locked(lock_a, handle, mode, dir, buf_addr, chunk, offset)?
+    let lock_a = win_file_cursor_lock_addr(pin)
+    std.rt.win_positional_io_locked(lock_a, pin.handle, mode, dir, buf_addr, chunk, offset)?
 }
 
 /// Random-access `pread` on Windows (lock-free on the `ReOpenFile` fast path; the fallback
-/// serializes cursor save/restore under the overlapped-disk cursor lock).
+/// serializes cursor save/restore under the descriptor's cursor lock, shared with `win_read`,
+/// `win_write`, `win_lseek`, and stdio disk `win_stdio_io_once`).
 ///
 /// Keeps `WinFdSlot.raw_handle` synchronous for sequential `read`/`write`/`seek` and lazily opens
 /// an independent `FILE_FLAG_OVERLAPPED` read handle via `ReOpenFile` cached in
@@ -639,14 +669,15 @@ pub fn std.rt.win_pread(raw: i32, mut buf: [u8], offset: u64) -> u64 fails { std
             }
             return std.rt.win_overlapped_complete(aux_h, ov_addr, ok, .Read)?
         }
-        win_positional_io_fallback(pin.handle, .Read, win_fs_u8_ptr(buf), chunk, offset)?
+        win_positional_io_fallback(pin, .Read, win_fs_u8_ptr(buf), chunk, offset)?
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
 }
 
 /// Random-access `pwrite` on Windows (lock-free on the `ReOpenFile` fast path; the `aux_h == 0`
-/// fallback serializes cursor save/restore under the overlapped-disk cursor lock).
+/// fallback serializes cursor save/restore under the descriptor's cursor lock, shared with
+/// `win_read`, `win_write`, `win_lseek`, and stdio disk `win_stdio_io_once`).
 ///
 /// Shares the lazily reopened `FILE_FLAG_OVERLAPPED` handle in `WinFdSlot.aux_reserved`
 /// (`win_overlapped_aux_handle`) so `pin.handle`'s synchronous cursor is never read or mutated on
@@ -679,7 +710,7 @@ pub fn std.rt.win_pwrite(raw: i32, bytes: [u8], offset: u64) -> u64 fails { std.
         let aux_h: u64 = win_overlapped_aux_handle(pin)
         if aux_h == 0u64 {
             return win_positional_io_fallback(
-                pin.handle, .Write, win_fs_u8_ptr(bytes), chunk, offset,
+                pin, .Write, win_fs_u8_ptr(bytes), chunk, offset,
             )?
         }
         let ev: u64 = std.rt.win_fls_io_event()
@@ -734,39 +765,25 @@ priv fn std.sys.win_write(raw: i32, bytes: [u8]) -> u64 fails { std.os.Errno } {
                 pin.handle, .Write, win_fs_u8_ptr(bytes), chunk, kind, mut accepted,
             )?
         }
-        let written: Option<std.rt.WinU32Out> = std.rt.win_u32_out_some()
-        let is_append: bool = (pin.flags & std.os.WIN_FD_FLAG_APPEND) != 0u32 && (pin.kind is std.os.WinFdKind.File)
-        let ok: i32 = if is_append {
+        let is_file = pin.kind is std.os.WinFdKind.File
+        let lock_a = if is_file { std.rt.win_slot_cursor_lock_addr(pin.slot_addr) } else { 0 }
+        let is_append: bool = (pin.flags & std.os.WIN_FD_FLAG_APPEND) != 0u32 && is_file
+        let outcome = if is_append {
             provide { std.mem.Arena } {
                 let ov: [u8] = std.slice.new<u8>(32u64, 0u8)
                 std.bytes.store_u32_le_slice(mut ov, 16u64, 0xFFFF_FFFFu32)
                 std.bytes.store_u32_le_slice(mut ov, 20u64, 0xFFFF_FFFFu32)
-                provide { std.rt.WinKernelSys } {
-                    std.rt.WinKernelSys.write_file(
-                        std.rt.win_opt_ptr(pin.handle),
-                        std.rt.win_opt_ptr(win_fs_u8_ptr(bytes)),
-                        chunk,
-                        mut written,
-                        std.rt.win_opt_ptr(win_fs_u8_ptr(ov)),
-                    )
-                }
-            }
-        } else {
-            provide { std.rt.WinKernelSys } {
-                std.rt.WinKernelSys.write_file(
-                    std.rt.win_opt_ptr(pin.handle),
-                    std.rt.win_opt_ptr(win_fs_u8_ptr(bytes)),
-                    chunk,
-                    mut written,
-                    Option.None,
+                std.rt.win_file_io_locked(
+                    lock_a, pin.handle, .Write, win_fs_u8_ptr(bytes), chunk,
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(ov)),
                 )
             }
+        } else {
+            std.rt.win_file_io_locked(
+                lock_a, pin.handle, .Write, win_fs_u8_ptr(bytes), chunk, .None,
+            )
         }
-        if ok == 0 {
-            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
-        }
-        std.rt.win_u32_out_value(written).to_u64()
+        std.rt.win_io_finish(.Write, outcome)?
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -815,13 +832,9 @@ pub fn std.rt.win_lseek(raw: i32, offset: i64, whence: i32) -> u64 fails { std.o
             fail std.os.Errno { code: std.os.ESPIPE }
         }
         // Resolve the lock slot before acquiring so no counted call runs while locked.
-        let lock_a = if (pin.flags & std.os.WIN_FD_FLAG_STDIO) != 0 {
-            win_overlapped_disk_lock_addr()
-        } else {
-            0
-        }
-        if lock_a != 0 { std.rt.mutex_lock_raw(lock_a) }
-        defer { if lock_a != 0 { std.rt.mutex_unlock_raw(lock_a) } }
+        let lock_a = win_file_cursor_lock_addr(pin)
+        std.rt.mutex_lock_raw(lock_a)
+        defer std.rt.mutex_unlock_raw(lock_a)
         let out_pos: i64 = 0i64
         let ok: i32 = provide { WinFsSys } {
             WinFsSys.set_file_pointer_ex(pin.handle, offset, mut out_pos, method)
@@ -1365,4 +1378,13 @@ pub fn std.rt.win_flock(raw: i32, mode: std.os.FlockMode) fails { std.os.Errno }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
+}
+
+namespace std.rt;
+
+/// Same-file step-uncounted forwarder to [[wfd_cursor_lock_addr]] for `io.blood` callers.
+@inline
+@overflow(trap)
+priv fn win_slot_cursor_lock_addr(slot_addr: u64) -> u64 {
+    wfd_cursor_lock_addr(slot_addr)
 }
