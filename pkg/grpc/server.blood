@@ -36,6 +36,7 @@ pub enum CancelCause {
 /// Per-call handle passed to handler hooks. Handlers queue response metadata/messages/status;
 /// the connection driver frames and sends them after the hook returns.
 pub struct ServerCall {
+    priv conn_id: u64 = 0u64
     priv stream: u32
     priv path: str
     priv request_metadata: Metadata
@@ -94,6 +95,11 @@ pub fn ServerCall.new(
 /// The stream id of this call (unique on its connection).
 @inline(always)
 pub fn ServerCall.id(c: ServerCall) -> u32 { c.stream }
+
+/// Connection key for shared application state. Zero unless supplied by the driver.
+pub fn ServerCall.conn_id(c: ServerCall) -> u64 { c.conn_id }
+
+priv fn server_call_set_conn_id(mut c: ServerCall, id: u64) { c.conn_id = id }
 
 /// Exact request `:path` (for example `/buildlog.v1.BuildLog/GetRun`).
 pub fn ServerCall.path(c: ServerCall) -> str { c.path.clone() }
@@ -1052,6 +1058,20 @@ pub fn ServerConnection.apply_call_actions<H: ServerHandler>(mut c: ServerConnec
     server_apply_call_actions<ServerConnection<H>>(mut c, mut call, [])
 }
 
+priv fn server_request_call(
+    stream: u32, move head: RequestHead, limits: EnvelopeLimits, request: RequestState,
+) -> (ServerCall, u64) needs { std.sys.Clock } {
+    let RequestHead { path, encoding, timeout_ns, accepted_encodings, metadata, .. } = move head
+    let now: u64 = if timeout_ns is .Some { std.sys.Clock.now() } else { 0 }
+    let deadline: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(now.saturating_add(ns)),
+        .None => .None,
+    }
+    let call = ServerCall.new(stream, move path, move metadata, encoding, deadline, limits, request)
+    server_call_set_accepted_encodings(mut call, accepted_encodings)
+    (call, now)
+}
+
 /// Handles one parsed request header block. Unknown paths and parse failures become immediate
 /// Trailers-Only errors; a valid call's `start` hook runs immediately so servers can reply
 /// before the request finishes.
@@ -1071,24 +1091,8 @@ priv fn ServerConnection.on_headers<H: ServerHandler>(
         },
     }
     let .Some(head) = move parsed else { return }
-    let RequestHead { path, encoding, timeout_ns, accepted_encodings, metadata, .. } = move head
-    let now: u64 = match timeout_ns {
-        .Some(_) => std.sys.Clock.now(),
-        .None => 0,
-    }
-    let deadline: Option<u64> = match timeout_ns {
-        .Some(ns) => .Some(now.saturating_add(ns)),
-        .None => .None,
-    }
-    let call = ServerCall.new(
-        stream,
-        move path,
-        move metadata,
-        encoding,
-        deadline,
-        c.limits,
-        request,
-    )
+    let (call, now) = server_request_call(stream, move head, c.limits, request)
+    let accepted_encodings = call.accepted_encodings()
     let preferred = if accepted_encodings.gzip {
         Compression.Gzip
     } else if accepted_encodings.deflate {

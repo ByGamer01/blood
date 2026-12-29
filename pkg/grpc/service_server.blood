@@ -1,0 +1,731 @@
+/// Effectful gRPC hooks shared by the single-socket and multiplexed server drivers.
+namespace grpc
+
+/// Provide one layer per server or connection. Hooks run synchronously; queued actions commit
+/// after each hook. A failed hook finishes the call with its status.
+pub service App {
+    fn start(mut call: ServerCall) fails { Status }
+    fn message(mut call: ServerCall, payload: Vec<u8>) fails { Status }
+    fn half_close(mut call: ServerCall) fails { Status }
+    fn cancel(mut call: ServerCall, cause: CancelCause)
+}
+
+/// The response sink is pure. Defer its cancellation notification until control returns
+/// to the driver, while the affected call is still in hand.
+priv trait ServiceFlow {
+    fn accept_body(mut sink: Self, stream: u32) fails { http.H2Error }
+    fn release_capacity(mut sink: Self, stream: u32, count: u64) fails { http.H2Error }
+    fn take_cancel(mut sink: Self) -> Option<CancelCause>
+}
+
+priv struct ServiceSocket {
+    socket: http.H2Socket,
+    failed: bool = false,
+    pending: Option<CancelCause> = .None,
+}
+
+priv struct ServiceFrames {
+    conn: http.H2Conn,
+    output: std.bytes.Bytes,
+    failed: bool = false,
+    pending: Option<CancelCause> = .None,
+}
+
+impl ServiceFlow for ServiceSocket {
+    fn accept_body(mut sink: Self, stream: u32) fails { http.H2Error } {
+        if sink.socket.expects_continue(stream) { sink.socket.send_continue(stream)? }
+    }
+    fn release_capacity(mut sink: Self, stream: u32, count: u64) fails { http.H2Error } {
+        sink.socket.release_stream_capacity(stream, count)?
+    }
+    fn take_cancel(mut sink: Self) -> Option<CancelCause> { sink.pending.take() }
+}
+
+impl ServerResponseSink for ServiceSocket {
+    fn send_headers(mut sink: Self, stream: u32, move headers: Vec<http.H2Field>, end_stream: bool) fails { http.H2Error } {
+        sink.socket.send_headers(stream, move headers, end_stream)?
+    }
+    fn send_data(mut sink: Self, stream: u32, bytes: [u8], end_stream: bool) fails { http.H2Error } {
+        sink.socket.send_data(stream, bytes, end_stream)?
+    }
+    fn send_trailers(mut sink: Self, stream: u32, move trailers: Vec<http.H2Field>) fails { http.H2Error } {
+        sink.socket.send_trailers(stream, move trailers)?
+    }
+    fn send_grpc_ok_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error } {
+        sink.socket.send_grpc_ok(stream, payload)?
+    }
+    fn send_grpc_data_direct(mut _sink: Self, _stream: u32, _payload: [u8]) -> bool fails { http.H2Error } { false }
+    fn reset_stream(mut sink: Self, stream: u32, code: http.H2Code) {
+        sink.socket.reset(stream, code)
+    }
+    fn queued_out(sink: Self, stream: u32) -> u64 { sink.socket.queued_out(stream) }
+    fn notify_call_cancel(mut sink: Self, mut _call: ServerCall, cause: CancelCause) {
+        sink.pending = .Some(cause)
+    }
+    fn mark_conn_failed(mut sink: Self) { sink.failed = true }
+    fn is_conn_failed(sink: Self) -> bool { sink.failed }
+}
+
+impl ServiceFlow for ServiceFrames {
+    fn accept_body(mut sink: Self, stream: u32) fails { http.H2Error } {
+        if sink.conn.expects_continue(stream) { sink.conn.send_continue(stream, mut sink.output)? }
+    }
+    fn release_capacity(mut sink: Self, stream: u32, count: u64) fails { http.H2Error } {
+        sink.conn.release_stream_capacity(stream, count, mut sink.output)?
+    }
+    fn take_cancel(mut sink: Self) -> Option<CancelCause> { sink.pending.take() }
+}
+
+impl ServerResponseSink for ServiceFrames {
+    fn send_headers(mut sink: Self, stream: u32, move headers: Vec<http.H2Field>, end_stream: bool) fails { http.H2Error } {
+        sink.conn.send_headers(stream, move headers, end_stream, mut sink.output)?
+    }
+    fn send_data(mut sink: Self, stream: u32, bytes: [u8], end_stream: bool) fails { http.H2Error } {
+        sink.conn.send_data(stream, bytes, end_stream, mut sink.output)?
+    }
+    fn send_trailers(mut sink: Self, stream: u32, move trailers: Vec<http.H2Field>) fails { http.H2Error } {
+        sink.conn.send_trailers(stream, move trailers, mut sink.output)?
+    }
+    fn send_grpc_ok_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error } {
+        sink.conn.send_grpc_ok(stream, payload, mut sink.output)?
+    }
+    fn send_grpc_data_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error } {
+        sink.conn.send_grpc_data(stream, payload, mut sink.output)?
+    }
+    fn reset_stream(mut sink: Self, stream: u32, code: http.H2Code) {
+        sink.conn.reset(stream, code, mut sink.output)
+    }
+    fn queued_out(sink: Self, stream: u32) -> u64 { sink.conn.queued_out(stream) }
+    fn notify_call_cancel(mut sink: Self, mut _call: ServerCall, cause: CancelCause) {
+        sink.pending = .Some(cause)
+    }
+    fn mark_conn_failed(mut sink: Self) { sink.failed = true }
+    fn is_conn_failed(sink: Self) -> bool { sink.failed }
+}
+
+priv struct ServiceStreams {
+    conn_id: u64,
+    limits: EnvelopeLimits,
+    calls: Vec<ServerCall> = [],
+}
+
+priv fn ServiceStreams.take(mut streams: ServiceStreams, stream: u32) -> Option<ServerCall> {
+    for i in 0..streams.calls.len() {
+        if streams.calls[i].id() == stream { return (try streams.calls.swap_remove(i)).ok() }
+    }
+    .None
+}
+
+priv fn ServiceStreams.retain(mut streams: ServiceStreams, move call: ServerCall) {
+    if !call.is_closed() || call.is_request_open() { streams.calls.push(move call) }
+}
+
+priv fn service_cancel(mut call: ServerCall, cause: CancelCause) needs { App } {
+    if server_call_begin_cancel(mut call) { App.cancel(mut call, cause) }
+}
+
+priv fn service_abort(move call: ServerCall, cause: CancelCause) needs { App } {
+    if call.is_closed() { return }
+    call.clear_actions()
+    server_call_mark_outgoing_closed(mut call)
+    service_cancel(mut call, cause)
+}
+
+priv fn ServiceStreams.reset(mut streams: ServiceStreams, stream: u32, code: u32) needs { App } {
+    if streams.take(stream) is .Some(call) { service_abort(move call, .Reset { code }) }
+}
+
+priv fn ServiceStreams.disconnect(mut streams: ServiceStreams) needs { App } {
+    while streams.calls.try_pop() is .Some(call) { service_abort(move call, .ConnectionClosed) }
+}
+
+priv fn service_commit<S: ServerResponseSink + ServiceFlow + ?Discard>(mut sink: S, mut call: ServerCall)
+    needs { App } {
+    server_apply_call_actions<S>(mut sink, mut call, [])
+    if sink.take_cancel() is .Some(cause) { service_cancel(mut call, cause) }
+}
+
+/// A hook can queue finish (which clears the deadline) without committing any bytes.
+/// Replace only the uncommitted batch, retaining the actual response header state.
+priv fn service_expire(mut call: ServerCall) needs { App } {
+    call.clear_actions()
+    call.initial_queued = false
+    call.outgoing_closed = false
+    call.trailing_metadata = Metadata.new()
+    call.finish(Status.deadline_exceeded("deadline exceeded"))
+    service_cancel(mut call, .DeadlineExceeded)
+}
+
+priv fn ServiceStreams.sweep<S: ServerResponseSink + ServiceFlow + ?Discard>(
+    mut streams: ServiceStreams, mut sink: S, now: u64,
+) -> u64 needs { App } {
+    let next = std.u64.MAX
+    let i = streams.calls.len()
+    while i > 0 && !sink.is_conn_failed() {
+        i -= 1
+        if streams.calls[i].is_deadline_due(now) {
+            let call = streams.calls.swap_remove(i) ?? continue
+            service_expire(mut call)
+            service_commit<S>(mut sink, mut call)
+            streams.retain(move call)
+        } else if streams.calls[i].is_closed() {
+            let id = streams.calls[i].id()
+            if sink.queued_out(id) == 0 {
+                sink.reset_stream(id, .NoError)
+                let _ = streams.calls.swap_remove(i) ?? continue
+            }
+        } else if streams.calls[i].deadline_ns() is .Some(at) {
+            next = std.num.min(next, at)
+        }
+    }
+    next
+}
+
+priv enum ServiceHook { Start, Message(Vec<u8>), HalfClose }
+
+priv fn service_hook<S: ServerResponseSink + ServiceFlow + ?Discard>(
+    mut sink: S, mut call: ServerCall, move hook: ServiceHook,
+) needs { App, std.sys.Clock } {
+    let deadline = call.deadline_ns()
+    let starting = hook is .Start
+    if deadline is .Some(at) && std.sys.Clock.now() >= at {
+        if starting { call.finish(Status.deadline_exceeded("deadline exceeded")) }
+        else { service_expire(mut call) }
+    } else {
+        try {
+            match move hook {
+                .Start => App.start(mut call)?,
+                .Message(payload) => App.message(mut call, payload)?,
+                .HalfClose => App.half_close(mut call)?,
+            }
+        } catch { status => call.finish(status) }
+        if deadline is .Some(at) && std.sys.Clock.now() >= at { service_expire(mut call) }
+        if starting && call.is_request_open() && !call.is_closed() {
+            try { sink.accept_body(call.id())? } catch {
+                err => server_handle_continue_error<S>(mut sink, mut call, err),
+            }
+        }
+    }
+    service_commit<S>(mut sink, mut call)
+}
+
+priv fn service_end<S: ServerResponseSink + ServiceFlow + ?Discard>(mut sink: S, mut call: ServerCall)
+    needs { App, std.sys.Clock } {
+    server_call_mark_request_closed(mut call)
+    if call.is_closed() || sink.is_conn_failed() { return }
+    try { call.finish_deframer()? } catch {
+        status => {
+            call.finish(status)
+            service_cancel(mut call, .ProtocolError)
+            service_commit<S>(mut sink, mut call)
+            return
+        },
+    }
+    service_hook<S>(mut sink, mut call, .HalfClose)
+}
+
+priv fn ServiceStreams.data<S: ServerResponseSink + ServiceFlow + ?Discard>(
+    mut streams: ServiceStreams, mut sink: S, stream: u32, bytes: [u8], end_stream: bool,
+) needs { App, std.sys.Clock } {
+    if !end_stream && bytes.len() > 0 {
+        try { sink.release_capacity(stream, bytes.len())? } catch {
+            http.H2Error { code, .. } => {
+                sink.reset_stream(stream, code)
+                streams.reset(stream, code.to_u32())
+                return
+            },
+        }
+    }
+    let .Some(call) = streams.take(stream) else { return }
+    if !call.is_closed() {
+        let messages: Vec<Vec<u8>> = []
+        try { call.feed_deframer(bytes, mut messages)? } catch {
+            status => {
+                if end_stream { server_call_mark_request_closed(mut call) }
+                call.finish(status)
+                service_cancel(mut call, .ProtocolError)
+                service_commit<S>(mut sink, mut call)
+            },
+        }
+        for payload in move messages {
+            if call.is_closed() || sink.is_conn_failed() { break }
+            service_hook<S>(mut sink, mut call, .Message(move payload))
+        }
+    }
+    if end_stream { service_end<S>(mut sink, mut call) }
+    streams.retain(move call)
+}
+
+priv fn ServiceStreams.event<S: ServerResponseSink + ServiceFlow + ?Discard>(
+    mut streams: ServiceStreams, mut sink: S, move event: http.H2StreamEvent,
+) needs { App, std.sys.Clock } {
+    let _ = streams.sweep(mut sink, std.sys.Clock.now())
+    if sink.is_conn_failed() { return }
+    match move event {
+        .Headers { stream, headers, end_stream } => {
+            let request: RequestState = if end_stream { .HalfClosed } else { .Open }
+            let head = try { parse_request_headers(headers)? } catch {
+                status => {
+                    server_send_early_error<S>(mut sink, stream, status, request)
+                    return
+                },
+            }
+            let (call, _) = server_request_call(stream, move head, streams.limits, request)
+            server_call_set_conn_id(mut call, streams.conn_id)
+            service_hook<S>(mut sink, mut call, .Start)
+            if end_stream { service_end<S>(mut sink, mut call) }
+            streams.retain(move call)
+        },
+        .Data { stream, bytes, end_stream } => streams.data(mut sink, stream, bytes, end_stream),
+        .Trailers { stream, .. } => if streams.take(stream) is .Some(call) {
+            service_end<S>(mut sink, mut call)
+            streams.retain(move call)
+        },
+        .Reset { stream, code } => streams.reset(stream, code),
+        .Informational { .. } | .GoAway { .. } => (),
+    }
+}
+
+/// Drive one accepted streaming socket, for example in a dedicated pool task.
+pub struct ServiceConnection {
+    priv wire: ServiceSocket,
+    priv streams: ServiceStreams,
+}
+
+/// Supply distinct connection IDs when multiple sockets share application state.
+pub fn ServiceConnection.new(
+    move socket: http.H2Socket, limits: EnvelopeLimits = EnvelopeLimits.default(), conn_id: u64 = 0u64,
+) -> ServiceConnection {
+    ServiceConnection { wire: ServiceSocket { socket }, streams: ServiceStreams { conn_id, limits } }
+}
+
+pub fn ServiceConnection.is_closed(c: ServiceConnection) -> bool { c.wire.failed }
+
+/// A stream fault resets just that RPC. A transport failure is terminal for the caller.
+priv fn ServiceConnection.step(mut c: ServiceConnection, until: u64) -> http.H2Poll
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+    try { c.wire.socket.poll_stream(until)? } catch {
+        http.H2Error { stream, code } => {
+            if stream == 0 { return .Eof }
+            c.streams.reset(stream, code.to_u32())
+            http.H2Poll.Progress
+        },
+        err => fail err,
+    }
+}
+
+/// Advance at most one socket event, waiting no later than the first active deadline.
+pub fn ServiceConnection.poll(mut c: ServiceConnection, wait_until: u64)
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.is_closed() { return }
+    let now = std.sys.Clock.now()
+    let next = c.streams.sweep(mut c.wire, now)
+    let until = std.num.min(next, if wait_until > now { wait_until } else { now.saturating_add(1_000_000) })
+    if !c.wire.failed {
+        let result = c.step(until) ?? http.H2Poll.Eof
+        match move result {
+            .Event(event) => c.streams.event(mut c.wire, move event),
+            .Eof => c.wire.failed = true,
+            .Timeout | .Progress => (),
+        }
+    }
+    let _ = c.streams.sweep(mut c.wire, std.sys.Clock.now())
+    if c.wire.failed { c.streams.disconnect() }
+}
+
+/// Notify any remaining calls before releasing the socket.
+pub fn ServiceConnection.close(move c: ServiceConnection)
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.streams.disconnect()
+    let ServiceConnection { wire, .. } = move c
+    let ServiceSocket { socket, .. } = move wire
+    socket.close()
+}
+
+/// Loopback h2c by default. Use streaming HTTP/2 mode. Port zero requests an ephemeral port.
+pub struct ServerConfig {
+    pub addr: u32 = 0x7f00_0001,
+    pub port: u16 = 0,
+    pub reuseport: bool = false,
+    pub h2: http.H2Config = http.H2Config.streaming(),
+    pub limits: EnvelopeLimits = EnvelopeLimits.default(),
+    pub max_connections: u64 = 1024,
+    /// Reserved for handshake transports. Cleartext connections have no TLS handshake.
+    pub handshake_timeout_ms: u64 = 10_000,
+    /// Close connections with no live calls after this much inactivity. Zero disables it.
+    pub idle_timeout_ms: u64 = 0,
+    /// Upper bound on waits between scope cancellation checks, clamped to at least 1 ms.
+    pub poll_slice_ms: u64 = 50,
+}
+
+priv struct ServerControl {
+    stop: std.sync.WaitFlag,
+    done: std.sync.WaitFlag,
+    wake: std.sync.Mutex<http.OffloadWake>,
+}
+
+/// Cross-task control. Release each handle, including copies from [[ServerHandle.share]].
+pub struct ServerHandle {
+    priv port: u16,
+    priv control: std.sync.Shared<ServerControl>,
+}
+
+pub fn ServerHandle.share(h: ServerHandle) -> ServerHandle {
+    ServerHandle { port: h.port, control: std.sync.Shared.share<ServerControl>(h.control) }
+}
+
+pub fn ServerHandle.release(move h: ServerHandle) {
+    let ServerHandle { control, .. } = move h
+    std.sync.Shared.release_with<ServerControl>(move control) { move state =>
+        let ServerControl { stop, done, wake } = move state
+        stop.close()
+        done.close()
+        std.sync.Mutex.into_inner<http.OffloadWake>(move wake).release()
+    }
+}
+
+pub fn ServerHandle.port(h: ServerHandle) -> u16 { h.port }
+
+pub fn ServerHandle.is_stopping(h: ServerHandle) -> bool {
+    std.sync.Shared.with<ServerControl, bool>(h.control) { state => state.stop.is_set() }
+}
+
+pub fn ServerHandle.is_done(h: ServerHandle) -> bool {
+    std.sync.Shared.with<ServerControl, bool>(h.control) { state => state.done.is_set() }
+}
+
+/// Request shutdown and wake a blocked poll. Safe before run and on repeated calls.
+pub fn ServerHandle.shutdown(h: ServerHandle) {
+    let wake = std.sync.Shared.with<ServerControl, http.OffloadWake>(h.control) { state =>
+        state.stop.notify_all()
+        std.sync.Mutex.with<http.OffloadWake, http.OffloadWake>(state.wake) { mut slot => slot.share() }
+    }
+    wake.signal()
+    wake.release()
+}
+
+pub fn ServerHandle.wait_timeout(h: ServerHandle, timeout_ns: u64) -> bool {
+    std.sync.Shared.with<ServerControl, bool>(h.control) { state => state.done.wait_timeout(timeout_ns) }
+}
+
+pub fn ServerHandle.wait(h: ServerHandle) {
+    while !h.wait_timeout(1_000_000_000) {}
+}
+
+priv fn ServerHandle.set_waker(h: ServerHandle, wake: http.OffloadWake) {
+    let old = std.sync.Shared.with<ServerControl, http.OffloadWake>(h.control) { state =>
+        std.sync.Mutex.with<http.OffloadWake, http.OffloadWake>(state.wake) { mut slot =>
+            std.mem.replace<http.OffloadWake>(mut slot, wake.share())
+        }
+    }
+    old.release()
+}
+
+/// Owns a listening socket. Consume with [[BoundServer.run]] or [[BoundServer.close]].
+pub linear struct BoundServer {
+    priv listener: std.os.Fd,
+    priv config: ServerConfig,
+    priv handle: ServerHandle,
+}
+
+/// Takes ownership of an already listening socket and its resolved port.
+pub fn BoundServer.from_listener(
+    move listener: std.os.Fd, port: u16, move config: ServerConfig,
+) -> (BoundServer, ServerHandle) {
+    let control = std.sync.Shared.new<ServerControl>(ServerControl {
+        stop: std.sync.WaitFlag.new(), done: std.sync.WaitFlag.new(),
+        wake: std.sync.Mutex.new<http.OffloadWake>(http.OffloadWake.none()),
+    })
+    let handle = ServerHandle { port, control }
+    let caller = handle.share()
+    (BoundServer { listener, config, handle }, caller)
+}
+
+/// Bind separately from serving so clients can discover the selected port before run starts.
+pub fn BoundServer.bind(move config: ServerConfig) -> (BoundServer, ServerHandle)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = if config.reuseport {
+        http.listen_reuseport_on(config.addr, config.port)?
+    } else {
+        http.listen_on(config.addr, config.port)?
+    }
+    let port = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        if config.port == 0 { std.sys.Net.local_port(fd)? } else { config.port }
+    } catch {
+        err => { std.sys.Net.close_quiet(move fd); fail err },
+    }
+    BoundServer.from_listener(move fd, port, move config)
+}
+
+pub fn BoundServer.port(s: BoundServer) -> u16 { s.handle.port() }
+
+pub fn BoundServer.handle(s: BoundServer) -> ServerHandle { s.handle.share() }
+
+pub fn BoundServer.close(move s: BoundServer) needs { std.sys.Net } {
+    let BoundServer { listener, handle, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.with<ServerControl, ()>(handle.control) { state =>
+        state.stop.notify_all()
+        state.done.notify_all()
+    }
+    handle.release()
+}
+
+/// Transport owns its descriptor. Only this boundary reads and writes frame buffers.
+priv enum SvcTransport { Clear { fd: std.os.Fd } }
+
+priv struct ServiceSlot {
+    transport: SvcTransport,
+    streams: ServiceStreams,
+    wire: ServiceFrames,
+    input: std.bytes.Bytes,
+    in_at: u64 = 0,
+    out_at: u64 = 0,
+    last_io: u64,
+    close_at: u64 = std.u64.MAX,
+    stall_at: u64 = std.u64.MAX,
+    next_call: u64 = std.u64.MAX,
+    read_paused: bool = false,
+    want_write: bool = true,
+}
+
+priv fn SvcTransport.raw(t: SvcTransport) -> i32 {
+    match t { .Clear { fd } => fd.borrow().raw_fd() }
+}
+
+priv fn SvcTransport.close(move t: SvcTransport) needs { std.sys.Net } {
+    match move t { .Clear { fd } => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn ServiceSlot.close(move s: ServiceSlot, mut poll: std.sys.Poller)
+    needs { App, std.sys.Net, std.sys.Poll } {
+    rc_deregister(mut poll, s.transport.raw())
+    s.streams.disconnect()
+    let ServiceSlot { transport, .. } = move s
+    transport.close()
+}
+
+priv fn ServiceSlot.read(mut s: ServiceSlot) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let spare = rc_read_spare(s.input, s.input.is_empty())
+    let read = match s.transport {
+        .Clear { fd } => rc_recv(fd.borrow().raw_fd(), mut s.input, spare),
+    }
+    match read {
+        .Ok(count) => {
+            if count == 0 { s.wire.failed = true } else { s.last_io = std.sys.Clock.now() }
+            true
+        },
+        .Err(err) => rc_step_of(err) is .Blocked,
+    }
+}
+
+priv fn ServiceSlot.queued(s: ServiceSlot) -> u64 { rc_queued_len(s.out_at, s.wire.output) }
+
+priv fn ServiceSlot.flush(mut s: ServiceSlot) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let before = s.queued()
+    let flushed = match s.transport {
+        .Clear { fd } => flush_slot_output(fd.borrow().raw_fd(), mut s.wire.output, mut s.out_at),
+    }
+    if flushed is .Failed { return false }
+    rc_compact_input(mut s.wire.output, mut s.out_at, false)
+    let queued = s.queued()
+    if queued < before { s.last_io = std.sys.Clock.now() }
+    if queued < RC_OUT_HIGH_WATER || s.wire.failed {
+        s.stall_at = std.u64.MAX
+    } else if !s.read_paused || queued < before {
+        s.stall_at = std.sys.Clock.now().saturating_add(RC_WRITE_STALL_NS)
+    }
+    !s.wire.failed || queued > 0
+}
+
+priv fn ServiceSlot.receive(mut s: ServiceSlot, handle: ServerHandle) needs { App, std.sys.Clock } {
+    while !s.wire.failed && s.in_at < s.input.len() && s.queued() < RC_OUT_HIGH_WATER {
+        if handle.is_stopping() || std.tasks.scope_cancelled() { break }
+        let before = s.in_at
+        let event = try {
+            s.wire.conn.receive_stream(s.input.view_of(), mut s.in_at, mut s.wire.output)?
+        } catch {
+            http.H2Error { stream, code } => {
+                if stream == 0 { s.wire.failed = true; break }
+                s.streams.reset(stream, code.to_u32())
+                if s.in_at == before { break }
+                continue
+            },
+        }
+        let .Some(value) = move event else { break }
+        s.streams.event(mut s.wire, move value)
+    }
+    rc_compact_input(mut s.input, mut s.in_at, false)
+}
+
+priv fn ServiceSlot.next(s: ServiceSlot, idle_ns: u64) -> u64 {
+    if s.wire.failed { return s.close_at }
+    let next = std.num.min(s.stall_at, s.next_call)
+    if idle_ns > 0 && s.streams.calls.is_empty() {
+        next = std.num.min(next, s.last_io.saturating_add(idle_ns))
+    }
+    if !s.read_paused && s.in_at < s.input.len() { return 0 }
+    next
+}
+
+/// Also run without an I/O event on timer expiry or to resume decoding buffered frames.
+priv fn ServiceSlot.advance(
+    mut s: ServiceSlot, mut poll: std.sys.Poller, handle: ServerHandle, idle_ns: u64, readable: bool,
+) -> bool needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= s.close_at || now >= s.stall_at { return false }
+    if !s.wire.failed {
+        if readable && !s.read_paused && !s.read() { return false }
+        s.receive(handle)
+        s.next_call = s.streams.sweep(mut s.wire, std.sys.Clock.now())
+        if s.wire.failed {
+            s.streams.disconnect()
+            s.close_at = std.sys.Clock.now().saturating_add(RC_CLOSE_DRAIN_NS)
+        }
+    }
+    if !s.flush() { return false }
+    if !s.wire.failed && idle_ns > 0 && s.streams.calls.is_empty()
+        && std.sys.Clock.now() >= s.last_io.saturating_add(idle_ns) { return false }
+    let write = s.queued() > 0
+    let pause = s.wire.failed || s.queued() >= RC_OUT_HIGH_WATER
+    if write == s.want_write && pause == s.read_paused { return true }
+    s.want_write = write
+    s.read_paused = pause
+    rc_modify(mut poll, s.transport.raw(), s.streams.conn_id, rc_interest(!pause, write))
+}
+
+priv struct ServiceLoop {
+    poll: std.sys.Poller,
+    slots: Vec<ServiceSlot>,
+    index: Map<u64, u64> = Map.new(),
+    next_id: u64 = 1,
+    accept: RcAcceptState = RcAcceptState { armed: false },
+    idle_ns: u64,
+}
+
+priv fn ServiceLoop.close(move server: ServiceLoop) needs { App, std.sys.Net, std.sys.Poll } {
+    let ServiceLoop { poll, slots, .. } = move server
+    for slot in move slots { slot.close(mut poll) }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn ServiceLoop.remove(mut server: ServiceLoop, i: u64) needs { App, std.sys.Net, std.sys.Poll } {
+    let slot = server.slots.swap_remove(i) ?? return
+    let _ = server.index.remove(slot.streams.conn_id)
+    if i < server.slots.len() { server.index.insert(server.slots[i].streams.conn_id, i) }
+    slot.close(mut server.poll)
+}
+
+priv fn ServiceLoop.accept_ready(mut server: ServiceLoop, listener: std.os.Fd, config: ServerConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let retries: u64 = 0
+    for _ in 0..RC_ACCEPT_BUDGET {
+        let peer = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => fd,
+            .Err(err) => match rc_accept_handle_err(
+                move err, listener.borrow().raw_fd(), mut server.accept, mut server.poll, mut retries,
+            ) {
+                .Continue => continue,
+                .Break => return,
+                .Failed(error) => fail error,
+            },
+        }
+        if server.slots.len() >= config.max_connections { std.sys.Net.close_quiet(move peer); continue }
+        let id = server.next_id
+        if id == std.sys.WAKE_TOKEN.raw || id == std.u64.MAX {
+            std.sys.Net.close_quiet(move peer)
+            fail std.sys.io(.Invalid, "connection identifiers exhausted")
+        }
+        server.next_id += 1
+        let transport = SvcTransport.Clear { fd: peer }
+        if !rc_register(mut server.poll, transport.raw(), id, rc_interest(true, true)) {
+            transport.close()
+            continue
+        }
+        let output = std.bytes.Bytes.with_capacity(RC_OUTPUT_CAP)
+        let conn = http.H2Conn.open(.Server, config.h2, mut output)
+        let slot = ServiceSlot {
+            transport,
+            streams: ServiceStreams { conn_id: id, limits: config.limits },
+            wire: ServiceFrames { conn, output },
+            input: std.bytes.Bytes.with_capacity(RC_INPUT_CAP),
+            last_io: std.sys.Clock.now(),
+        }
+        server.index.insert(id, server.slots.len())
+        server.slots.push_linear(move slot)
+    }
+}
+
+priv fn ServiceLoop.timers(mut server: ServiceLoop, handle: ServerHandle) -> u64
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let next = std.u64.MAX
+    let i = server.slots.len()
+    while i > 0 {
+        i -= 1
+        if server.slots[i].next(server.idle_ns) <= std.sys.Clock.now() {
+            if !server.slots[i].advance(mut server.poll, handle, server.idle_ns, false) {
+                server.remove(i)
+                continue
+            }
+        }
+        next = std.num.min(next, server.slots[i].next(server.idle_ns))
+    }
+    next
+}
+
+priv fn ServiceLoop.serve(mut server: ServiceLoop, listener: std.os.Fd, config: ServerConfig, handle: ServerHandle)
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let slice = std.num.max(config.poll_slice_ms, 1u64).saturating_mul(1_000_000)
+    let wake = http.OffloadWake.from_waker(server.poll.waker(std.sys.WAKE_TOKEN)?)
+    handle.set_waker(wake)
+    defer {
+        let empty = http.OffloadWake.none()
+        handle.set_waker(empty)
+        empty.release()
+    }
+    wake.release()
+    while !handle.is_stopping() && !std.tasks.scope_cancelled() {
+        let next = server.timers(handle)
+        if handle.is_stopping() || std.tasks.scope_cancelled() { return }
+        let now = std.sys.Clock.now()
+        let timeout = std.num.min(slice, next.saturating_sub(now))
+        let count = match rc_prepare_and_wait(listener.borrow().raw_fd(), mut server.accept, mut server.poll,
+            mut events, .Some(timeout), true, now) {
+            .Ok(n) => n,
+            .Err(error) => fail error,
+        }
+        for i in 0..count {
+            if handle.is_stopping() || std.tasks.scope_cancelled() { return }
+            if next <= std.sys.Clock.now() { next = server.timers(handle) }
+            let event = events[i]
+            let id = event.token.raw
+            if id == RC_LISTENER_TOKEN {
+                if rc_accept_ready(server.accept) { server.accept_ready(listener, config)? }
+            } else if server.index.lookup(id) is .Some(at) {
+                if event.error || !server.slots[at].advance(mut server.poll, handle, server.idle_ns,
+                    event.readable || event.hangup) {
+                    server.remove(at)
+                } else {
+                    next = std.num.min(next, server.slots[at].next(server.idle_ns))
+                }
+            }
+        }
+    }
+}
+
+/// Multiplex cleartext HTTP/2 on the caller's thread. Keep hooks short: blocking work stalls
+/// every connection on this loop. Use [[ServiceConnection]] for one task per connection.
+pub fn BoundServer.run(move s: BoundServer)
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    defer s.close()
+    if !(s.config.h2.mode is .Streaming) { fail std.sys.io(.Invalid, "gRPC requires streaming HTTP/2") }
+    std.sys.Net.set_nonblocking(s.listener, true)?
+    let server = ServiceLoop {
+        poll: std.sys.Poll.open()?, slots: Vec.new_linear<ServiceSlot>(),
+        idle_ns: s.config.idle_timeout_ms.saturating_mul(1_000_000),
+    }
+    defer server.close()
+    server.serve(s.listener, s.config, s.handle)?
+}
