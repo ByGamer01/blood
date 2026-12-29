@@ -95,6 +95,7 @@ pub fn escape_text(s: str) -> str {
     let sb: [u8] = s
     let n = sb.len()
     if n == 0 { return "" }
+    if n == 1 { return html_special_entity(sb[0]) ?? s.clone() }
     let first = std.bytes.find_stop_nibble(sb, 0, n, HTML_STOP_LOW, HTML_STOP_HIGH)
     if first == n { return s.clone() }
     let out = std.bytes.Bytes.with_capacity(n + 8)
@@ -297,7 +298,12 @@ priv fn escape_js_json_from(sb: [u8], first: u64, mut out: std.bytes.Bytes) {
 /// `escape_js_string` inside `JSON.parse('...')`. Wrap with `escape_attr` when placing the
 /// JSON text inside a quoted HTML attribute (such as `data-*`).
 pub fn escape_js_value_into<T: std.Json>(v: T, mut out: std.bytes.Bytes) {
-    let raw = std.json.encode(v)
+    escape_js_json_into(std.json.encode(v), mut out)
+}
+
+/// Escapes already-encoded JSON text for inline `<script>` embedding (`<`, `>`, `&`, `U+2028`,
+/// and `U+2029` as `\uXXXX`), shared by [[escape_js_value_into]] and [[Json]] rendering.
+priv fn escape_js_json_into(raw: str, mut out: std.bytes.Bytes) {
     let sb: [u8] = raw
     let n = sb.len()
     let first = find_js_json_stop(sb, 0)

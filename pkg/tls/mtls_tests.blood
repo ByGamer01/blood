@@ -131,7 +131,7 @@ priv fn mtls_cert_client_leaf(uri: str, validity: CertValidity, ca_der: [u8], ca
     xw_check_key(leaf_key)?
     let ca_pub: [u8; 65] = [0; 65]
     defer zeroize_bytes(mut ca_pub)
-    let ca = xw_check_ca(ca_der, ca_key, mut ca_pub)?
+    let ca = xw_check_ca(ca_der, ca_key, .ClientAuth, mut ca_pub)?
     let ca_ski = xw_ca_ski(ca, ca_der)?
     let ser_at = xw_serial_start(serial)?
     let fallback_kid: [u8; 20] = if ca_ski is .Some(_) { [0; 20] } else { xw_key_id_from_point(ca_pub) }
