@@ -627,7 +627,7 @@ test "pkg-snapshot writes blobs, manifests, and channels durably and retries fai
         }
         assert retry.written == 0u64 && retry.reused > 0u64
         let t2: str = std.sys.Fs.read_text("/t2.log")?
-        assert t2.contains("sync_dir:/nested\n")
+        assert t2.contains("sync_dir:/\nsync_dir:/nested\n")
         assert t2.contains("sync_dir:${out}/v1/pkgs/sha256\n")
         assert t2.contains("sync_dir:${out}/v1/snapshots\n")
 
@@ -649,5 +649,29 @@ test "pkg-snapshot writes blobs, manifests, and channels durably and retries fai
         let t4: str = std.sys.Fs.read_text("/t4.log")?
         assert !t4.contains("sync:other")
         assert t4.contains("sync_dir:${out}/v1\nsync_dir:${out}/v1/pkgs/sha256\nsync_dir:${out}/v1/snapshots\nsync:stable\nrename:${cpath}\nsync_dir:${out}/v1/channels\n")
+
+        // 4. Retained non-empty ancestor (e.g. interrupted build or concurrent writer preventing
+        //    rollback of /retained): retry still flushes "/" before creating /retained/out and
+        //    even when /retained/out already exists.
+        let rout: str = "/retained/out"
+        std.sys.Fs.create_dir("/retained")?
+        std.sys.write_text("/retained/keep", "stay")?
+        let r_miss_fail = provide { DurableTraceFs("/t5a.log", .Some("/")) } {
+            try snap_build_in(std.path.PathFlavor.Posix, "/r", rout, id, .None, SNAP_TEST_HASH, .Write)
+        }
+        assert r_miss_fail is .Err(_)
+        assert !std.sys.Fs.exists(rout)?
+        assert std.sys.Fs.exists("/retained/keep")?
+        std.sys.Fs.create_dir(rout)?
+        let r_exist_fail = provide { DurableTraceFs("/t5b.log", .Some("/")) } {
+            try snap_build_in(std.path.PathFlavor.Posix, "/r", rout, id, .None, SNAP_TEST_HASH, .Write)
+        }
+        assert r_exist_fail is .Err(_)
+        assert !std.sys.Fs.exists("${rout}/v1/snapshots/${id}.json")?
+        let _ = provide { DurableTraceFs("/t5c.log", .None) } {
+            snap_build_in(std.path.PathFlavor.Posix, "/r", rout, id, .None, SNAP_TEST_HASH, .Write)?
+        }
+        let t5c: str = std.sys.Fs.read_text("/t5c.log")?
+        assert t5c.starts_with("sync_dir:/\nsync_dir:/retained\nsync_dir:/retained/out\n")
     }
 }
