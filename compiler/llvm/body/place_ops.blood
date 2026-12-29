@@ -536,7 +536,7 @@ priv fn zero_pad_ensure_def(
         .Enum => zero_pad_enum_body(mut body, mut hfe, mut st, m, mut memo, def, depth)?
     }
     let _ = st.active.pop() ?? 0u32
-    let fn_ir = "define internal fastcc void ${sym}(ptr nocapture nonnull %p) nofree nosync nounwind willreturn memory(argmem: readwrite) #0 {\nentry:\n${body}}\n"
+    let fn_ir = "define internal fastcc void ${sym}(ptr nocapture nonnull %p) ${loop_align(hfe.looped)}nofree nosync nounwind willreturn memory(argmem: readwrite) #0 {\nentry:\n${body}}\n"
     let _ = st.done.insert_str_view(sym)
     st.rows.push(text_def_row(sym, move fn_ir, true))
     sym
