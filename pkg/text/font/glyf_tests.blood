@@ -1275,3 +1275,56 @@ test "rejects malformed compound flags placement instructions and reports exact 
         ci += 1
     }
 }
+
+test "USE_MY_METRICS falls back to root on depth-limit cycle and component budget" {
+    // Glyph 0: simple; 1..=33: 33-glyph cycle (1->2->...->33->1, 32 links to reach 33);
+    // 34..=65: 32-link chain ending at simple glyph 0 (65->0 is link 32);
+    // 66: compound with 1024 non-UMM components + 1 UMM component -> 0 (1025 > 1024);
+    // 67: compound with UMM -> 66 (so budget fails while visiting intermediate glyph 66).
+    let gs: Vec<Vec<u8>> = []
+    gs.push(simple_glyph([0, 10, 10, 0], [0, 0, 10, 10], [1, 1, 1, 1]))
+    for i in 1u16..34u16 {
+        let target: u16 = if i == 33 { 1 } else { i + 1 }
+        let g = comp_header()
+        push_comp_xy(mut g, COMP_USE_MY_METRICS, target, 0, 0, .Byte)
+        gs.push(move g)
+    }
+    for i in 34u16..66u16 {
+        let target: u16 = if i == 65 { 0 } else { i + 1 }
+        let g = comp_header()
+        push_comp_xy(mut g, COMP_USE_MY_METRICS, target, 0, 0, .Byte)
+        gs.push(move g)
+    }
+    let g66 = comp_header()
+    for _k in 0u32..MAX_COMPOUND_COMPONENTS {
+        push_comp_xy(mut g66, COMP_MORE, 0, 0, 0, .Byte)
+    }
+    push_comp_xy(mut g66, COMP_USE_MY_METRICS, 0, 0, 0, .Byte)
+    gs.push(move g66)
+    let g67 = comp_header()
+    push_comp_xy(mut g67, COMP_USE_MY_METRICS, 66, 0, 0, .Byte)
+    gs.push(move g67)
+
+    let count = gs.len().to_u16()
+    let hmtx = Vec.with_capacity<u8>(gs.len() * 4)
+    for i in 0u16..count {
+        hmtx.push_u16_be(100 + i * 10)
+        hmtx.push_u16_be((i.to_i16() + 1).to_u16())
+    }
+    let ts = tables_basic(
+        gs, .Long, 1000, 800, -200, 0, count, hmtx,
+        make_cmap_one(3, 1, make_fmt6_sub(65, [0])),
+    )
+    let raw = pack_sfnt(TAG_TTF_V1, ts)
+    let assert .Ok(face) = try Face.from_bytes(raw.view_of())
+
+    // Cycle closing on link 33 (33 -> 1) falls back to root glyph 1, not intermediate glyph 33.
+    assert face.advance_width(GlyphId.from_u16(1)) == 110
+    assert face.left_side_bearing(GlyphId.from_u16(1)) == 2
+    // Simple terminal glyph 0 reached at exact depth 32 is preserved (34 -> ... -> 65 -> 0).
+    assert face.advance_width(GlyphId.from_u16(34)) == 100
+    assert face.left_side_bearing(GlyphId.from_u16(34)) == 1
+    // Component-budget exhaustion inside glyph 66 falls back to root glyph 67, not 66.
+    assert face.advance_width(GlyphId.from_u16(67)) == 770
+    assert face.left_side_bearing(GlyphId.from_u16(67)) == 68
+}

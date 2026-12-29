@@ -236,10 +236,12 @@ test "looks up kern format 0 pairs accumulation override saturation and length w
         (0, 2, -77),
         (1, 0, -33),
         (1, 2, -10),
+        (1, 6, -45),
         (2, 3, -10),
         (2, 4, -7),
         (3, 4, -30_000),
         (4, 5, 30_000),
+        (6, 1, -44),
     ])
     make_kern_sub(mut kern, 0x0001, [
         (1, 2, -5),
@@ -277,6 +279,8 @@ test "looks up kern format 0 pairs accumulation override saturation and length w
     let .Some(big) = GlyphId.from_u32(0x1_0000) else { assert false; return () }
     assert face.kern_advance(big, GlyphId.from_u16(2)) == 0
     assert face.kern_advance(GlyphId.from_u16(1), big) == 0
+    assert face.kern_advance(GlyphId.from_u16(6), GlyphId.from_u16(1)) == 0
+    assert face.kern_advance(GlyphId.from_u16(1), GlyphId.from_u16(6)) == 0
 
     // Over 10,920 pairs: 14 + 10_925 * 6 = 65_564, wrapped u16 length = 28, plus a 2nd subtable.
     let n_pairs: u64 = 10_925
