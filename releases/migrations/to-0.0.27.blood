@@ -9,6 +9,15 @@
 //   `service_wiring`; move `provide` outside `scope`, open an inner `scope`
 //   inside `provide`, or shadow with a fresh inner `provide`), and detached
 //   workers now also reject stateless layers with `defer`/`errdefer` cleanups.
+// - `bsqlite` and `sql.sqlite` now declare `caps: [.Clock, .Fs, .Random, .Stdio]`
+//   (adding `.Random`); add `.Random` to their `Dep { caps }` entries and any
+//   transitive `Grant`, then run `blood pkg lock`. SQL `random()` and
+//   `randomblob()` now use a per-connection ChaCha20 stream and fail with
+//   `bsqlite.Error.UnseededRandom` until seeded via `Database.seed_random` or
+//   `Database.set_random_seed` (`execute_script` and `execute_script_in` stay
+//   unseeded; `execute_script_stdio`, `sql.sqlite` layers, the `bsqlite` CLI,
+//   and native `bsqlite.cabi` open calls seed automatically; freestanding
+//   `wasm32` hosts call `bsqlite_set_random_seed(db, seed, 32)`).
 // - Custom `std.tasks.Tasks.fork` layer implementations can no longer forward
 //   `job` to a non-inlined custom helper (rejected during fork verification,
 //   including when called via raw `Tasks.fork`). Wrapping layers should
@@ -71,8 +80,11 @@ Migration {
     to: "0.0.27"
     rules: [
         .Note { symbol: "blood_core.CACHE_FORMAT", message: "bumped from 43 to 46 (older local compiler cache entries are invalidated and rebuilt)", origin: .Blood }
+        .Note { symbol: "bsqlite.Error", message: "adds UnseededRandom (raised by SQL random() and randomblob() before Database.seed_random, Database.set_random_seed, or bsqlite_set_random_seed; maps to ABI_MISUSE and sql.Error.Usage); update exhaustive matches", origin: .Blood }
+        .Note { symbol: "bsqlite.SqlState", message: "now sealed against external struct literals and ..base spreads (added private rng field)", origin: .Blood }
         .Note { symbol: "bsqlite.Val", message: "adds LitJsonText { off: u32, len: u32 } and AggJsonText { off: u32, len: u32 }, and changes JsonText to index the row buffer instead of the aggregate buffer (use AggJsonText for aggregate or temporary JSON slices); update exhaustive matches", origin: .Blood }
         .Note { symbol: "bsqlite.acid.main", message: "removed from pkg/bsqlite; the standalone oracle harness moved from pkg/bsqlite/oracle/ to tools/bsqlite-trust/oracle/", origin: .Blood }
+        .Note { symbol: "bsqlite.execute_script_stdio", message: "now also requires std.sys.Random (needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }) to seed SQL random() and randomblob() once per script", origin: .Blood }
         .Note { symbol: "grpc.AcceptedEncodings", message: "now a struct { pub gzip: bool = false, pub deflate: bool = false, pub zstd: bool = false } (identity is implicit), replacing enum { IdentityOnly, IdentityOrGzip }", origin: .Blood }
         .Note { symbol: "grpc.Compression", message: "adds Deflate and Zstd (also recognized by Compression.from_wire and parse_encoding); update exhaustive matches", origin: .Blood }
         .Note { symbol: "grpc.RequestHead", message: "replaces accepts_gzip: bool with accepted_encodings: grpc.AcceptedEncodings; read .accepted_encodings.gzip", origin: .Blood }
@@ -170,6 +182,9 @@ Migration {
         .Note { symbol: "sql.pg.Pool.warmup_with_roots", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "sql.pg.Pooled", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "sql.pg.PooledWithRoots", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
+        .Note { symbol: "sql.sqlite.Memory", message: "now also requires std.sys.Random to seed SQL random() and randomblob(); provide std.sys.Random.Live (or std.sys.Random.Fixed / a custom layer in tests and freestanding wasm32)", origin: .Blood }
+        .Note { symbol: "sql.sqlite.MemoryWith", message: "now also requires std.sys.Random to seed SQL random() and randomblob(); provide std.sys.Random.Live (or std.sys.Random.Fixed / a custom layer in tests and freestanding wasm32)", origin: .Blood }
+        .Note { symbol: "sql.sqlite.Open", message: "now also requires std.sys.Random to seed each opened or reopened writer and WAL reader connection for SQL random() and randomblob()", origin: .Blood }
         .Note { symbol: "sql.sqlite.Sqlite", message: "adds required op fn export_bytes() -> Vec<u8> fails { sql.Error } (implemented by Open, OpenBytes, Memory, and MemoryWith); custom layers implementing Sqlite must add it", origin: .Blood }
         .Note { symbol: "std.os.UnixPeer.pid", message: "now returns .Some(pid) via LOCAL_PEERPID on open macOS Unix-domain sockets (previously always .None; still returns .None if the peer has already closed its end)", origin: .Std }
         .Note { symbol: "std.sys.win_join_wide_path", message: "removed (unused Windows PAL helper); for UTF-8 paths join with std.path.join_in and encode with std.sys.to_win32_wide_path", origin: .Std }

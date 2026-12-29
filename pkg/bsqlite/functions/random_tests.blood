@@ -1,0 +1,345 @@
+namespace bsqlite
+
+priv layer TestRandomFail: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv layer TestRandomLen(len: u64, fill: u8): std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Vec.filled(len, fill)
+    }
+}
+
+priv fn rt_query_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    if rs.rows.len() != 1 || rs.rows[0].vals.len() != 1 { fail Error.Corrupt }
+    match rs.rows[0].vals[0] {
+        .Int(v) => v,
+        _ => fail Error.Mismatch,
+    }
+}
+
+priv fn rt_query_blob(mut db: Database, sql: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    if rs.rows.len() != 1 || rs.rows[0].vals.len() != 1 { fail Error.Corrupt }
+    match rs.rows[0].vals[0] {
+        .Blob(b) => b.clone(),
+        _ => fail Error.Mismatch,
+    }
+}
+
+priv fn rt_expected_block(seed: [u8; 32], nonce_id: u64, counter: u32) -> [u8; 64] {
+    let nonce: [u8; 12] = [
+        (nonce_id & 0xffu64).to_u8(),
+        ((nonce_id >> 8u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 16u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 24u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 32u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 40u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 48u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 56u64) & 0xffu64).to_u8(),
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    let out: [u8; 64] = [0u8; 64]
+    std.crypto.chacha20_block(seed, counter, nonce, mut out)
+    out
+}
+
+priv fn rt_run_script(path: str, sql: str, with_in: bool) -> Result<Outcome, Error> needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try { std.sys.Fs.open("/rt_out", .Truncate)? } catch { _ => fail Error.Io }
+    let raw: i32 = std.os.into_raw(move fd)
+    let res = if with_in {
+        try execute_script_in(path, sql, false, raw, "")
+    } else {
+        try execute_script(path, sql, false, raw)
+    }
+    std.sys.close_quiet(std.os.from_raw(raw))
+    res
+}
+
+test "unseeded connections and fd script helpers refuse random and randomblob" {
+    provide { std.sys.MemFs } {
+        let mem = Database.open_memory_rw()?
+        defer Database.close(move mem)
+        assert (try mem.query("SELECT random()")) is .Err(.UnseededRandom)
+        assert (try mem.query("SELECT randomblob(16)")) is .Err(.UnseededRandom)
+        assert (try mem.query("SELECT randomblob(1024)")) is .Err(.UnseededRandom)
+        let _ = mem.exec("CREATE TABLE t(id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))), v INT)")?
+        assert (try mem.exec("INSERT INTO t(v) VALUES (1)")) is .Err(.UnseededRandom)
+
+        {
+            let w = Database.open_writer("/rt.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE s(x INT)")?
+            assert (try w.query("SELECT random()")) is .Err(.UnseededRandom)
+            assert (try w.query("SELECT randomblob(8)")) is .Err(.UnseededRandom)
+        }
+        {
+            let r = Database.open("/rt.db")?
+            defer Database.close(move r)
+            assert (try r.query("SELECT random()")) is .Err(.UnseededRandom)
+            assert (try r.query("SELECT randomblob(8)")) is .Err(.UnseededRandom)
+        }
+
+        assert rt_run_script("/rt.db", "SELECT random()", false)? is .Err(.UnseededRandom)
+        assert rt_run_script("/rt.db", "SELECT randomblob(16)", false)? is .Err(.UnseededRandom)
+        assert rt_run_script("/rt.db", "SELECT random()", true)? is .Err(.UnseededRandom)
+        assert rt_run_script("/rt.db", "SELECT randomblob(16)", true)? is .Err(.UnseededRandom)
+        assert std.mem.size_of<SqlState>() == 56u64
+        assert std.mem.size_of<Error>() == 16u64
+    }
+}
+
+test "set_random_seed matches ChaCha20 blocks, advances nonce, and reseeds in place" {
+    provide { std.sys.MemFs } {
+        let seed_a: [u8; 32] = [0u8; 32]
+        let seed_b: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            seed_a[i] = (i + 1u64).to_u8()
+            seed_b[i] = (0xa0u64 + i).to_u8()
+        }
+
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        db.set_random_seed(seed_a)?
+        let handle_before: u64 = db.session.pager.sql.rng
+        assert handle_before != 0u64
+
+        // Call 0: random() -> nonce 0, block 0, low 8 LE bytes.
+        let r0 = rt_query_int(mut db, "SELECT random()")?
+        let b0 = rt_expected_block(seed_a, 0u64, 0u32)
+        assert r0 == std.bytes.load_u64_le(b0, 0).to_i64()
+
+        // Call 1: randomblob(1) -> nonce 1, block 0[0..1].
+        let rb1 = rt_query_blob(mut db, "SELECT randomblob(1)")?
+        let b1 = rt_expected_block(seed_a, 1u64, 0u32)
+        assert rb1.view_of().eq(b1[0..1])
+
+        // Call 2: randomblob(64) -> nonce 2, block 0[0..64].
+        let rb64 = rt_query_blob(mut db, "SELECT randomblob(64)")?
+        let b2 = rt_expected_block(seed_a, 2u64, 0u32)
+        assert rb64.view_of().eq(b2[0..64])
+
+        // Call 3: randomblob(200) -> nonce 3, blocks 0..=3 (64 + 64 + 64 + 8).
+        let rb200 = rt_query_blob(mut db, "SELECT randomblob(200)")?
+        assert rb200.len() == 200u64
+        let b3_0 = rt_expected_block(seed_a, 3u64, 0u32)
+        let b3_1 = rt_expected_block(seed_a, 3u64, 1u32)
+        let b3_2 = rt_expected_block(seed_a, 3u64, 2u32)
+        let b3_3 = rt_expected_block(seed_a, 3u64, 3u32)
+        assert rb200.view_of()[0..64].eq(b3_0[0..64])
+        assert rb200.view_of()[64..128].eq(b3_1[0..64])
+        assert rb200.view_of()[128..192].eq(b3_2[0..64])
+        assert rb200.view_of()[192..200].eq(b3_3[0..8])
+
+        // Distinct seed produces a distinct stream and reuses the slot in place.
+        db.set_random_seed(seed_b)?
+        assert db.session.pager.sql.rng == handle_before
+        let rb_other = rt_query_int(mut db, "SELECT random()")?
+        let bb0 = rt_expected_block(seed_b, 0u64, 0u32)
+        assert rb_other == std.bytes.load_u64_le(bb0, 0).to_i64()
+        assert rb_other != r0
+
+        // Re-seeding with seed_a resets the nonce counter to 0.
+        db.set_random_seed(seed_a)?
+        assert rt_query_int(mut db, "SELECT random()")? == r0
+
+        // UNIQUE default with randomblob(16) inserts multiple distinct rows.
+        let _ = db.exec("CREATE TABLE ids(id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))), v INT)")?
+        let _ = db.exec("INSERT INTO ids(v) VALUES (1), (2), (3)")?
+        assert rt_query_int(mut db, "SELECT count(DISTINCT id) FROM ids")? == 3
+    }
+}
+
+test "random stream picks up post-prepare seed and never rewinds on rollback or prepare" {
+    provide { std.sys.MemFs } {
+        let seed: [u8; 32] = [0x5au8; 32]
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+
+        // Prepared before seeding, stepped after seeding.
+        let st = db.prepare("SELECT random()")?
+        let first_res = try {
+            db.set_random_seed(seed)?
+            assert st.step(mut db)? is .Row
+            let .Int(v) = st.column(0)? else { fail Error.Mismatch }
+            v
+        }
+        checked_finish(move st, mut db)?
+        let v0 = first_res?
+        let e0 = rt_expected_block(seed, 0u64, 0u32)
+        assert v0 == std.bytes.load_u64_le(e0, 0).to_i64()
+
+        // Rollback does not rewind the nonce.
+        let _ = db.exec("BEGIN")?
+        let v1 = rt_query_int(mut db, "SELECT random()")?
+        let _ = db.exec("ROLLBACK")?
+        let v2 = rt_query_int(mut db, "SELECT random()")?
+        assert v1 != v0
+        assert v2 != v1
+        let e2 = rt_expected_block(seed, 2u64, 0u32)
+        assert v2 == std.bytes.load_u64_le(e2, 0).to_i64()
+
+        // Preparing a second statement while a reader is active (saved_sql restore)
+        // neither clears the handle nor rewinds the nonce.
+        let _ = db.exec("CREATE TABLE r(x INT); INSERT INTO r VALUES (1), (2)")?
+        let active = db.prepare("SELECT x, random() FROM r ORDER BY x")?
+        let mid_res = try {
+            assert active.step(mut db)? is .Row
+            let .Int(a1) = active.column(1)? else { fail Error.Mismatch }
+            let other = db.prepare("SELECT 1")?
+            checked_finish(move other, mut db)?
+            assert active.step(mut db)? is .Row
+            let .Int(a2) = active.column(1)? else { fail Error.Mismatch }
+            (a1, a2)
+        }
+        checked_finish(move active, mut db)?
+        let (a1, a2) = mid_res?
+        let e3 = rt_expected_block(seed, 3u64, 0u32)
+        let e4 = rt_expected_block(seed, 4u64, 0u32)
+        assert a1 == std.bytes.load_u64_le(e3, 0).to_i64()
+        assert a2 == std.bytes.load_u64_le(e4, 0).to_i64()
+
+        // Prepared table scan, join, and INSERT before seeding also pick up the live handle.
+        let db2 = Database.open_memory_rw()?
+        defer Database.close(move db2)
+        let _ = db2.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES (1); CREATE TABLE dst(v INT)")?
+        let st_scan = db2.prepare("SELECT x, random() FROM t")?
+        let st_join_res = try db2.prepare("SELECT a.x, random() FROM t a JOIN t b ON a.x = b.x")
+        let st_join = match move st_join_res {
+            .Ok(s) => move s,
+            .Err(e) => { let _ = try checked_finish(move st_scan, mut db2); fail e }
+        }
+        let st_ins_res = try db2.prepare("INSERT INTO dst VALUES (random())")
+        let st_ins = match move st_ins_res {
+            .Ok(s) => move s,
+            .Err(e) => {
+                let _ = try checked_finish(move st_join, mut db2)
+                let _ = try checked_finish(move st_scan, mut db2)
+                fail e
+            }
+        }
+        let prep_res = try {
+            db2.set_random_seed(seed)?
+            assert st_scan.step(mut db2)? is .Row
+            st_scan.reset(mut db2)?
+            assert st_join.step(mut db2)? is .Row
+            st_join.reset(mut db2)?
+            assert st_ins.step(mut db2)? is .Done
+        }
+        let f1 = try checked_finish(move st_ins, mut db2)
+        let f2 = try checked_finish(move st_join, mut db2)
+        let f3 = try checked_finish(move st_scan, mut db2)
+        prep_res?; f1?; f2?; f3?
+        assert rt_query_int(mut db2, "SELECT count(*) FROM dst")? == 1
+    }
+}
+
+test "seed_random and execute_script_stdio validate Random.bytes(32)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+
+        assert (provide { TestRandomFail } { try db.seed_random() }) is .Err(.Io)
+        assert (provide { TestRandomLen(31u64, 0x11u8) } { try db.seed_random() }) is .Err(.Io)
+        assert (provide { TestRandomLen(33u64, 0x22u8) } { try db.seed_random() }) is .Err(.Io)
+        assert (try db.query("SELECT random()")) is .Err(.UnseededRandom)
+
+        provide { TestRandomLen(32u64, 0x33u8) } { db.seed_random()? }
+        let first = rt_query_int(mut db, "SELECT random()")?
+        let exp0 = rt_expected_block([0x33u8; 32], 0u64, 0u32)
+        assert first == std.bytes.load_u64_le(exp0, 0).to_i64()
+
+        // A failed reseed keeps the existing key and counter intact.
+        assert (provide { TestRandomLen(16u64, 0x44u8) } { try db.seed_random() }) is .Err(.Io)
+        let second = rt_query_int(mut db, "SELECT random()")?
+        let exp1 = rt_expected_block([0x33u8; 32], 1u64, 0u32)
+        assert second == std.bytes.load_u64_le(exp1, 0).to_i64()
+
+        // execute_script_stdio seeds automatically and surfaces entropy failure as Error.Io.
+        let out = provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, TestRandomLen(32u64, 0x77u8) } {
+            std.sys.Stdio.Capture.clear_stdout()
+            let _ = execute_script_stdio("/stdio_rt.db", "SELECT length(randomblob(32)), random() != random()", false, "")?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert out == "32\t1\n"
+
+        let fail_res = provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, TestRandomFail } {
+            try execute_script_stdio("/stdio_rt.db", "SELECT 1", false, "")
+        }
+        assert fail_res is .Err(.Io)
+    }
+}
+
+test "rng slot retires on close and refuses nonce wrap at u64.MAX" {
+    provide { std.sys.MemFs } {
+        let saved_handle: u64 = 0u64
+        {
+            let db = Database.open_memory_rw()?
+            defer Database.close(move db)
+            db.set_random_seed([0x99u8; 32])?
+            saved_handle = db.session.pager.sql.rng
+            assert saved_handle != 0u64
+
+            match std.hot.try_box_lease(saved_handle, RNG_KEY) {
+                .Claimed((lease, st)) => {
+                    let cur = move st
+                    cur.next_nonce = std.u64.MAX
+                    std.hot.box_restore(move lease, move cur)
+                }
+                .Busy | .Invalid => fail Error.Corrupt,
+            }
+            assert (try db.query("SELECT random()")) is .Err(.ResourceLimit)
+            assert (try db.query("SELECT randomblob(1)")) is .Err(.ResourceLimit)
+        }
+        let retired: bool = match std.hot.try_box_lease(saved_handle, RNG_KEY) {
+            .Invalid => true,
+            .Busy => false,
+            .Claimed((lease, st)) => {
+                std.hot.box_restore(move lease, move st)
+                false
+            }
+        }
+        assert retired
+    }
+}
+
+test "c_bs_set_random_seed validates length, handle, poison, and read-only memory open_v2" {
+    provide { std.sys.MemFs } {
+        let seed32: [u8; 32] = [0x6bu8; 32]
+        let seed31: [u8; 31] = [0x6bu8; 31]
+        let seed33: [u8; 33] = [0x6bu8; 33]
+        assert c_bs_set_random_seed(0u64, seed32) == ABI_MISUSE
+
+        let db: u64 = 0u64
+        let err_buf: [u8; 128] = [0u8; 128]
+        let err_len: u64 = 0u64
+        // Read-only :memory: branch (open_memory_v2).
+        assert c_bs_open_v2(b":memory:", BSQLITE_OPEN_READONLY | BSQLITE_OPEN_MEMORY, mut db, mut err_buf, mut err_len) == ABI_OK
+        assert c_bs_set_random_seed(db, b"") == ABI_MISUSE
+        assert c_bs_set_random_seed(db, seed31) == ABI_MISUSE
+        assert c_bs_set_random_seed(db, seed33) == ABI_MISUSE
+        assert (provide { FixedClockLayer } { c_bs_exec(db, b"SELECT random()") }) == ABI_MISUSE
+        let msg_buf: [u8; 160] = [0u8; 160]
+        let msg_len: u64 = 0u64
+        assert c_bs_errmsg(db, mut msg_buf, mut msg_len) == ABI_OK
+        let msg_txt = std.text.from_utf8_slice(msg_buf[0u64..msg_len])?
+        assert msg_txt == error_text(.UnseededRandom)
+
+        assert c_bs_set_random_seed(db, seed32) == ABI_OK
+        assert (provide { FixedClockLayer } { c_bs_exec(db, b"SELECT random()") }) == ABI_OK
+
+        // Poisoned handle returns ABI_IO.
+        {
+            let .Ok(c) = claim_db(db) else { fail Error.Corrupt }
+            c.data[0].db.session.pager.phase = .Poisoned
+            put_db(move c)
+        }
+        assert c_bs_set_random_seed(db, seed31) == ABI_MISUSE
+        assert c_bs_set_random_seed(db, seed32) == ABI_IO
+        assert c_bs_close(db) == ABI_OK
+        assert c_bs_set_random_seed(db, seed32) == ABI_MISUSE
+    }
+}
