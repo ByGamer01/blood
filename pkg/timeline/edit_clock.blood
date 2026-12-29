@@ -55,11 +55,21 @@ priv fn native_span_f64(frames: u64, rate_num: std.u64.Wide, rate_den: std.u64.W
     let .Some((q, rem)) = div_rem_u192_wide(mul_wide_u64(rate_den, frames), rate_num) else {
         return frames.to_f64()
     }
-    if rem.hi == 0 && rem.lo == 0 {
-        q.to_f64()
-    } else {
-        q.to_f64() + wide_to_f64(rem) / wide_to_f64(rate_num)
+    if rem.hi == 0 && rem.lo == 0 { return q.to_f64() }
+    if q >= (1u64 << 54) { return (q | 1u64).to_f64() }
+    if q >= (1u64 << 53) { return (q + (q & 1u64)).to_f64() }
+    if q == 0 { return wide_to_f64(rem) / wide_to_f64(rate_num) }
+    let k = q.leading_zeros() - 11
+    let scale = 1u64 << k
+    let .Some((fq, frem)) = div_rem_u192_wide(mul_wide_u64(rem, scale), rate_num) else {
+        return q.to_f64()
     }
+    let m = (q << k) | fq
+    let (r_lo, borrow) = std.u64.sub_borrow(rate_num.lo, frem.lo, 0)
+    let (r_hi, _) = std.u64.sub_borrow(rate_num.hi, frem.hi, borrow)
+    let ord = cmp_wide(frem, std.u64.Wide { hi: r_hi, lo: r_lo })
+    let up = ord == Ordering.Greater || (ord == Ordering.Equal && (m & 1u64) == 1u64)
+    (if up { m + 1 } else { m }).to_f64() / scale.to_f64()
 }
 
 /// Starts a clock at source frame `first`, delivering at rational timebase `delivery` from a

@@ -1188,12 +1188,35 @@ test "timeline.edit: EditClock keeps exact rational capture spans and exposures"
     assert wide_hi.exposure(0) == 0 && wide_hi.exposure(1) == 1
     wide_hi.play(1u64 << 53)?
     assert wide_hi.duration() == (1u64 << 53).to_f64()
+    wide_hi.play((1u64 << 53) + 2)?
+    assert wide_hi.duration() == ((1u64 << 53) + 2).to_f64()
 
     let u_src = Timebase.new(1001, 1000)?
     let u_dst = Timebase.new(36_028_797_018_964_028, 36_028_797_018_964_023)?
     let wide_lo = EditClock.capture_timebase(u_src, u_dst, 0)?
     wide_lo.play(1001)?
     assert wide_lo.duration() > 1000.0 && std.f64.ceil(wide_lo.duration()) == 1001.0
+    // Single-rounding nearest-even: 2^52 ties, q >= 2^53, q >= 2^54 sticky bit, and midpoints.
+    let half = EditClock.capture(Fps(120u32), Fps(60u32), 0)?
+    half.play((1u64 << 53) + 1)?
+    assert half.duration() == (1u64 << 52).to_f64()
+    half.play((1u64 << 53) + 3)?
+    assert half.duration() == ((1u64 << 52) + 2).to_f64()
+    half.play(1u64 << 54)?
+    half.play((1u64 << 54) + 3)?
+    assert half.duration() == ((1u64 << 53) + 2).to_f64()
+    half.play((1u64 << 55) + 5)?
+    assert half.duration() == ((1u64 << 54) + 4).to_f64()
+    let d_src = Timebase.new(36_028_797_018_963_979, 36_028_797_018_963_975)?
+    let dup = EditClock.capture_timebase(d_src, Timebase.from_fps(Fps(1u32)), 0)?
+    dup.play((1u64 << 52) + 2)?
+    assert dup.duration() == ((1u64 << 52) + 1).to_f64()
+    dup.ramp((1u64 << 52) + 102, 2.0)?
+    assert dup.exposure((1u64 << 52) + 1) != dup.exposure((1u64 << 52) + 2)
+    let m_dst = Timebase.new(18_014_398_509_481_985_023, 18_014_398_509_481_983_999)?
+    let mid = EditClock.capture_timebase(u_src, m_dst, 0)?
+    mid.play(1001)?
+    assert mid.duration() > 1000.0 && std.f64.ceil(mid.duration()) == 1001.0
 
     // Exact 192/128 boundaries: rem == 0, rem == d - 1, and (hi, mid) >= d overflow guard.
     let wd = std.u64.Wide { hi: 3, lo: 7 }
