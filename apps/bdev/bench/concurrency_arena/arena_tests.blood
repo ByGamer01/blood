@@ -1,18 +1,12 @@
 /// Unit and offline POSIX integration tests for `blood-dev bench-concurrency-arena`.
 namespace bdev
 
-priv fn concurrency_arena_bytes(bs: [u8]) -> std.bytes.Bytes {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
-    out.push_bytes(bs)
-    out
-}
-
 priv fn concurrency_arena_parse_strs(
     args: [str], blood: Option<str>, bench_bin: Option<str>,
 ) -> ConcurrencyArenaParsedCli fails { BenchDie } {
     let env: ConcurrencyArenaEnvInputs = ConcurrencyArenaEnvInputs {
-        blood: match blood { .Some(s) => .Some(concurrency_arena_bytes(s)), .None => .None },
-        bench_bin: match bench_bin { .Some(s) => .Some(concurrency_arena_bytes(s)), .None => .None },
+        blood: match blood { .Some(s) => .Some(iu_raw(s)), .None => .None },
+        bench_bin: match bench_bin { .Some(s) => .Some(iu_raw(s)), .None => .None },
     }
     concurrency_arena_parse_args_bytes(bench_words_to_bytes(args).view_of(), env)?
 }
@@ -24,11 +18,16 @@ priv fn concurrency_arena_expect_usage_fail(args: [str]) {
     assert die.code == 2u8 && !die.msg.is_empty()
 }
 
-priv fn concurrency_arena_write_exec(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493u32)?
-    let wr: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, body)
-    std.sys.Fs.close_quiet(move fd)
-    if wr is .Err(io_error) { fail io_error }
+priv layer ConcurrencyArenaZeroLenProcFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if st.kind is .File { std.sys.Stat { len: 0u64, ..st } } else { st }
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at > 0u64 { return 0u64 }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
 }
 
 priv layer ConcurrencyArenaTmpEnv(tmp_dir: str, blood: str, bench_bin: str): std.sys.Env {
@@ -40,18 +39,18 @@ priv layer ConcurrencyArenaTmpEnv(tmp_dir: str, blood: str, bench_bin: str): std
         else { .None }
     }
     fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
-        if name == "TMPDIR" { .Some(concurrency_arena_bytes(tmp_dir)) }
-        else if name == "BLOOD" && !blood.is_empty() { .Some(concurrency_arena_bytes(blood)) }
-        else if name == "BENCH_BIN" && !bench_bin.is_empty() { .Some(concurrency_arena_bytes(bench_bin)) }
-        else if name == "PATH" { .Some(concurrency_arena_bytes("/usr/bin:/bin")) }
+        if name == "TMPDIR" { .Some(iu_raw(tmp_dir)) }
+        else if name == "BLOOD" && !blood.is_empty() { .Some(iu_raw(blood)) }
+        else if name == "BENCH_BIN" && !bench_bin.is_empty() { .Some(iu_raw(bench_bin)) }
+        else if name == "PATH" { .Some(iu_raw("/usr/bin:/bin")) }
         else { .None }
     }
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
         [
-            std.sys.EnvEntryBytes { key: concurrency_arena_bytes("TMPDIR"), value: concurrency_arena_bytes(tmp_dir) },
-            std.sys.EnvEntryBytes { key: concurrency_arena_bytes("PATH"), value: concurrency_arena_bytes("/usr/bin:/bin") },
-            std.sys.EnvEntryBytes { key: concurrency_arena_bytes("CDPATH"), value: concurrency_arena_bytes("/bogus") },
-            std.sys.EnvEntryBytes { key: concurrency_arena_bytes("LC_ALL"), value: concurrency_arena_bytes("fr_FR.UTF-8") },
+            std.sys.EnvEntryBytes { key: iu_raw("TMPDIR"), value: iu_raw(tmp_dir) },
+            std.sys.EnvEntryBytes { key: iu_raw("PATH"), value: iu_raw("/usr/bin:/bin") },
+            std.sys.EnvEntryBytes { key: iu_raw("CDPATH"), value: iu_raw("/bogus") },
+            std.sys.EnvEntryBytes { key: iu_raw("LC_ALL"), value: iu_raw("fr_FR.UTF-8") },
         ]
     }
     fn arg(_i: u64) -> std.Option<str> { .None }
@@ -77,9 +76,9 @@ test "bench-concurrency-arena cli defaults, env precedence, and raw OsPath --out
     let assert .Run { config: r2 } = concurrency_arena_parse_strs(["run", "--tier=smoke"], .None, .Some(""))?
     assert r2.tier == .Smoke && r2.bin_arg.is_none()
 
-    let raw_out: std.bytes.Bytes = concurrency_arena_bytes(b"report-\xff.jsonl")
+    let raw_out: std.bytes.Bytes = iu_raw(b"report-\xff.jsonl")
     let raw_args: [std.bytes.Bytes; 3] = [
-        concurrency_arena_bytes(b"run"), concurrency_arena_bytes(b"--out"), raw_out.clone(),
+        iu_raw(b"run"), iu_raw(b"--out"), raw_out.clone(),
     ]
     let empty_env: ConcurrencyArenaEnvInputs = ConcurrencyArenaEnvInputs { blood: .None, bench_bin: .None }
     let assert .Run { config: r3 } = concurrency_arena_parse_args_bytes(raw_args, empty_env)?
@@ -105,18 +104,25 @@ test "bench-concurrency-arena cli rejects invalid tiers, OUT, --out, and env byt
     concurrency_arena_expect_usage_fail(["unknown"])
 
     let empty_env: ConcurrencyArenaEnvInputs = ConcurrencyArenaEnvInputs { blood: .None, bench_bin: .None }
-    let nul_out: [std.bytes.Bytes; 2] = [concurrency_arena_bytes(b"build"), concurrency_arena_bytes(b"a\0b")]
+    let nul_out: [std.bytes.Bytes; 2] = [iu_raw(b"build"), iu_raw(b"a\0b")]
     let assert .Err(d1) = try concurrency_arena_parse_args_bytes(nul_out, empty_env)
     assert d1.code == 2u8
     let nul_flag: [std.bytes.Bytes; 3] = [
-        concurrency_arena_bytes(b"run"), concurrency_arena_bytes(b"--out"), concurrency_arena_bytes(b"a\0b"),
+        iu_raw(b"run"), iu_raw(b"--out"), iu_raw(b"a\0b"),
     ]
     let assert .Err(d2) = try concurrency_arena_parse_args_bytes(nul_flag, empty_env)
     assert d2.code == 2u8
     let bad_env: ConcurrencyArenaEnvInputs =
-        ConcurrencyArenaEnvInputs { blood: .Some(concurrency_arena_bytes(b"\xff")), bench_bin: .None }
-    let assert .Err(d3) = try concurrency_arena_parse_args_bytes([concurrency_arena_bytes(b"build")], bad_env)
+        ConcurrencyArenaEnvInputs { blood: .Some(iu_raw(b"\xff")), bench_bin: .None }
+    let assert .Err(d3) = try concurrency_arena_parse_args_bytes([iu_raw(b"build")], bad_env)
     assert d3.code == 2u8
+    let bad_bin_env: ConcurrencyArenaEnvInputs =
+        ConcurrencyArenaEnvInputs { blood: .None, bench_bin: .Some(iu_raw(b"\xff")) }
+    let assert .Err(d4) = try concurrency_arena_parse_args_bytes([iu_raw(b"run")], bad_bin_env)
+    assert d4.code == 2u8
+    let explicit_bin: [std.bytes.Bytes; 3] = [iu_raw(b"run"), iu_raw(b"--bin"), iu_raw(b"flag-bin")]
+    let assert .Run { config: r_ok } = concurrency_arena_parse_args_bytes(explicit_bin, bad_bin_env)?
+    assert r_ok.bin_arg == .Some("flag-bin")
 }
 
 test "bench-concurrency-arena matrix cases, READY parser, nofile, and conntrack checks" {
@@ -130,11 +136,14 @@ test "bench-concurrency-arena matrix cases, READY parser, nofile, and conntrack 
     for c in full { if c is .Pair { conntrack_need, .. } && conntrack_need > 0 { full_ct += 1 } }
     assert smoke_pairs == 5 && full_ct == 4
 
-    assert concurrency_arena_parse_ready_port("READY port=43210 shards=2\n") == .Some(43210u16)
-    assert concurrency_arena_parse_ready_port("noise\nREADY port=80\n") == .Some(80u16)
-    assert concurrency_arena_parse_ready_port("READY port=0\n").is_none()
-    assert concurrency_arena_parse_ready_port("READY port=70000\n").is_none()
-    assert concurrency_arena_parse_ready_port("READY port=abc\n").is_none()
+    assert bench_parse_ready_port("READY port=43210 shards=2\n") == .Some(43210u16)
+    assert bench_parse_ready_port("READY port=8080\tshards=4\r\n") == .Some(8080u16)
+    assert bench_parse_ready_port("noise\nREADY port=80\n") == .Some(80u16)
+    assert bench_parse_ready_port("READY port=0\n").is_none()
+    assert bench_parse_ready_port("READY port=70000\n").is_none()
+    assert bench_parse_ready_port("READY port=12x\n").is_none()
+    assert bench_parse_ready_port("READY port= 80\n").is_none()
+    assert bench_parse_ready_port("READY port=abc\n").is_none()
     assert concurrency_arena_need_fds(.Smoke) == 2_048
     assert concurrency_arena_need_fds(.Standard) == 24_000
     assert concurrency_arena_need_fds(.Full) == 204_800
@@ -153,6 +162,36 @@ test "bench-concurrency-arena matrix cases, READY parser, nofile, and conntrack 
         std.sys.Stdio.Capture.clear_stderr()
         concurrency_arena_warn_nofile("/proc", .Standard)
         assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("run 'ulimit -n 24000'")
+
+        // Zero-size procfs entries return EOF on reads at offset > 0 and must be read in one shot.
+        let count_path: str = std.path.join(nf, "nf_conntrack_count")
+        let max_path: str = std.path.join(nf, "nf_conntrack_max")
+        std.sys.write_text(count_path, "100\n")?
+        std.sys.write_text(max_path, "262144\n")?
+        let huge_sysctl: str = std.path.join(nf, "too_long")
+        std.sys.write_text(huge_sysctl, "12345678901234567890123456789012345678901234567890123456789012345")?
+        provide { ConcurrencyArenaZeroLenProcFs } {
+            assert concurrency_arena_read_sysctl_u64(count_path) == .Some(100u64)
+            assert concurrency_arena_read_sysctl_u64(max_path) == .Some(262_144u64)
+            assert concurrency_arena_read_sysctl_u64(huge_sysctl).is_none()
+            assert (try concurrency_arena_check_conntrack("/proc", 50_000)).is_ok()
+            let assert .Err(low_die) = try concurrency_arena_check_conntrack("/proc", 262_100)
+            assert low_die.code == 1u8
+            std.sys.Stdio.Capture.clear_stderr()
+            concurrency_arena_warn_nofile("/proc", .Standard)
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("run 'ulimit -n 24000'")
+        }
+
+        // Required receipt reads fail with exit 1 on missing, directory, or oversized files.
+        let assert .Err(miss_die) = try concurrency_arena_read_receipt("/tmp/miss\x1b.out", "case", 64)
+        assert miss_die.code == 1u8 && miss_die.msg.contains("cannot read case receipt")
+        assert !miss_die.msg.contains("\x1b")
+        let assert .Err(dir_die) = try concurrency_arena_read_receipt(nf, "case", 64)
+        assert dir_die.code == 1u8
+        let big_receipt: str = std.path.join("/proc", "big.out")
+        std.sys.write_text(big_receipt, "0123456789")?
+        let assert .Err(big_die) = try concurrency_arena_read_receipt(big_receipt, "case", 8)
+        assert big_die.code == 1u8 && big_die.msg.contains("limit 8 bytes")
     }
 }
 
@@ -213,9 +252,13 @@ set -eu
 log="$(dirname "$0")/blood.log"
 printf '%s|store=%s|lc=%s|cdpath=%s\n' "$*" "${BLOOD_STD_STORE-}" "${LC_ALL-}" "${CDPATH-UNSET}" >> "$log"
 if [ "$1" = "load" ]; then
-  test -f workspace.blood && test -f std/a.blood && test -f pkg/p.blood
-  test ! -e std/.git && test ! -e pkg/.blood
-  test ! -e bench/concurrency-arena/concurrency-arena && test ! -e bench/concurrency-arena/out
+  test -f workspace.blood
+  test -f std/a.blood
+  test -f pkg/p.blood
+  test ! -e std/.git
+  test ! -e pkg/.blood
+  test ! -e bench/concurrency-arena/concurrency-arena
+  test ! -e bench/concurrency-arena/out
   exit 0
 fi
 out=""
@@ -225,7 +268,7 @@ done
 printf '#!/bin/sh\nexit 0\n' > "$out"
 chmod 0755 "$out"
 "#
-        concurrency_arena_write_exec(fake_blood, blood_script)?
+        bsqlite_write_exec(fake_blood, blood_script)?
         let built: str = std.path.join(root, "nested/built-arena")
         let b_code: u8 = provide { ConcurrencyArenaTmpEnv(tmp_sub.clone(), fake_blood.clone(), "") } {
             concurrency_arena_words(["build", "--repo", repo.clone(), built.clone()])
@@ -265,6 +308,7 @@ case "$cmd" in
     while [ ! -f "$dir/stop.flag" ] && [ "$i" -lt 200 ]; do
       sleep 0.02; i=$((i + 1))
     done
+    test -f "$dir/stop.flag"
     printf '{"case":"%s"}\n' "$cmd"
     ;;
   http-client|ws-client)
@@ -275,7 +319,7 @@ case "$cmd" in
     ;;
 esac
 "#
-        concurrency_arena_write_exec(fake_bin, bin_script)?
+        bsqlite_write_exec(fake_bin, bin_script)?
         let out_jsonl: str = std.path.join(root, "reports/smoke.jsonl")
         std.sys.Stdio.Capture.clear_stdout()
         let r_code: u8 = provide { ConcurrencyArenaTmpEnv(tmp_sub.clone(), "", "") } {
@@ -289,8 +333,22 @@ esac
         assert bench_lines(file_text).len() == 13
         assert std.sys.Fs.list(tmp_sub)?.is_empty()
 
+        // Missing required receipt after exit 0 must fail with exit 1 instead of succeeding.
+        let drop_bin: str = std.path.join(root, "drop-receipt")
+        bsqlite_write_exec(drop_bin, "#!/bin/sh\nset -eu\nrm -f \"$$1\"\n")?
+        let one_out: str = std.path.join(tmp_sub, "one.out")
+        let drop_res: std.Result<(), BenchDie> = provide { std.sys.Signals.Live } {
+            let no_fd: Option<std.os.Fd> = .None
+            defer concurrency_arena_close_fd(move no_fd)
+            let no_watch: Option<std.sys.SignalWatcher> = .None
+            defer bench_close_signals(move no_watch)
+            try concurrency_arena_run_one(drop_bin, [one_out], tmp_sub, bench_child_env(.Bench), no_fd, no_watch)
+        }
+        let assert .Err(drop_die) = drop_res
+        assert drop_die.code == 1u8 && drop_die.msg.contains("cannot read case receipt")
+
         if std.os.linux() {
-            let lim: Option<str> = concurrency_arena_read_bounded("/proc/self/limits", CONCURRENCY_ARENA_LIMITS_MAX_BYTES)
+            let lim: Option<str> = concurrency_arena_read_proc_nofollow("/proc/self/limits", CONCURRENCY_ARENA_LIMITS_MAX_BYTES)
             assert lim is .Some(t) && !t.is_empty()
         }
     }

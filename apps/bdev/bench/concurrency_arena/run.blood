@@ -80,21 +80,12 @@ priv enum ConcurrencyArenaRawCli {
             last_wins: true, default: "standard", value_name: "TIER",
             help: "Preset: smoke, standard, or full",
         )
-        tier: str,
+        tier: ConcurrencyArenaTier,
         @cli.Command(last_wins: true, value_name: "PATH", help: "Prebuilt binary (or BENCH_BIN)")
         bin: Option<std.path.OsPath>,
         @cli.Command(last_wins: true, value_name: "FILE", help: "Also write JSONL receipts to FILE")
         out: Option<std.path.OsPath>,
     },
-}
-
-priv fn concurrency_arena_parse_tier(raw: str) -> ConcurrencyArenaTier fails { BenchDie } {
-    match raw {
-        "smoke" => .Smoke,
-        "standard" => .Standard,
-        "full" => .Full,
-        _ => fail bench_die("unknown --tier (expected smoke, standard, or full)"),
-    }
 }
 
 priv fn concurrency_arena_need_fds(tier: ConcurrencyArenaTier) -> u64 {
@@ -133,15 +124,15 @@ priv fn concurrency_arena_parse_args_bytes(
         },
         .Run { repo, tier, bin, out } => {
             let repo_arg: Option<str> = bench_opt_utf8_path(repo, "--repo")?
-            let parsed_tier: ConcurrencyArenaTier = concurrency_arena_parse_tier(tier)?
-            let bin_flag: Option<str> = bench_opt_utf8_path(bin, "--bin")?
-            let bin_env: Option<str> = iu_opt_env_path(env.bench_bin, "BENCH_BIN")?
-            let bin_arg: Option<str> = if bin_flag.is_some() { bin_flag } else { bin_env }
+            let bin_arg: Option<str> = match bench_opt_utf8_path(bin, "--bin")? {
+                .Some(flag) => .Some(flag),
+                .None => iu_opt_env_path(env.bench_bin, "BENCH_BIN")?,
+            }
             let out_path: Option<std.path.OsPath> = match out {
                 .None => .None,
                 .Some(p) => .Some(bench_parse_out_file(p)?.0),
             }
-            .Run { config: ConcurrencyArenaRunConfig { repo_arg, tier: parsed_tier, bin_arg, out_path } }
+            .Run { config: ConcurrencyArenaRunConfig { repo_arg, tier, bin_arg, out_path } }
         },
     }
 }
@@ -198,26 +189,48 @@ priv fn concurrency_arena_cases(tier: ConcurrencyArenaTier) -> Vec<ConcurrencyAr
     cases
 }
 
-/// Parses `READY port=<digits>...` (including trailing fields such as `shards=N`).
-priv fn concurrency_arena_parse_ready_port(text: str) -> Option<u16> {
-    let prefix: str = "READY port="
-    for line in bench_lines(text) {
-        if !line.starts_with(prefix) { continue }
-        let start: u64 = prefix.len()
-        let end: u64 = start
-        while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
-        if end == start { return .None }
-        let .Ok(port) = ci_parse_u64(line[start..end]) else { return .None }
-        return if port >= 1 && port <= 65_535 { .Some(port.to_u16()) } else { .None }
-    }
-    .None
-}
-
 priv fn concurrency_arena_read_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
     match try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) {
         .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
         .Err(_) => .None,
     }
+}
+
+/// Reads a required receipt file up to `max_bytes`, failing with exit 1 when missing, unreadable,
+/// or oversized.
+priv fn concurrency_arena_read_receipt(path: str, label: str, max_bytes: u64) -> str
+    needs { std.sys.Fs } fails { BenchDie } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Err(std.sys.IoError { kind, .. }) => {
+            let shown_path: str = std.text.escape_term_hazards(path)
+            let shown_kind: str = std.text.escape_term_hazards("$kind")
+            fail bench_die_code(
+                1u8,
+                "cannot read $label receipt $shown_path ($shown_kind; limit $max_bytes bytes)",
+            )
+        },
+    }
+}
+
+/// Reads a small regular file (including zero-size Linux procfs entries) in one bounded `read_at`
+/// at offset 0 without following a final symlink, returning `.None` if empty or over `max_bytes`.
+priv fn concurrency_arena_read_proc_nofollow(path: str, max_bytes: u64) -> Option<str>
+    needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return .None }
+    if !(st.kind is .File) || st.len > max_bytes { return .None }
+    let limit: u64 = max_bytes + 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit)
+    let .Ok(got) = (try std.sys.Fs.read_at(fd, 0u64, limit, mut buf)) else { return .None }
+    if got == 0u64 || got > max_bytes || buf.len() > max_bytes { return .None }
+    (try std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))).ok()
+}
+
+priv fn concurrency_arena_read_sysctl_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(raw) = concurrency_arena_read_proc_nofollow(path, 64u64) else { return .None }
+    ci_parse_u64(raw.trim()).ok()
 }
 
 priv fn concurrency_arena_dump_log(path: str) needs { std.sys.Fs, std.sys.Stdio } {
@@ -244,18 +257,6 @@ priv fn concurrency_arena_emit_line(line: str, out_fd: Option<std.os.Fd>)
     }
 }
 
-priv fn concurrency_arena_resolve_blood(call_dir: str, blood_env: Option<str>) -> str
-    needs { std.sys.Env, std.sys.Fs } fails { BenchDie } {
-    let raw: str = match blood_env { .Some(b) => b.clone(), .None => "blood" }
-    let has_sep: bool = raw.contains("/") || (std.os.windows() && raw.contains("\\"))
-    let query: str = if has_sep { bench_abs_from(call_dir, raw) } else { raw }
-    let .Some(found) = std.sys.which(query, .BinaryOnly) else {
-        let msg: str = if has_sep { "compiler not executable (set BLOOD)" } else { "compiler not found (set BLOOD)" }
-        fail bench_die_code(1u8, msg)
-    }
-    bench_abs_from(call_dir, found)
-}
-
 priv fn concurrency_arena_copy_tree(from: str, to: str, label: str) needs { std.sys.Fs } fails { BenchDie } {
     try {
         let top: std.sys.Stat = std.sys.Fs.lstat(from)?
@@ -280,7 +281,7 @@ priv fn concurrency_arena_build(
     if bench_is_dir(out_path) { fail bench_die("OUT must name a file, not a directory") }
     let out_os: std.path.OsPath = std.path.OsPath.from_str(out_path)
     bench_ensure_parent_os(out_os, "OUT", .CheckOnly)?
-    let blood: str = concurrency_arena_resolve_blood(call_dir, config.blood_env)?
+    let blood: str = bench_resolve_blood(call_dir, config.blood_env)?
 
     let td: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("concurrency-arena-build")? } catch {
         std.sys.IoError { .. } => fail bench_die("cannot create temp stage directory (check TMPDIR)"),
@@ -299,7 +300,7 @@ priv fn concurrency_arena_build(
         std.sys.IoError { kind, .. } => fail bench_die_code(1u8, "failed to prepare staged workspace ($kind)"),
     }
 
-    let env: Vec<str> = env_with_overrides(["CDPATH"], ["LC_ALL", "BLOOD_STD_STORE"], ["C", "0"])
+    let env: Vec<str> = bench_child_env(.StagedCompiler)
     let load_rc: u64 = iu_run_watched([blood.clone(), "load", "--stage-only", "."], work, env, .Inherit, .Inherit, watch)?
     if load_rc != 0 { fail bench_die_code(iu_clamp_exit(load_rc), "") }
     bench_ensure_parent_os(out_os, "OUT", .Create)?
@@ -313,7 +314,7 @@ priv fn concurrency_arena_build(
 priv fn concurrency_arena_warn_nofile(proc_root: str, tier: ConcurrencyArenaTier)
     needs { std.sys.Fs, std.sys.Stdio } {
     let limits_path: str = std.path.join(proc_root, "self/limits")
-    let .Some(limits) = concurrency_arena_read_bounded(limits_path, CONCURRENCY_ARENA_LIMITS_MAX_BYTES) else { return }
+    let .Some(limits) = concurrency_arena_read_proc_nofollow(limits_path, CONCURRENCY_ARENA_LIMITS_MAX_BYTES) else { return }
     let .Some(soft) = iu_parse_nofile_soft(limits) else { return }
     let need_fds: u64 = concurrency_arena_need_fds(tier)
     if soft < need_fds {
@@ -326,10 +327,8 @@ priv fn concurrency_arena_warn_nofile(proc_root: str, tier: ConcurrencyArenaTier
 priv fn concurrency_arena_check_conntrack(proc_root: str, need: u64) needs { std.sys.Fs } fails { BenchDie } {
     let count_path: str = std.path.join(proc_root, "sys/net/netfilter/nf_conntrack_count")
     let max_path: str = std.path.join(proc_root, "sys/net/netfilter/nf_conntrack_max")
-    let .Some(cur_raw) = concurrency_arena_read_bounded(count_path, 64) else { return }
-    let .Some(max_raw) = concurrency_arena_read_bounded(max_path, 64) else { return }
-    let .Ok(cur_val) = ci_parse_u64(cur_raw.trim()) else { return }
-    let .Ok(max_val) = ci_parse_u64(max_raw.trim()) else { return }
+    let .Some(cur_val) = concurrency_arena_read_sysctl_u64(count_path) else { return }
+    let .Some(max_val) = concurrency_arena_read_sysctl_u64(max_path) else { return }
     let avail: u64 = if max_val > cur_val { max_val - cur_val } else { 0 }
     if avail < need {
         fail bench_die_code(
@@ -349,12 +348,15 @@ priv fn concurrency_arena_run_one(
     argv.push(bin.clone())
     for a in args { argv.push(a.clone()) }
     let rc: u64 = iu_run_watched(argv, "", env, .File { path: out_file.clone() }, .Inherit, watch)?
-    if concurrency_arena_read_bounded(out_file, CONCURRENCY_ARENA_OUTPUT_MAX_BYTES) is .Some(text) {
+    let text_res: std.Result<str, BenchDie> =
+        try concurrency_arena_read_receipt(out_file, "case", CONCURRENCY_ARENA_OUTPUT_MAX_BYTES)
+    if text_res is .Ok(text) {
         for line in bench_lines(text) {
             if !line.is_empty() { concurrency_arena_emit_line(line, out_fd)? }
         }
     }
     if rc != 0 { fail bench_die_code(iu_clamp_exit(rc), "") }
+    if text_res is .Err(die) { fail die }
 }
 
 priv fn concurrency_arena_stop_server(move srv: std.sys.IoChild, already: Option<u64>)
@@ -419,7 +421,7 @@ priv fn concurrency_arena_run_pair(
         }
     }
     if ready_text.is_empty() { ready_text = concurrency_arena_read_bounded(rf, CONCURRENCY_ARENA_READY_MAX_BYTES) ?? "" }
-    let port_opt: Option<u16> = if ready_text.is_empty() { .None } else { concurrency_arena_parse_ready_port(ready_text) }
+    let port_opt: Option<u16> = if ready_text.is_empty() { .None } else { bench_parse_ready_port(ready_text) }
     let .Some(port) = port_opt else {
         concurrency_arena_stop_server(move srv, srv_exit)
         concurrency_arena_dump_log(slog)
@@ -445,17 +447,27 @@ priv fn concurrency_arena_run_pair(
     }
     let srv_rc: u64 = concurrency_arena_wait_server(move srv, srv_exit, watch)?
 
-    let cli_out: str = bench_chomp(concurrency_arena_read_bounded(cout, CONCURRENCY_ARENA_OUTPUT_MAX_BYTES) ?? "")
-    if !cli_out.is_empty() { concurrency_arena_emit_line(cli_out, out_fd)? }
-    let srv_lines: Vec<str> = bench_lines(concurrency_arena_read_bounded(slog, CONCURRENCY_ARENA_OUTPUT_MAX_BYTES) ?? "")
-    if !srv_lines.is_empty() {
-        let last: str = srv_lines[srv_lines.len() - 1].clone()
-        if last.starts_with("{") { concurrency_arena_emit_line(last, out_fd)? }
-        else if !last.is_empty() { std.sys.Stdio.eprintln(std.text.escape_term_hazards(last)) }
+    let cli_res: std.Result<str, BenchDie> =
+        try concurrency_arena_read_receipt(cout, "${kind}-client", CONCURRENCY_ARENA_OUTPUT_MAX_BYTES)
+    if cli_res is .Ok(raw_cli) {
+        let cli_out: str = bench_chomp(raw_cli)
+        if !cli_out.is_empty() { concurrency_arena_emit_line(cli_out, out_fd)? }
+    }
+    let srv_res: std.Result<str, BenchDie> =
+        try concurrency_arena_read_receipt(slog, "${kind}-server", CONCURRENCY_ARENA_OUTPUT_MAX_BYTES)
+    if srv_res is .Ok(raw_srv) {
+        let srv_lines: Vec<str> = bench_lines(raw_srv)
+        if !srv_lines.is_empty() {
+            let last: str = srv_lines[srv_lines.len() - 1].clone()
+            if last.starts_with("{") { concurrency_arena_emit_line(last, out_fd)? }
+            else if !last.is_empty() { std.sys.Stdio.eprintln(std.text.escape_term_hazards(last)) }
+        }
     }
     concurrency_arena_dump_log(serr)
     if cli_rc != 0 { fail bench_die_code(iu_clamp_exit(cli_rc), "") }
     if srv_rc != 0 { fail bench_die_code(iu_clamp_exit(srv_rc), "") }
+    if cli_res is .Err(die) { fail die }
+    if srv_res is .Err(die) { fail die }
 }
 
 priv fn concurrency_arena_run_in(
@@ -505,7 +517,7 @@ priv fn concurrency_arena_run_in(
     }
     defer concurrency_arena_close_fd(move out_fd)
 
-    let (tmp, env): (str, Vec<str>) = (td.path(), env_with_overrides(["CDPATH"], ["LC_ALL"], ["C"]))
+    let (tmp, env): (str, Vec<str>) = (td.path(), bench_child_env(.Bench))
     for item in concurrency_arena_cases(config.tier) {
         match item {
             .One { args } => concurrency_arena_run_one(bin, args.view_of(), tmp, env, out_fd, watch)?,
