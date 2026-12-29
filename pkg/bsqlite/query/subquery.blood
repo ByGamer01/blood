@@ -2654,6 +2654,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 env.min_outer_depth = std.u32.MAX
                 let kind = q.subqueries[si].kind
                 let child = parse_subquery(q.subqueries[si], mut env)?
+                eval_scoped_bounds(mut child, q.subqueries[si].values.view_of(), mut env)?
                 let c_charge: u64 = 0
                 defer { env.retained -= c_charge }
                 let (co, ce, cb) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), mode.depth + 1)?

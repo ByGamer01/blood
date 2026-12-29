@@ -369,6 +369,9 @@ test "LIMIT and OFFSET with random and randomblob work when seeded and fail when
              CREATE TABLE trig_sub(x INT);
              CREATE TABLE trig_inner(x INT);
              CREATE VIEW v_lim AS SELECT x FROM t ORDER BY x LIMIT length(randomblob(2));
+             CREATE VIEW v_lim_bad AS SELECT 1 AS x LIMIT (CASE WHEN 1 THEN length(randomblob(1)) ELSE bm25(1) END);
+             CREATE VIEW v_proj_bad AS SELECT bm25(1) AS x LIMIT length(randomblob(1));
+             CREATE VIEW v_sub_bad AS SELECT (SELECT 1 LIMIT (CASE WHEN 1 THEN length(randomblob(1)) ELSE bm25(1) END)) AS x;
              CREATE TRIGGER tr_plain AFTER INSERT ON trig_src BEGIN
                  INSERT INTO trig_plain SELECT x FROM t ORDER BY x LIMIT length(randomblob(2)) OFFSET length(randomblob(1));
              END;
@@ -394,6 +397,9 @@ test "LIMIT and OFFSET with random and randomblob work when seeded and fail when
         // Short-circuited OFFSET under LIMIT 0 and outer LIMIT 0 describe do not draw from the RNG.
         assert db.query("SELECT 1 LIMIT 0 OFFSET random()")?.len() == 0u64
         assert db.query("SELECT (SELECT x FROM t LIMIT length(randomblob(1))) LIMIT 0")?.len() == 0u64
+        assert rt_query_int(mut db, "SELECT EXISTS(SELECT (SELECT 1 LIMIT length(randomblob(1))))")? == 1
+        assert rt_query_int(mut db, "SELECT EXISTS(SELECT (SELECT 1 FROM t b WHERE b.x < a.x LIMIT length(randomblob(1))) FROM t a)")? == 1
+        assert rt_query_int(mut db, "SELECT (SELECT 1 LIMIT length(randomblob(1))) IN ()")? == 0
 
         // Prepared before seeding across start_read, start_bound_select, start_join, and subquery.
         let st_notbl = db.prepare("SELECT 1 LIMIT (random() & 1)")?
@@ -546,5 +552,51 @@ test "LIMIT and OFFSET with random and randomblob work when seeded and fail when
         let r3 = std.bytes.load_u64_le(rt_expected_block(seed, 3u64, 0u32), 0).to_i64()
         assert rt_query_int(mut db, "SELECT random()")? == r3
         assert db.query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT length(randomblob(2))")?.len() == 2u64
+
+        // Suppressed EXISTS projection and untrusted views under trusted_schema=OFF do not draw.
+        db.set_random_seed(seed)?
+        assert rt_query_int(mut db, "SELECT EXISTS(SELECT (SELECT 1 LIMIT length(randomblob(1))))")? == 1
+        let _ = db.exec("PRAGMA trusted_schema = OFF")?
+        assert (try db.query("SELECT * FROM v_lim_bad")) is .Err(.Sql)
+        assert (try db.query("SELECT * FROM v_proj_bad")) is .Err(.Sql)
+        assert (try db.query("SELECT * FROM v_sub_bad")) is .Err(.Sql)
+        let _ = db.exec("PRAGMA trusted_schema = ON")?
+        assert rt_query_int(mut db, "SELECT random()")? == r0
+
+        // Correlated projection subqueries draw once per outer row, including when draw 0 is 0.
+        db.set_random_seed(seed)?
+        let c1 = db.query("SELECT (SELECT 1 FROM upd b WHERE b.k < a.k LIMIT length(randomblob(1))) FROM upd a ORDER BY a.k")?
+        assert c1.rows[0].vals[0] is .Null
+        assert c1.rows[1].vals[0] is .Int(1)
+        assert c1.rows[2].vals[0] is .Int(1)
+        assert rt_query_int(mut db, "SELECT random()")? == r3
+
+        let zseed: [u8; 32] = [0x04u8; 32]
+        assert (rt_expected_block(zseed, 0u64, 0u32)[0] & 1u8) == 0u8
+        assert (rt_expected_block(zseed, 1u64, 0u32)[0] & 1u8) == 1u8
+        assert (rt_expected_block(zseed, 2u64, 0u32)[0] & 1u8) == 0u8
+        let z3 = std.bytes.load_u64_le(rt_expected_block(zseed, 3u64, 0u32), 0).to_i64()
+        db.set_random_seed(zseed)?
+        let c2 = db.query("SELECT (SELECT 1 FROM upd b WHERE b.k < a.k LIMIT (random() & 1)) FROM upd a ORDER BY a.k")?
+        assert c2.rows[0].vals[0] is .Null
+        assert c2.rows[1].vals[0] is .Int(1)
+        assert c2.rows[2].vals[0] is .Null
+        assert rt_query_int(mut db, "SELECT random()")? == z3
+        db.set_random_seed(zseed)?
+        let c3 = db.query("SELECT (SELECT b.k FROM upd b WHERE b.k = a.k LIMIT (random() & 1)) FROM upd a ORDER BY a.k")?
+        assert c3.rows[0].vals[0] is .Null
+        assert c3.rows[1].vals[0] is .Int(2)
+        assert c3.rows[2].vals[0] is .Null
+        assert rt_query_int(mut db, "SELECT random()")? == z3
+
+        // Nested outer ref deferred via describe probe, plus row-value scalar clamping.
+        db.set_random_seed(seed)?
+        let c4 = db.query("SELECT (SELECT 1 FROM (SELECT 1 AS y WHERE a.k > 1) LIMIT length(randomblob(1))) FROM upd a ORDER BY a.k")?
+        assert c4.rows[0].vals[0] is .Null
+        assert c4.rows[1].vals[0] is .Int(1)
+        assert c4.rows[2].vals[0] is .Int(1)
+        assert rt_query_int(mut db, "SELECT random()")? == r3
+        assert rt_query_int(mut db, "SELECT (1, 2) = (SELECT x, x + 1 FROM t ORDER BY x LIMIT length(randomblob(2)))")? == 1
+        assert db.query("SELECT (1, 2) = (SELECT x, x + 1 FROM t ORDER BY x LIMIT (random() & 0))")?.rows[0].vals[0] is .Null
     }
 }

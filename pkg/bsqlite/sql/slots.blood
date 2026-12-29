@@ -451,6 +451,21 @@ priv fn resolve_scoped_operands(mut q: Query, values: [OwnedVal], mut env: Scope
     if has_rand { env.used_nondet = true }
 }
 
+/// Evaluate deferred `LIMIT`/`OFFSET` bounds once execution is committed,
+/// skipping describe probes and untrusted-view queries pending `run_query`.
+priv fn eval_scoped_bounds(mut q: Query, values: [OwnedVal], mut env: Scope) fails { Error } {
+    if q.bounds.len() == 0 || env.describe_only || env.pass is .Describe { return }
+    if env.schema_trust is .Untrusted && view_trust_gated(env.trust_check, env.view_stack.len()) &&
+        query_has_untrusted(q) { return }
+    let has_rand = limit_plan_has_random(q.bounds[0])
+    let vals: [OwnedVal] = if values.len > 0 { values }
+        else if env.view_stack.len() > 0 { [] }
+        else { env.params }
+    apply_limit_plan(mut q, q.bounds[0], vals, env.sql)?
+    q.bounds.clear()
+    if has_rand { env.used_nondet = true }
+}
+
 /// LIMIT has a constant-expression scope of its own. Retain just the
 /// expression arena, not a recursive tree of Query values.
 priv struct LimitTerm {
@@ -505,7 +520,7 @@ priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails 
                     parse_bound(sql, [])?
                 }
             } else { parse_bound(sql, env.params)? }
-            if q.bounds.len() > 0 && !(defer_untrusted && q.has_untrusted) {
+            if q.bounds.len() > 0 && !(defer_untrusted && query_has_untrusted(q)) {
                 let has_rand = limit_plan_has_random(q.bounds[0])
                 if !(has_rand && env.describe_only) {
                     apply_limit_plan(mut q, q.bounds[0], [], env.sql)?
@@ -533,7 +548,7 @@ priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails 
             for fragment in fragments {
                 if fragment.base == base && fragment.sql == sql {
                     let q = fragment.query.clone()
-                    if !(defer_untrusted && q.has_untrusted) {
+                    if !(defer_untrusted && query_has_untrusted(q)) {
                         resolve_scoped_operands(mut q, env.params, mut env)?
                     }
                     return q
