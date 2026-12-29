@@ -1889,6 +1889,30 @@ priv fn own_view_cell(m: compiler.BirModule, f: compiler.BirFunction, at: compil
     let ty = compiler.place_ty(f, at).to_u64()
     ty < m.types.len() && m.types[ty] is compiler.BirTypeNode.View
 }
+/// Whether `inst` is a whole-slot borrowed `LoadPlace` from a `LendingTemp` slot whose bytes do
+/// not rehome inline `str` headers onto the slot's own cell (failing closed on missing type or
+/// nominal rows). Rebinding the `LendingTemp` later leaves the copied value valid while the
+/// underlying lenders carried in `sloans` stay tracked; paired with the H4 and H1 guards in
+/// `compiler/llvm/home/solve.blood`.
+priv fn own_lending_temp_read(
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    mut abi: compiler.AbiMemo,
+    inst: compiler.BirInst,
+    dst: u32,
+    access: compiler.BirMem,
+    at: compiler.BirPlace,
+) -> bool {
+    if !(access is compiler.BirMem.Root { .. }) || at.projections.len() != 0 { return false }
+    let ru = at.root.to_u64()
+    if ru >= f.slots.len() || !(f.slots[ru].ownership is compiler.BirSlotOwn.LendingTemp) {
+        return false
+    }
+    let compiler.BirOp.LoadPlace { dst: od, place } = inst.op else { return false }
+    if od != dst || place.root != at.root || place.projections.len() != 0 { return false }
+    let sty = f.slots[ru].ty
+    own_reg_ty_at(f, dst) == sty && !compiler.holds_inline_str_or_unknown(m, sty, mut abi)
+}
 /// Whether writing `at` overwrites only scalars and shared views in a parameter's own cells: no
 /// `Deref` step writes through a reference the parameter holds, no `Index` step reaches past an
 /// inline array (a slice or buf element lives in storage the cells only point at), no `Variant`
@@ -3062,11 +3086,16 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                             compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => {
                                 own_slot_bound(f, bi, ii, at.root, ns)?
                                 // Read borrows both the cell and any lender stored in it. A shared view
-                                // read out of its cell is a copy of the pointer: rebinding the cell
-                                // later leaves the copy pointing where it did, so only the lenders
-                                // stored in the cell carry over.
+                                // read out of its cell, or a whole-slot `LendingTemp` load with no
+                                // inline `str` to rehome, copies the value: rebinding the cell
+                                // later leaves the copy intact, so only the lenders stored in the
+                                // cell carry over.
                                 let (dlo, dhi) = own_reg_range(lay, dst)
-                                if !own_view_cell(m, f, at) {
+                                let skip_cell = own_view_cell(m, f, at)
+                                    || own_lending_temp_read(
+                                        m, f, mut om.abi, inst_cur, dst, access, at,
+                                    )
+                                if !skip_cell {
                                     let kind: LoanKind = .Place {
                                         exclusive: false, storage: false, forwarded: false,
                                     }
