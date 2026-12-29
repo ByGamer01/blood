@@ -2,7 +2,7 @@
 
 `extern service`, `@export`/`@c_fn`, `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact/trailing `*`; `Libc` alone: `Ffi {}`). List Obj-C selectors/classes, `"_Block_copy"` (`@objc_block`), `"@indirect"` (not matched by `*`). External FFI deps (even indirect) need `Dep { allow_ffi: true }` or root `Grant { via, allow_ffi: true }`; callbacks in `allow_callbacks`. With `allow_ffi`, `main`/tests can `provide` a direct dep's service without `ffi`.
 
-C `Link`s (`Ffi.{common,macos,linux,windows}`): `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`. Prebuilt: `Ffi.archives: [Archive { target, url, sha256 }]` (short target, `-musl` for musl; `https://` `.tar.gz`/`.zip`, no userinfo/query/fragment/`\`/space/ctrl; lowercase 64-hex SHA-256; non-empty fails if build target missing). Fetched on demand (or `blood pkg fetch`: host target only, needs `package.lock`; blocked by `--offline`/`--frozen`/`BLOOD_OFFLINE=1`) into `v1/pkgs/native/<sha256>/` (`BLOOD_PKG_CACHE` overrides pkg cache), verified, no symlinks/`..`, wiring `include/` and `lib/`. Native `ld_flags`: `-pthread`, `-L<dir>` (no space; in-package `vendor/lib` or system), `-Wl,-rpath,<dir>` (system only: `/usr/lib`, `/usr/local/lib`, `/opt/homebrew/lib`); `windows`: `-Wl,/SUBSYSTEM:WINDOWS`, `-Wl,/DELAYLOAD:<name>.dll` (bare ASCII, <=64 B; links `delayimp`). macOS `-Wl,-rpath,@loader_path/lib` finds `lib/` beside the binary; Linux `$ORIGIN` refused.
+C `Link`s (`Ffi.{common,macos,linux,windows}`): `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`. Prebuilt: `Ffi.archives: [Archive { target, url, sha256 }]` (short target, musl unsupported; `https://` `.tar.gz`/`.zip`, no userinfo/query/fragment/`\`/space/ctrl; lowercase 64-hex SHA-256; non-empty fails if build target missing). Fetched on demand (or `blood pkg fetch`: host only, needs `package.lock`; downloads blocked by `--offline`/`--frozen`/`BLOOD_OFFLINE=1`) into `v1/pkgs/native/<sha256>/` (`BLOOD_PKG_CACHE` replaces `v1/pkgs`), verified, no symlinks/`..`, wiring `include/` and `lib/`. Native `ld_flags`: `-pthread`, `-L<dir>` (no space; in-package `vendor/lib` or system), `-Wl,-rpath,<dir>` (system only: `/usr/lib`, `/usr/local/lib`, `/opt/homebrew/lib`); `windows`: `-Wl,/SUBSYSTEM:WINDOWS`, `-Wl,/DELAYLOAD:<name>.dll` (bare ASCII, <=64 B; links `delayimp`). macOS `-Wl,-rpath,@loader_path/lib` finds `lib/` beside binary; Linux `$ORIGIN` refused.
 
 ## Imports: `extern service`
 
@@ -11,7 +11,7 @@ C `Link`s (`Ffi.{common,macos,linux,windows}`): `c_sources`, `include_dirs`, `c_
 - `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. Prefix either or `x: Option<[T]>` with `@ptr`: flat `T *` (`.None` = `NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` `const S *`, `mut s: S` `S *`, `move s: S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).
 - Scalar out-params: `mut x: T` passes non-null `T *` (no `std.Unsafe`) for ints, floats, `bool`, and non-generic, non-linear, non-overaligned fieldless `@repr(uN|iN)`/`@repr(C, uN|iN)` enums (`@export` too). Imports lend a stack copy (written back on success); `@export` checks `NULL`, disjointness, enum tags on entry. `Option<T>` refused for scalars/fieldless enums: `Option<MutPtr<T>>` for nullable, `MutPtr<T>` for raw/aliased/C-retained non-null `T *`. Target-width ints like `CSize`: `mut` on imports only; not `MutPtr` pointees.
-- Buffers free at last use even if C holds ptr; keep to block end: `defer keep(v)` (`priv fn keep<T>(_v: T) {}`).
+- Buffers free after last use even if C holds ptr; keep to block end: `defer keep(v)` (`priv fn keep<T>(_v: T) {}`).
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: `< 0` fails with errno.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`/`read`/`write`/arithmetic need `std.Unsafe` (local `ffi` only); `raw`/`null`/`is_null` don't. `CSize.from_u64`/`to_u64`.
@@ -30,7 +30,7 @@ C `Link`s (`Ffi.{common,macos,linux,windows}`): `c_sources`, `include_dirs`, `c_
 
 ## `abi.C`, `bind.Pack`
 
-ABI shapes: `@repr(C)` structs/unions, `@repr(C, uN|iN)` payload enums. Unions share offset 0; writing with inaccessible `priv` fields/variants needs `std.Unsafe`.
+ABI shapes: `@repr(C)` structs/unions, `@repr(C, uN|iN)` payload enums. Union fields share offset 0; writing with inaccessible `priv` fields/variants needs `std.Unsafe`.
 
 ```blood
 @repr(C) @derive(abi.C, Copy)
