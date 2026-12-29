@@ -4,6 +4,11 @@
 // `.Note` entries because fields are not top-level items.
 //
 // Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - `fork` can no longer use a stateful or cleanup-bearing (`defer`/`errdefer`)
+//   layer from a `provide` opened inside its enclosing `scope` (rejected with
+//   `service_wiring`; move `provide` outside `scope`, open an inner `scope`
+//   inside `provide`, or shadow with a fresh inner `provide`), and detached
+//   workers now also reject stateless layers with `defer`/`errdefer` cleanups.
 // - Custom `std.tasks.Tasks.fork` layer implementations can no longer forward
 //   `job` to a non-inlined custom helper (rejected during fork verification,
 //   including when called via raw `Tasks.fork`). Wrapping layers should
