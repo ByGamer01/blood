@@ -60,14 +60,14 @@ priv fn test_pki(hosts: [str]) -> TestPki needs { std.sys.Clock } fails { tls.Ce
 }
 
 @derive(Copy)
-priv enum TlsCase { Required, Optional, ServerOnly, Http1, Stalled }
+priv enum TlsCase { Required, Optional, ServerOnly, Http1, Stalled, Entropy }
 
 priv fn TestPki.server_config(p: TestPki, which: TlsCase) -> tls.TlsServer
     fails { tls.CertWriteError, tls.ServerConfigError } {
     let client_auth: Option<tls.ClientAuth> = match which {
         .ServerOnly => .None,
         .Optional => .Some(.Optional { roots: p.roots.clone() }),
-        .Required | .Http1 | .Stalled => .Some(.Required { roots: p.roots.clone() }),
+        .Required | .Http1 | .Stalled | .Entropy => .Some(.Required { roots: p.roots.clone() }),
     }
     let key = tls.p256_pkcs8_pem(test_key(2))?
     defer std.crypto.Wipe.wipe_in_place(mut key)
@@ -76,7 +76,7 @@ priv fn TestPki.server_config(p: TestPki, which: TlsCase) -> tls.TlsServer
     tls.TlsServer.from_config(tls.ServerConfig {
         identities: [id], client_auth,
         fallback: if which is .ServerOnly { .None } else { .Some(0) },
-        alpn: if which is .Http1 { ["h2", "http/1.1"] } else { ["h2"] },
+        alpn: if which is .Http1 { ["http/1.1", "h2"] } else { ["h2"] },
     })?
 }
 
@@ -194,7 +194,7 @@ priv fn http1_client(p: TestPki, port: u16)
         err => { std.sys.Net.close_quiet(move fd); identity.wipe(); fail Status.internal(err.path) },
     }
     let settings = tls.ClientConfig {
-        server_name: .Dns { name: SVC_NAME }, roots: p.roots.clone(), alpn: ["http/1.1"],
+        server_name: .Dns { name: SVC_NAME }, roots: p.roots.clone(), alpn: ["http/1.1", "h2"],
         expected_uri_sans: [SVC_URI], client_identity: .Some(identity),
     }
     let hs = tls.io.Handshake.client_manual(move settings, move fd, test_key(8), std.sys.Clock.wall())
@@ -203,6 +203,52 @@ priv fn http1_client(p: TestPki, port: u16)
     tt_check(socket.alpn() == .Some("http/1.1") && socket.peer_cert_der() is .None)?
     let eof = socket.read_line(1, deadline) ?? fail Status.internal("expected TLS close")
     tt_check(eof is .None)?
+}
+
+priv fn reject_mixed_alpn(p: TestPki, port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    let config = p.channel(port)?.with_expected_uri_sans([SVC_URI])?
+    let settings = channel_tls_config(config, .Some(p.identity()?)) ?? fail Status.internal("client settings")
+    settings.alpn = ["http/1.1", "h2"]
+    let end = http.read_deadline(std.sys.Clock.now(), 4_000)
+    match try http.H2Socket.connect_tls(config.url, config.policy, move settings, config.h2, end) {
+        .Ok(socket) => { socket.close(); fail Status.internal("accepted HTTP/1.1") },
+        .Err(err) => tt_check(err is .Tls(.Protocol { rule: .NoApplicationProtocol, .. }))?,
+    }
+}
+
+priv fn release_seed_count(move calls: std.sync.Mutex<u64>) {
+    let _ = std.sync.Mutex.into_inner<u64>(move calls)
+}
+
+priv layer SeedFailure: std.sys.Random {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer release_seed_count(move calls)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let index = std.sync.Mutex.with<u64, u64>(calls) { mut count => count += 1; count }
+        if index == 2 { fail std.os.Errno { code: std.os.EIO } }
+        Vec.filled<u8>(n, index.to_u8())
+    }
+}
+
+priv fn entropy_recovery(p: TestPki, port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    let config = p.channel(port)?.with_expected_uri_sans([SVC_URI])?
+    let ch = Channel.open_mtls(move config, p.identity()?)?
+    defer ch.close()
+    let (tx, rx) = ch.bidi_stream("/test/echo", CallOptions.default())?
+    ch.send(tx, b"before")?
+    tt_check(ch.recv(rx)? == .Some(b"before"))?
+    // A silent peer sees EOF on the second seed request, before the handshake timer.
+    let second = http.Socket.from_fd(test_tcp(port)?) ?? fail Status.internal("second socket")
+    defer second.close()
+    let end = http.read_deadline(std.sys.Clock.now(), 2_000)
+    tt_check((second.read_line(1, end) ?? fail Status.internal("no EOF")) is .None)?
+    ch.send_last(tx, b"after")?
+    tt_check(ch.recv(rx)? == .Some(b"after") && ch.recv(rx)? is .None)?
+    ch.release(rx)
+    mtls_echo(p, port, true)?
 }
 
 priv fn tls_cases(p: TestPki, port: u16, which: TlsCase)
@@ -221,7 +267,12 @@ priv fn tls_cases(p: TestPki, port: u16, which: TlsCase)
             mtls_echo(p, port, false)?
         },
         .ServerOnly => anonymous_echo(p, port, true)?,
-        .Http1 => { http1_client(p, port)?; mtls_echo(p, port, false)? },
+        .Http1 => {
+            http1_client(p, port)?
+            reject_mixed_alpn(p, port)?
+            mtls_echo(p, port, false)?
+        },
+        .Entropy => entropy_recovery(p, port)?,
         .Stalled => stalled_peer(p, port)?,
     }
 }
@@ -245,7 +296,13 @@ priv fn managed_tls(which: TlsCase)
             control.shutdown()
             passed
         }
-        let served = provide { PeerApp(p.leaf) } { (try bound.run_tls(move server)).is_ok() }
+        let served = provide { PeerApp(p.leaf) } {
+            if which is .Entropy {
+                provide { SeedFailure } { (try bound.run_tls(move server)).is_ok() }
+            } else {
+                (try bound.run_tls(move server)).is_ok()
+            }
+        }
         let result = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
         served && result is .Ok(true)
     }
@@ -273,7 +330,7 @@ test "server-only TLS checks the SNI override against a DNS SAN instead of the d
     }
 }
 
-test "managed TLS rejects negotiated HTTP/1.1 before writing SETTINGS and still accepts h2" {
+test "mixed ALPN selecting HTTP/1.1 fails on managed TLS and h2 dial but h2 still works" {
     provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         managed_tls(.Http1)?
@@ -455,5 +512,57 @@ test "run_tls releases the listener and TLS server on invalid buffered mode" {
         defer handle.release()
         assert (try bound.run_tls(move server)) is .Err(std.sys.IoError { kind: .Invalid, .. })
         assert handle.is_done()
+    }
+}
+
+test "a transient seed failure drops only the second peer and preserves an active mTLS RPC" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+        managed_tls(.Entropy)?
+    }
+}
+
+priv fn check_handshake_timer(move hs: tls.io.Handshake, end: u64, start: u64) needs { std.sys.Net } {
+    let pending = if end == start { move hs } else {
+        match handshake_until(move hs, end, end - 1) {
+            .Some(.Waiting(next)) => next,
+            .Some(.Open(stream)) => { stream.close(); assert false; return },
+            .None => { assert false; return },
+        }
+    }
+    match handshake_until(move pending, end, end) {
+        .None => (),
+        .Some(.Waiting(next)) => { next.close(); assert false },
+        .Some(.Open(stream)) => { stream.close(); assert false },
+    }
+}
+
+test "handshake timers expire at the exact nanosecond and saturate for large budgets" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let p = test_pki([])?
+        let server = p.server_config(.Required)?
+        defer server.close()
+        provide { TlsAcceptor(server) } {
+            let start: u64 = 900_000
+            for timeout in [0u64, 1, std.u64.MAX] {
+                let config = ServerConfig { handshake_timeout_ms: timeout }
+                let listener = http.listen(0)?
+                defer std.sys.Net.close_quiet(move listener)
+                let client = test_tcp(std.sys.Net.local_port(listener)?)?
+                defer std.sys.Net.close_quiet(move client)
+                let peer = std.sys.Net.accept_nonblocking(listener)?
+                let transport = SvcAcceptor.start(move peer, start, config.handshake_timeout_ms)?
+                match move transport {
+                    .Handshaking { hs, deadline_ns } => {
+                        let end = if timeout == std.u64.MAX { std.u64.MAX } else { start + timeout * 1_000_000 }
+                        assert deadline_ns == end
+                        check_handshake_timer(move hs, deadline_ns, start)
+                    },
+                    .Clear(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+                    .Tls(stream) => { stream.close(); assert false },
+                    .Closed => assert false,
+                }
+            }
+        }
     }
 }

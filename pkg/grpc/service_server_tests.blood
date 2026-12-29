@@ -546,6 +546,7 @@ test "routed cancellation strips framed DATA but preserves sibling frames and re
         ch.socket.send_data(other.stream_id(), b"kept", false)?
         assert ch.socket.send_credit(other.stream_id()) == 65_525
         ch.cancel(first)
+        assert ch.socket.send_credit(other.stream_id()) == 65_531
         let end = http.read_deadline(std.sys.Clock.now(), 2_000)
         for _ in 0..2u64 { assert peer.next_stream(end)? is .Some(.Headers) }
         let .Some(.Data { stream, bytes, .. }) = peer.next_stream(end)? else { assert false; return }
@@ -556,15 +557,26 @@ test "routed cancellation strips framed DATA but preserves sibling frames and re
     }
 }
 
-test "routed dial uses scheme ports and shares a positive remaining budget" {
-    let url = http.Url { scheme: .Http, host: "127.0.0.1", port: 0, target: "/" }
-    assert routed_port(url) == 80
-    url.scheme = .Https
-    assert routed_port(url) == 443
-    url.port = 8443
-    assert routed_port(url) == 8443
-    assert routed_budget(100, 3) == 33 && routed_budget(1, 4) == 1
-    assert routed_budget(std.u64.MAX, 1) == std.u64.MAX
+priv layer FallbackLookup: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.2", "127.0.0.1"] }
+}
+
+test "authority override dials the next address after a refused connection" {
+    provide { FallbackLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = ChannelConfig.cleartext("dial.test", port)?.with_private_ips().with_authority("service.test")?
+        let ch = Channel.open(move config)?
+        defer ch.close()
+        let peer = http.H2Socket.accept(std.sys.Net.accept(listener)?, http.H2Config.streaming())?
+        defer peer.close()
+        let (_, rx) = ch.open_call("/test/route", CallOptions.default(), .HalfClosed)?
+        let end = http.read_deadline(std.sys.Clock.now(), 2_000)
+        let .Some(.Headers { headers, .. }) = peer.next_stream(end)? else { assert false; return }
+        assert tt_header_value(headers, ":authority") == .Some("service.test")
+        ch.release(rx)
+    }
 }
 
 test "a cancelled scope stops an authority override dial" {

@@ -382,7 +382,7 @@ pub struct ServerConfig {
     pub h2: http.H2Config = http.H2Config.streaming(),
     pub limits: EnvelopeLimits = EnvelopeLimits.default(),
     pub max_connections: u64 = 1024,
-    /// Absolute TLS handshake budget from accept. Ignored for cleartext.
+    /// TLS handshake budget from accept. Zero expires immediately. Ignored for cleartext.
     pub handshake_timeout_ms: u64 = 10_000,
     /// Idle means no live calls, active HTTP/2 streams or queued output. Zero disables timeout.
     pub idle_timeout_ms: u64 = 0,
@@ -526,7 +526,7 @@ priv layer TlsAcceptor(server: tls.TlsServer): SvcAcceptor needs { std.sys.Net, 
         let seed = handshake_seed() catch {
             err => { std.sys.Net.close_quiet(move fd); fail err },
         }
-        let hs = tls.io.Handshake.server_at(server, move fd, seed, std.sys.Clock.wall(), now_ns / 1_000_000, timeout_ms)
+        let hs = tls.io.Handshake.server_manual_at(server, move fd, seed, std.sys.Clock.wall())
         std.mem.volatile_zero(mut seed)
         .Handshaking { hs, deadline_ns: now_ns.saturating_add(timeout_ms.saturating_mul(1_000_000)) }
     }
@@ -565,7 +565,15 @@ priv fn ServiceSlot.close(move s: ServiceSlot, mut poll: std.sys.Poller)
     transport.close()
 }
 
-/// Drive may close the descriptor itself on failure. Detach first so no stale registration
+/// Enforce only the slot's absolute deadline. Converting either time to milliseconds
+/// could expire a peer early. Both timeout and handshake failure consume the socket.
+priv fn handshake_until(move hs: tls.io.Handshake, deadline_ns: u64, now: u64) -> Option<tls.io.Drive>
+    needs { std.sys.Net } {
+    if now >= deadline_ns { hs.close(); return .None }
+    (try hs.advance()).ok()
+}
+
+/// Advancing the handshake can close the descriptor. Detach first so no stale registration
 /// survives and only rearm while we still own the socket.
 priv fn ServiceSlot.handshake(mut s: ServiceSlot, mut poll: std.sys.Poller, now: u64) -> bool
     needs { std.sys.Net, std.sys.Poll } {
@@ -573,14 +581,13 @@ priv fn ServiceSlot.handshake(mut s: ServiceSlot, mut poll: std.sys.Poller, now:
     match move current {
         .Handshaking { hs, deadline_ns } => {
             rc_deregister(mut poll, s.raw_fd)
-            if now >= deadline_ns { hs.close(); s.transport = .Closed; return false }
-            match (try hs.drive(now / 1_000_000)) {
-                .Err(_) => { s.transport = .Closed; return false },
-                .Ok(.Waiting(next)) => {
+            match handshake_until(move hs, deadline_ns, now) {
+                .None => { s.transport = .Closed; return false },
+                .Some(.Waiting(next)) => {
                     s.want_write = next.wants_write()
                     s.transport = .Handshaking { hs: next, deadline_ns }
                 },
-                .Ok(.Open(stream)) => {
+                .Some(.Open(stream)) => {
                     if stream.alpn() != .Some("h2") {
                         let _ = stream.shutdown_write().close()
                         s.transport = .Closed
@@ -801,7 +808,13 @@ priv fn ServiceLoop.accept_ready(mut server: ServiceLoop, listener: std.os.Fd, c
         server.next_id += 1
         let raw_fd = peer.borrow().raw_fd()
         let now = std.sys.Clock.now()
-        let transport = SvcAcceptor.start(move peer, now, config.handshake_timeout_ms)?
+        let transport = SvcAcceptor.start(move peer, now, config.handshake_timeout_ms) catch {
+            std.sys.IoError => {
+                // The acceptor closed this peer. Back off the listener, not established calls.
+                rc_accept_pause(mut server.accept, mut server.poll, listener.borrow().raw_fd(), std.sys.Clock.now())?
+                break
+            },
+        }
         let want_write = if transport is .Handshaking { hs, .. } { hs.wants_write() } else { true }
         if !rc_register(mut server.poll, raw_fd, id, rc_interest(true, want_write)) {
             transport.close()
