@@ -109,7 +109,7 @@ pub fn reach_attained_record(env: Env, mut s: State, provided: Vec<Provided>, i:
                     .None => ("", "")
                 }
                 s.provides[ci.to_u64()].layers.push(blood.ProvideLayer {
-                    path: b.layer.clone(), ffi_held: b.ffi_held, via_layer, via_service,
+                    path: b.layer.clone(), ffi: b.ffi, via_layer, via_service,
                 })
             }
         }

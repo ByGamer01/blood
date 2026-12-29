@@ -825,7 +825,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 let mine: Vec<blood.ProvideLayer> = [pl.clone() for pl in pc.layers if body_provide_is_self(env, own_row, pl.path)]
                 if mine.len() != 0 {
                     let eff_avail = body_provide_outer_avail(mut ctx, env, callees, own_row, own_ambient, 0u32, pc)?
-                    self_provides.push(blood.ProvideCheck { at: pc.at, avail: eff_avail, ceiling: pc.ceiling, in_plain_fn: pc.in_plain_fn, is_parallel: pc.is_parallel, in_nested_body: pc.in_nested_body, has_pkg: pc.has_pkg, is_test: pc.is_test, external: pc.external, test_caps: pc.test_caps, cap_clamp: pc.cap_clamp, layers: mine, outer: [] })
+                    self_provides.push(blood.ProvideCheck { at: pc.at, avail: eff_avail, ceiling: pc.ceiling, in_plain_fn: pc.in_plain_fn, is_parallel: pc.is_parallel, in_nested_body: pc.in_nested_body, entry_allowed: pc.entry_allowed, has_pkg: pc.has_pkg, is_test: pc.is_test, external: pc.external, test_caps: pc.test_caps, cap_clamp: pc.cap_clamp, layers: mine, outer: [] })
                 }
             }
             if self_provides.len() != 0 { self_services = body_layer_services_label(mut ctx, env, own_ix)? }

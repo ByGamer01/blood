@@ -32,7 +32,7 @@ pub struct PendingCoerce {
 /// whenever it settles, and one that settles after the `provide` was checked and selects it is
 /// refused with `diags`, as an eager use is. `depth` is how many providers that `provide` left
 /// in reach.
-pub struct ReachBlock { depth: u64, index: u64, layer: blood.SlotPath, diags: Vec<blood.Diag>, provide_check: Option<u32> = Option.None, ffi_held: bool = false }
+pub struct ReachBlock { depth: u64, index: u64, layer: blood.SlotPath, diags: Vec<blood.Diag>, provide_check: Option<u32> = Option.None, ffi: blood.LayerFfi = .None }
 
 /// `req` is the request as written; it keeps `scope` when `is_open_args` and `provided` are
 /// non-empty so a deferred empty collection `new()` can wire stateful layer state in `call_needs`.

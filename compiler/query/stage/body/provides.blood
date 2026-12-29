@@ -448,7 +448,7 @@ priv fn body_check_provides<R: blood_core.Reads + FrontReads>(mut ctx: R, entry_
                 }
                 .None => ()
             }
-            if blood.check.provide_layer_cost_allowed(no_authority, avail, pc.ceiling, pc.cap_clamp, cost, pl.ffi_held) { continue }
+            if blood.check.provide_layer_cost_allowed(no_authority, pc.entry_allowed, avail, pc.ceiling, pc.cap_clamp, cost, pl.ffi) { continue }
             if body_provide_dep_ffi_allowed(mut ctx, entry_id, env, own_row, row, no_authority, avail, pc, cost)? { continue }
             let missing_all: u32 = cost & ~pc.ceiling
             for ql in pc.layers {
@@ -1095,7 +1095,7 @@ priv fn body_check_self_provides<R: blood_core.Reads + FrontReads>(mut ctx: R, i
     for pc in provides {
         let no_authority = pc.in_plain_fn || pc.is_parallel
         for pl in pc.layers {
-            if blood.check.provide_layer_cost_allowed(no_authority, pc.avail, pc.ceiling, pc.cap_clamp, cost, pl.ffi_held) { continue }
+            if blood.check.provide_layer_cost_allowed(no_authority, pc.entry_allowed, pc.avail, pc.ceiling, pc.cap_clamp, cost, pl.ffi) { continue }
             let lname = match FrontReads.binding(mut ctx, id)? {
                 .Some(name) => blood.ingest.vis_label(display_name(name))
                 .None => ""
