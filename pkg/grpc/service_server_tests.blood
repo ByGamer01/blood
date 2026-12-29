@@ -49,6 +49,11 @@ priv layer FileApp: App needs { std.sys.Fs, std.sys.Clock } {
             let key = "/${lease.prefix}-${call.conn_id()}-${call.id()}"
             call.send_message(std.sys.Fs.read(key) ?? fail Status.internal("read"))?
         }
+        if call.path_eq("/test/fail") {
+            call.finish(Status.ok())
+            fail Status.internal("boom")
+        }
+        if call.path_eq("/test/window") { call.send_message(b"flow control")? }
         if call.path_eq("/test/slow") {
             call.send_message(b"too late")?
             call.finish(Status.ok())
@@ -119,7 +124,7 @@ priv fn exercise_streams(port: u16)
 }
 
 @derive(Copy)
-priv enum ServiceCase { Unary, Streams, Timeouts, Capacity, Shutdown }
+priv enum ServiceCase { Unary, Streams, Timeouts, Capacity, Shutdown, Window, Failure }
 
 priv fn run_service_case(which: ServiceCase, move config: ServerConfig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs }
@@ -136,6 +141,11 @@ priv fn run_service_case(which: ServiceCase, move config: ServerConfig)
                 .Unary => (try exercise_unary(port)).is_ok(),
                 .Streams => (try exercise_streams(port)).is_ok(),
                 .Timeouts => exercise_deadlines(port),
+                .Window => {
+                    let result: Option<()> = try exercise_window(port)
+                    result is .Some
+                },
+                .Failure => (try exercise_hook_failure(port)).is_ok(),
                 .Capacity => (try exercise_capacity(port)).is_ok(),
                 .Shutdown => (try exercise_shutdown(control)).is_ok(),
             }
@@ -374,5 +384,234 @@ test "channel authority keeps expired request DATA off the wire and preserves si
             correct && joined is .Ok(true)
         }
         assert ok
+    }
+}
+
+priv fn exercise_hook_failure(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    let ch = tt_channel(port)?
+    defer ch.close()
+    let result = try ch.unary("/test/fail", b"echo", CallOptions.default())
+    tt_check(result is .Err(Status { code: .Internal, message: "boom", .. }))?
+}
+
+test "a hook failure replaces queued OK trailers after a committed message" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+        run_service_case(.Failure, ServerConfig {})?
+    }
+}
+
+priv fn service_client(port: u16, move config: http.H2Config) -> http.H2Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { http.FetchError, http.BadUrl } {
+    let url = http.parse_url("http://127.0.0.1:$port/")?
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    http.H2Socket.connect(url, policy, tls.TrustStore.new(), config, http.read_deadline(std.sys.Clock.now(), 2_000))?
+}
+
+priv fn exercise_window(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { http.FetchError, http.BadUrl, http.H2Error, Status } {
+    let config = http.H2Config.streaming()
+    config.initial_stream_window = 10
+    let client = service_client(port, move config)?
+    defer client.close()
+    let id = client.open_stream(tt_request_headers(port, "/test/window", .None), true)?
+    let end = http.read_deadline(std.sys.Clock.now(), 2_000)
+    let body = std.bytes.Bytes.new()
+    loop {
+        let .Some(event) = client.next_stream(end)? else { fail Status.internal("early EOF") }
+        match move event {
+            .Headers { .. } => (),
+            .Data { bytes, .. } => {
+                body.push_bytes(bytes)
+                if body.len() == 10 {
+                    // Withhold WINDOW_UPDATE beyond the idle timer. EOF here loses the response.
+                    let wait = http.read_deadline(std.sys.Clock.now(), 200)
+                    loop {
+                        match client.poll_stream(wait)? {
+                            .Progress => continue,
+                            .Timeout => break,
+                            _ => fail Status.internal("unexpected progress without credit"),
+                        }
+                    }
+                    client.release_stream_capacity(id, 10)?
+                }
+            },
+            .Trailers { trailers, .. } => {
+                tt_check(tt_header_value(trailers, "grpc-status") == .Some("0"))?
+                break
+            },
+            _ => fail Status.internal("window response failed"),
+        }
+    }
+    tt_check(tt_decode(.Identity, body.view_of())? == b"flow control")?
+}
+
+test "idle timeout leaves a half-closed request alive while its response waits for credit" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+        run_service_case(.Window, ServerConfig { idle_timeout_ms: 80 })?
+    }
+}
+
+priv layer DeadlineApp: App needs { std.sys.Clock.TestControl } {
+    fn start(mut _call: ServerCall) fails { Status } { () }
+    fn message(mut _call: ServerCall, _payload: Vec<u8>) fails { Status } { () }
+    fn half_close(mut call: ServerCall) fails { Status } {
+        if call.path_eq("/test/third") { call.finish(Status.ok()) }
+    }
+    fn cancel(mut call: ServerCall, cause: CancelCause) {
+        if call.id() == 1 && cause is .DeadlineExceeded { std.sys.Clock.Test.advance(std.time.millis(2)) }
+    }
+}
+
+test "cancel crossing a sibling deadline expires both calls without losing the connection" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test,
+        std.sys.Random.Live, DeadlineApp } {
+        std.sys.Clock.Test.reset()
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = service_client(port, http.H2Config.streaming())?
+        defer client.close()
+        let peer = http.H2Socket.accept(std.sys.Net.accept(listener)?, http.H2Config.streaming())?
+        let server = ServiceConnection.new(move peer)
+        defer server.close()
+        let end = http.read_deadline(std.sys.Clock.now(), 2_000)
+        for timeout in ["10m", "11m"] {
+            let headers = tt_request_headers(port, "/test/wait", .None)
+            headers.push(http.H2Field.new("grpc-timeout", timeout))
+            let _ = client.open_stream(move headers, true)?
+        }
+        client.flush(end)?
+        while server.streams.calls.len() < 2 && !server.is_closed() { server.poll(end) }
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        let _ = client.open_stream(tt_request_headers(port, "/test/third", .None), true)?
+        client.flush(end)?
+        server.poll(end)
+        assert !server.is_closed() && server.streams.calls.is_empty()
+        server.wire.socket.flush(end)?
+        for id in [1u32, 3, 5] {
+            let .Some(.Headers { stream, headers, end_stream }) = client.next_stream(end)? else { assert false; return }
+            assert stream == id && end_stream
+            assert tt_header_value(headers, "grpc-status") == .Some(if id == 5 { "0" } else { "4" })
+        }
+    }
+}
+
+test "a terminal response error flushes GOAWAY before service disconnect" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.MemFs, FileApp } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = service_client(port, http.H2Config.streaming())?
+        defer client.close()
+        let config = http.H2Config.streaming()
+        config.max_resets = 0
+        let server = ServiceConnection.new(http.H2Socket.accept(std.sys.Net.accept(listener)?, config)?)
+        defer server.close()
+        let headers = tt_request_headers(port, "/test/zero", .None)
+        headers.push(http.H2Field.new("expect", "100-continue"))
+        let _ = client.open_stream(move headers, false)?
+        let end = http.read_deadline(std.sys.Clock.now(), 2_000)
+        client.flush(end)?
+        while !server.is_closed() && std.sys.Clock.now() < end { server.poll(end) }
+        assert server.is_closed()
+        loop {
+            let .Some(event) = client.next_stream(end)? else { assert false; return }
+            if event is .GoAway { code, .. } {
+                assert code == http.H2Code.EnhanceYourCalm.to_u32()
+                break
+            }
+        }
+    }
+}
+
+test "routed cancellation strips framed DATA but preserves sibling frames and reset" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips().with_authority("service.test")?
+        let ch = Channel.open(move config)?
+        defer ch.close()
+        let peer = http.H2Socket.accept(std.sys.Net.accept(listener)?, http.H2Config.streaming())?
+        defer peer.close()
+        let (_, first) = ch.bidi_stream("/test/cancel", CallOptions.default())?
+        let (_, other) = ch.bidi_stream("/test/live", CallOptions.default())?
+        ch.socket.send_data(first.stream_id(), b"secret", false)?
+        ch.socket.send_data(other.stream_id(), b"kept", false)?
+        assert ch.socket.send_credit(other.stream_id()) == 65_525
+        ch.cancel(first)
+        let end = http.read_deadline(std.sys.Clock.now(), 2_000)
+        for _ in 0..2u64 { assert peer.next_stream(end)? is .Some(.Headers) }
+        let .Some(.Data { stream, bytes, .. }) = peer.next_stream(end)? else { assert false; return }
+        assert stream == other.stream_id() && std.bytes.eq(bytes, b"kept")
+        assert peer.next_stream(end)? is .Some(.Reset { stream: 1, code: 8 })
+        ch.release(first)
+        ch.release(other)
+    }
+}
+
+test "routed dial uses scheme ports and shares a positive remaining budget" {
+    let url = http.Url { scheme: .Http, host: "127.0.0.1", port: 0, target: "/" }
+    assert routed_port(url) == 80
+    url.scheme = .Https
+    assert routed_port(url) == 443
+    url.port = 8443
+    assert routed_port(url) == 8443
+    assert routed_budget(100, 3) == 33 && routed_budget(1, 4) == 1
+    assert routed_budget(std.u64.MAX, 1) == std.u64.MAX
+}
+
+test "a cancelled scope stops an authority override dial" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks } {
+        let url = http.Url { scheme: .Http, host: "127.0.0.1", port: 0, target: "/" }
+        let config = ChannelConfig.cleartext_url(move url)?.with_private_ips().with_authority("service.test")?
+        scope {
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            match (try Channel.open(move config)) {
+                .Ok(ch) => { ch.close(); assert false },
+                .Err(status) => assert status.code is .Cancelled,
+            }
+        }
+    }
+}
+
+test "a routed receive error flushes GOAWAY to the peer" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips().with_authority("service.test")?
+        let ch = Channel.open(move config)?
+        defer ch.close()
+        let peer = http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+        defer peer.close()
+        let end = http.read_deadline(std.sys.Clock.now(), 2_000)
+        // SETTINGS is a connection frame, never a stream frame.
+        peer.write_all(b"\x00\x00\x00\x04\x00\x00\x00\x00\x01", end)?
+        loop {
+            match (try channel_poll_socket(mut ch, end)) {
+                .Ok(.Progress) => continue,
+                .Err(status) => { assert status.code is .Internal; break },
+                _ => { assert false; return },
+            }
+        }
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        let conn = http.H2Conn.open(.Server, http.H2Config.streaming(), mut output)
+        let at: u64 = 0
+        loop {
+            if at == input.len() { assert peer.read(mut input, 4096, end)? > 0 }
+            if conn.receive_stream(input.view_of(), mut at, mut output)? is .Some(.GoAway { code, .. }) {
+                assert code == http.H2Code.Protocol.to_u32()
+                break
+            }
+        }
     }
 }

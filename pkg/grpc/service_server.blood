@@ -199,7 +199,19 @@ priv fn service_hook<S: ServerResponseSink + ServiceFlow + ?Discard>(
                 .Message(payload) => App.message(mut call, payload)?,
                 .HalfClose => App.half_close(mut call)?,
             }
-        } catch { status => call.finish(status) }
+        } catch {
+            status => {
+                // finish is idempotent. Only a trailer still in this batch can be replaced.
+                let n = call.actions.len()
+                if call.outgoing_closed && n > 0 && call.actions[n - 1] is .Trailers {
+                    if call.actions.try_pop() is .Some(.Trailers { metadata, .. }) {
+                        call.actions.push(.Trailers { status, metadata })
+                    }
+                } else {
+                    call.finish(status)
+                }
+            },
+        }
         if deadline is .Some(at) && std.sys.Clock.now() >= at { service_expire(mut call) }
         if starting && call.is_request_open() && !call.is_closed() {
             try { sink.accept_body(call.id())? } catch {
@@ -316,23 +328,41 @@ priv fn ServiceConnection.step(mut c: ServiceConnection, until: u64) -> http.H2P
     }
 }
 
-/// Advance at most one socket event, waiting no later than the first active deadline.
+/// Advance one socket event. Allow a minimum 1 ms I/O budget to flush pending responses.
 pub fn ServiceConnection.poll(mut c: ServiceConnection, wait_until: u64)
     needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if c.is_closed() { return }
     let now = std.sys.Clock.now()
     let next = c.streams.sweep(mut c.wire, now)
-    let until = std.num.min(next, if wait_until > now { wait_until } else { now.saturating_add(1_000_000) })
+    // App.cancel may run past another deadline. Never use a pre-hook time for the flush.
+    now = std.sys.Clock.now()
+    while !c.wire.failed && next != std.u64.MAX && next <= now {
+        next = c.streams.sweep(mut c.wire, now)
+        now = std.sys.Clock.now()
+    }
     if !c.wire.failed {
+        let floor = now.saturating_add(1_000_000)
+        let until = std.num.max(floor, std.num.min(next, wait_until))
         let result = c.step(until) ?? http.H2Poll.Eof
         match move result {
             .Event(event) => c.streams.event(mut c.wire, move event),
-            .Eof => c.wire.failed = true,
+            .Eof => {
+                // Receive faults already flushed. Never retry a partial transport write.
+                c.wire.failed = true
+                c.streams.disconnect()
+                return
+            },
             .Timeout | .Progress => (),
         }
+        let _ = c.streams.sweep(mut c.wire, std.sys.Clock.now())
     }
-    let _ = c.streams.sweep(mut c.wire, std.sys.Clock.now())
-    if c.wire.failed { c.streams.disconnect() }
+    if c.wire.failed {
+        // A terminal response error can still have a GOAWAY in the socket buffer.
+        let at = std.sys.Clock.now()
+        let end = std.num.min(wait_until, at.saturating_add(RC_CLOSE_DRAIN_NS))
+        c.wire.socket.flush(std.num.max(end, at.saturating_add(1_000_000))) ?? ()
+        c.streams.disconnect()
+    }
 }
 
 /// Notify any remaining calls before releasing the socket.
@@ -354,7 +384,7 @@ pub struct ServerConfig {
     pub max_connections: u64 = 1024,
     /// Absolute TLS handshake budget from accept. Ignored for cleartext.
     pub handshake_timeout_ms: u64 = 10_000,
-    /// Close connections with no live calls after this much inactivity. Zero disables it.
+    /// Idle means no live calls, active HTTP/2 streams or queued output. Zero disables timeout.
     pub idle_timeout_ms: u64 = 0,
     /// Upper bound on waits between scope cancellation checks, clamped to at least 1 ms.
     pub poll_slice_ms: u64 = 50,
@@ -675,11 +705,15 @@ priv fn ServiceSlot.receive(mut s: ServiceSlot, handle: ServerHandle) needs { Ap
     rc_compact_input(mut s.input, mut s.in_at, false)
 }
 
+priv fn ServiceSlot.idle(s: ServiceSlot) -> bool {
+    s.streams.calls.is_empty() && s.wire.conn.active() == 0 && s.queued() == 0
+}
+
 priv fn ServiceSlot.next(s: ServiceSlot, idle_ns: u64) -> u64 {
     if s.transport is .Handshaking { deadline_ns, .. } { return deadline_ns }
     if s.wire.failed { return s.close_at }
     let next = std.num.min(s.stall_at, s.next_call)
-    if idle_ns > 0 && s.streams.calls.is_empty() {
+    if idle_ns > 0 && s.idle() {
         next = std.num.min(next, s.last_io.saturating_add(idle_ns))
     }
     if !s.read_paused && (s.in_at < s.input.len() || s.buffered()) { return 0 }
@@ -711,7 +745,7 @@ priv fn ServiceSlot.advance(
         }
     }
     if !s.flush() { return false }
-    if !s.wire.failed && idle_ns > 0 && s.streams.calls.is_empty()
+    if !s.wire.failed && idle_ns > 0 && s.idle()
         && std.sys.Clock.now() >= s.last_io.saturating_add(idle_ns) { return false }
     let queued = s.queued()
     let write = queued > 0

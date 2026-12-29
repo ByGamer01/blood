@@ -13,6 +13,14 @@ priv struct RoutedSocket {
     open: std.Set<u32> = std.Set.new(),
 }
 
+priv fn routed_port(url: http.Url) -> u16 {
+    if url.port == 0 { http.default_port(url.scheme) } else { url.port }
+}
+
+priv fn routed_budget(remaining: u64, count: u64) -> u64 {
+    std.num.max(1u64, remaining / count)
+}
+
 priv fn routed_connect(config: ChannelConfig, deadline: u64) -> std.os.Fd
     needs { http.HostLookup, std.sys.Net, std.sys.Clock } fails { http.FetchError } {
     let host = config.url.host.clone()
@@ -25,19 +33,29 @@ priv fn routed_connect(config: ChannelConfig, deadline: u64) -> std.os.Fd
             fail http.FetchError.PrivateAddress { host, addr: address.clone() }
         }
     }
-    for address in addresses {
+    let port = routed_port(config.url)
+    for i in 0..addresses.len() {
+        let address = addresses[i]
         if std.tasks.scope_cancelled() { fail http.FetchError.Cancelled {} }
         let remaining = deadline.saturating_sub(std.sys.Clock.now())
         if remaining == 0 { fail http.FetchError.Timeout {} }
+        let budget = routed_budget(remaining, addresses.len() - i)
         let timeout = std.os.Timespec {
-            sec: (remaining / 1_000_000_000).to_i64(), nsec: (remaining % 1_000_000_000).to_i64(),
+            sec: (budget / 1_000_000_000).to_i64(), nsec: (budget % 1_000_000_000).to_i64(),
         }
-        let addr = std.sys.SocketAddr.parse_ip(address, config.url.port)
+        let addr = std.sys.SocketAddr.parse_ip(address, port)
             ?? fail http.FetchError.BadAddress { addr: address.clone() }
         match (try std.sys.Net.connect(addr, .Some(timeout))) {
-            .Ok(fd) => return fd,
+            .Ok(fd) => {
+                if std.tasks.scope_cancelled() {
+                    std.sys.Net.close_quiet(move fd)
+                    fail http.FetchError.Cancelled {}
+                }
+                return fd
+            },
             .Err(err) => {
-                if err.kind is .TimedOut { fail http.FetchError.Timeout {} }
+                if std.tasks.scope_cancelled() { fail http.FetchError.Cancelled {} }
+                if std.sys.Clock.now() >= deadline { fail http.FetchError.Timeout {} }
                 last = .Some(move err)
             },
         }
@@ -84,7 +102,12 @@ priv fn routed_transport(config: ChannelConfig, move identity: Option<tls.Client
         let _ = tls.ServerName.parse(config.url.host) ?? fail http.FetchError.BadUrl { url: config.url.host.clone() }
         if !config.policy.allow_http { fail http.FetchError.Insecure { url: config.url.host.clone() } }
         let fd = routed_connect(config, deadline)?
-        return try { http.Socket.from_fd(move fd)? } catch { err => fail routed_error(move err) }
+        let socket = http.Socket.from_fd(move fd) catch { err => fail routed_error(move err) }
+        if std.tasks.scope_cancelled() {
+            socket.close_before(0)
+            fail http.FetchError.Cancelled {}
+        }
+        return socket
     }
     let client = tls.Client.from_config(channel_tls_config(config, move identity)?)
     defer client.close()
@@ -151,7 +174,17 @@ priv fn RoutedSocket.poll_stream(mut socket: RoutedSocket, deadline: u64) -> htt
         socket.output.truncate_zeroize(0)
         socket.at = 0
     }
-    match socket.conn.receive_stream(socket.input.view_of(), mut socket.at, mut socket.output)? {
+    let event = socket.conn.receive_stream(socket.input.view_of(), mut socket.at, mut socket.output) catch {
+        err => {
+            let now = std.sys.Clock.now()
+            let end = std.num.min(deadline, now.saturating_add(RC_CLOSE_DRAIN_NS))
+            let until = std.num.max(end, now.saturating_add(1_000_000))
+            if err.stream == 0 { socket.flush(until) ?? () }
+            else { socket.flush(until)? }
+            fail err
+        },
+    }
+    match move event {
         .Some(event) => {
             match event {
                 .Headers { stream, end_stream, .. } | .Data { stream, end_stream, .. } => {
@@ -164,6 +197,30 @@ priv fn RoutedSocket.poll_stream(mut socket: RoutedSocket, deadline: u64) -> htt
         },
         .None => .Progress,
     }
+}
+
+// Only http.H2Socket can also refund the connection window for discarded DATA.
+priv fn RoutedSocket.drop_data(mut s: RoutedSocket, id: u32) {
+    let total = s.output.len()
+    if total == 0 { return }
+    let at: u64 = if std.bytes.starts_with(s.output.view_of(), b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") { 24 } else { 0 }
+    let kept = std.bytes.Bytes.with_capacity(total)
+    let start: u64 = 0
+    while at + 9 <= total {
+        let len = std.bytes.load_u32_be(s.output.view_of(), at) >> 8
+        let end = at + 9 + len.to_u64()
+        if end > total { break }
+        let stream = std.bytes.load_u32_be(s.output.view_of(), at + 5) & 0x7fff_ffff
+        if s.output.byte(at + 3) == 0 && stream == id {
+            kept.push_bytes(s.output.view_range(start, at))
+            start = end
+        }
+        at = end
+    }
+    if start == 0 { return }
+    kept.push_bytes(s.output.view_range(start, total))
+    s.output.zeroize()
+    s.output = kept
 }
 
 priv trait ChannelIO {
@@ -192,6 +249,7 @@ impl ChannelIO for ChannelWire {
             .Origin(s) => { s.drop_queued_data(id); s.reset(id, code); .Origin(move s) },
             .Routed(s) => {
                 let _ = s.open.remove(id)
+                s.drop_data(id)
                 s.conn.reset(id, code, mut s.output)
                 .Routed(move s)
             },
