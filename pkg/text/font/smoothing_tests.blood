@@ -944,6 +944,13 @@ test "fills collapsed counter arms and necks while keeping surviving lobes open"
     assert pixel_at(smooth_out.view_of(), p_ds, 6, -2) < 100
 }
 
+@derive(Copy)
+priv enum ZoneCmap {
+    Unmapped,
+    XAndH,
+    XHAndO,
+}
+
 priv fn make_zone_font(
     upem: u16,
     os2_xh: i16,
@@ -951,7 +958,7 @@ priv fn make_zone_font(
     x_ym: i16,
     o_ym: i16,
     h_ym: i16,
-    include_o: bool,
+    cmap: ZoneCmap,
 ) -> Vec<u8> {
     let glyphs: Vec<Vec<u8>> = []
     // gid 0: .notdef (empty)
@@ -966,10 +973,10 @@ priv fn make_zone_font(
     glyphs.push(rect_glyph(0, -250, 500, x_ym))
     let ng = glyphs.len().to_u16()
     let (glyf, loca) = build_glyf_loca(glyphs, .Long)
-    let cmap_sub = if include_o {
-        make_fmt0_sub([0x48, 0x78, 0x6F], [1, 2, 3])
-    } else {
-        make_fmt0_sub([0x48, 0x78], [1, 2])
+    let cmap_sub = match cmap {
+        .Unmapped => make_fmt0_sub([], []),
+        .XAndH => make_fmt0_sub([0x48, 0x78], [1, 2]),
+        .XHAndO => make_fmt0_sub([0x48, 0x78, 0x6F], [1, 2, 3]),
     }
     let os2 = make_os2(4, 0)
     os2.put_u16_be(86, os2_xh.to_u16())
@@ -1114,10 +1121,11 @@ test "applies exact box-bevel corners, baseline anchor, concave trim, and cap-ra
 }
 
 test "aligns vertical zones only at integer ppem <= 18 in Smoothed with zero warm allocs" {
-    // upem = 1000, OS/2 x_height = 520, cap_height = 700, no 'o'.
-    // At 12 ppem: xh_raw = 6.24 -> xh_snap = ceil(6.24 - 3/32) = 7.0;
-    // ch_raw = 8.4, gap = 2.16 (within 1/3 of 2.0) -> ch_snap = 9.0.
-    let raw = make_zone_font(1000, 520, 700, 520, 540, 700, false)
+    // upem = 1000, 'x' = 530, 'H' = 700, no 'o'.
+    // At 12 ppem: lo_raw = 6.36, ch_raw = 8.4, cap_pull = 0.15 * (8.0 - 8.4) = -0.06,
+    // xh_snap = floor(6.36 * 1.035 - 0.06 + 0.5) = 7.0; gap = 2.04, target = ceil(8.4) = 9.0,
+    // |(9 - 7) - 2.04| + r12 = 0.1102 <= 0.20 * 2.04 = 0.408 -> ch_snap = 9.0.
+    let raw = make_zone_font(1000, 530, 700, 530, 540, 700, .XAndH)
     let face = Face.from_bytes(raw.view_of())?
     let metrics = face.metrics()
     let r12 = stem_darkening_radius(12.0, 0.0).to_f64()
@@ -1133,6 +1141,15 @@ test "aligns vertical zones only at integer ppem <= 18 in Smoothed with zero war
     assert compute_zones(face, metrics, 12.5, 2.0 * r12).len == 0
     assert compute_zones(face, metrics, 12.001, 2.0 * r12).len == 0
 
+    // Downward lowercase snap (520/700 at 12 ppem): lo_raw = 6.24 -> xh_snap = 6.0 < lo_raw,
+    // so cap target uses floor(8.4 + 0.5) = 8.0 and snaps (|2.0 - 2.16| + r12 <= 0.432).
+    let dn_raw = make_zone_font(1000, 520, 700, 520, 540, 700, .XAndH)
+    let dn_face = Face.from_bytes(dn_raw.view_of())?
+    let z_dn = compute_zones(dn_face, dn_face.metrics(), 12.0, 2.0 * r12)
+    assert z_dn.len == 3
+    assert z_dn.anchors[0].dst == -8.0
+    assert z_dn.anchors[1].dst == -6.0
+
     // units_per_em == 0, non-finite y, and out-of-range mapped y are guarded cleanly.
     let bad_metrics = Face.Metrics {
         units_per_em: 0,
@@ -1140,7 +1157,7 @@ test "aligns vertical zones only at integer ppem <= 18 in Smoothed with zero war
         descent: -200,
         line_gap: 0,
         cap_height: 700,
-        x_height: 520,
+        x_height: 530,
         underline_offset: 0,
         underline_thickness: 0,
         strikeout_offset: 0,
@@ -1158,7 +1175,7 @@ test "aligns vertical zones only at integer ppem <= 18 in Smoothed with zero war
     assert eval_y_map(z12, 1.25) == 1.25
 
     // Rasterized 'x' (gid 2) snaps cleanly to full row y = -7 (255) in .Smoothed at 12 ppem,
-    // while .Crisp stays unhinted (top at -6.24 -> partial coverage in row -7).
+    // while .Crisp stays unhinted (top at -6.36 -> partial coverage in row -7).
     let rasterizer = Rasterizer.new()
     let out: Vec<u8> = []
     let px_s = rasterizer.rasterize_into(
@@ -1174,7 +1191,7 @@ test "aligns vertical zones only at integer ppem <= 18 in Smoothed with zero war
     assert px_c.top == -7 && px_c.height == 7
     assert pixel_at(out.view_of(), px_c, 3, -7) < 100
 
-    // Descender glyph (gid 4, y in [-250, 520] -> bottom at +3.0 px) keeps bottom row at +3.
+    // Descender glyph (gid 4, y in [-250, 530] -> bottom at +3.0 px) keeps bottom row at +3.
     let pd_s = rasterizer.rasterize_into(
         face, GlyphId.from_u16(4),
         Rasterizer.Options { pixels_per_em: 12.0, mode: .Smoothed }, mut out,
@@ -1192,25 +1209,78 @@ test "aligns vertical zones only at integer ppem <= 18 in Smoothed with zero war
     )?
     assert p_warm == px_s
 
-    // OS/2 x_height/cap_height == 0 falls back to 'x' and 'H' glyph bounds.
-    let fb_raw = make_zone_font(1000, 0, 0, 520, 540, 700, false)
+    // 'x' and 'H' glyph bounds take precedence over conflicting (or zero) OS/2 heights.
+    let prec_raw = make_zone_font(1000, 400, 900, 530, 540, 700, .XAndH)
+    let prec_face = Face.from_bytes(prec_raw.view_of())?
+    let z_prec = compute_zones(prec_face, prec_face.metrics(), 12.0, 2.0 * r12)
+    assert z_prec.len == 3
+    assert z_prec.anchors[0].src == z12.anchors[0].src
+        && z_prec.anchors[0].dst == z12.anchors[0].dst
+    assert z_prec.anchors[1].src == z12.anchors[1].src
+        && z_prec.anchors[1].dst == z12.anchors[1].dst
+
+    let zero_os2_raw = make_zone_font(1000, 0, 0, 530, 540, 700, .XAndH)
+    let zero_os2_face = Face.from_bytes(zero_os2_raw.view_of())?
+    let z_zero = compute_zones(zero_os2_face, zero_os2_face.metrics(), 12.0, 2.0 * r12)
+    assert z_zero.len == 3
+    assert z_zero.anchors[0].src == z12.anchors[0].src
+        && z_zero.anchors[0].dst == z12.anchors[0].dst
+    assert z_zero.anchors[1].src == z12.anchors[1].src
+        && z_zero.anchors[1].dst == z12.anchors[1].dst
+
+    // Unmapped 'o', 'x', and 'H' fall back to OS/2 x_height and cap_height.
+    let fb_raw = make_zone_font(1000, 530, 700, 300, 310, 900, .Unmapped)
     let fb_face = Face.from_bytes(fb_raw.view_of())?
     let z_fb = compute_zones(fb_face, fb_face.metrics(), 12.0, 2.0 * r12)
     assert z_fb.len == 3
     assert z_fb.anchors[0].src == z12.anchors[0].src && z_fb.anchors[0].dst == z12.anchors[0].dst
     assert z_fb.anchors[1].src == z12.anchors[1].src && z_fb.anchors[1].dst == z12.anchors[1].dst
 
-    // 'o' y_max strictly between x_height and cap_height anchors the lowercase source top.
-    let o_raw = make_zone_font(1000, 520, 700, 520, 540, 700, true)
+    // Positive 'o' y_max below cap_height anchors the lowercase top (both above and below 'x').
+    let o_raw = make_zone_font(1000, 530, 700, 530, 540, 700, .XHAndO)
     let o_face = Face.from_bytes(o_raw.view_of())?
     let z_o = compute_zones(o_face, o_face.metrics(), 12.0, 2.0 * r12)
     assert z_o.len == 3
     assert std.f64.abs(z_o.anchors[1].src - (-(540.0 * 12.0 / 1000.0 + 2.0 * r12))) < 1.0e-12
     assert z_o.anchors[1].dst == -7.0
 
-    // 'o' y_max >= cap_height is ignored in favor of x_height.
-    let tall_o_raw = make_zone_font(1000, 520, 700, 520, 720, 700, true)
+    let low_o_raw = make_zone_font(1000, 530, 700, 530, 500, 700, .XHAndO)
+    let low_o_face = Face.from_bytes(low_o_raw.view_of())?
+    let z_low_o = compute_zones(low_o_face, low_o_face.metrics(), 12.0, 2.0 * r12)
+    assert z_low_o.len == 3
+    assert std.f64.abs(z_low_o.anchors[1].src - (-(500.0 * 12.0 / 1000.0 + 2.0 * r12))) < 1.0e-12
+    assert z_low_o.anchors[1].dst == -6.0
+
+    // 'o' y_max >= cap_height is ignored in favor of 'x'.
+    let tall_o_raw = make_zone_font(1000, 530, 700, 530, 720, 700, .XHAndO)
     let tall_o_face = Face.from_bytes(tall_o_raw.view_of())?
     let z_tall = compute_zones(tall_o_face, tall_o_face.metrics(), 12.0, 2.0 * r12)
     assert z_tall.anchors[1].src == z12.anchors[1].src
+
+    // Cap-height snaps when |(target - xh_snap) - gap| + ry <= 0.20 * gap and unsnaps to
+    // max(ch_src, xh_snap + 0.5) when a larger ry pushes it past the 0.20 * gap budget.
+    // 530/725 at 12 ppem: gap = 2.34 (budget 0.468), xh_snap = 7, target = 9, |2 - 2.34| = 0.34.
+    let gap_raw = make_zone_font(1000, 530, 725, 530, 540, 725, .XAndH)
+    let gap_face = Face.from_bytes(gap_raw.view_of())?
+    let z_snap = compute_zones(gap_face, gap_face.metrics(), 12.0, 2.0 * r12)
+    assert z_snap.len == 3
+    assert z_snap.anchors[1].dst == -7.0
+    assert z_snap.anchors[0].dst == -9.0
+    let r12_hi = stem_darkening_radius(12.0, 1.0).to_f64()
+    let z_unsnap = compute_zones(gap_face, gap_face.metrics(), 12.0, 2.0 * r12_hi)
+    assert z_unsnap.len == 3
+    assert z_unsnap.anchors[1].dst == -7.0
+    assert std.f64.abs(z_unsnap.anchors[0].dst - (-(725.0 * 12.0 / 1000.0 + 2.0 * r12_hi)))
+        < 1.0e-12
+
+    // Pathological cap_height >> units_per_em clamps the biased cap residual to [-1.0, 1.0]
+    // so cap_pull stays bounded at 0.15 instead of pulling xh_snap from 9.0 to 37.0.
+    let patho_raw = make_zone_font(16, 8, 32767, 8, 8, 32767, .XAndH)
+    let patho_face = Face.from_bytes(patho_raw.view_of())?
+    let z_patho = compute_zones(patho_face, patho_face.metrics(), 18.0, 0.0)
+    assert z_patho.len == 3
+    assert z_patho.anchors[1].dst == -9.0
+    assert z_patho.anchors[0].dst == -36863.0
+    assert z_patho.anchors[0].src < z_patho.anchors[1].src && z_patho.anchors[1].src < 0.0
+    assert z_patho.anchors[0].dst < z_patho.anchors[1].dst && z_patho.anchors[1].dst < 0.0
 }

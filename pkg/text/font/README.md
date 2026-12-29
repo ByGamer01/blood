@@ -143,12 +143,16 @@ if text.font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
   accumulator integrates signed winding, overlapping `|winding| >= 2` ribbons inside a partially
   covered pixel can slightly over-darken that pixel toward `255`. At strictly integer sizes of
   `18` ppem and below, `.Smoothed` then applies a stack-allocated (zero-allocation), strictly
-  monotone piecewise-linear Y-down zone map with up to 3 anchors (cap-height, x-height, baseline),
-  falling back to `'x'` and `'H'` glyph `y_max` when `OS/2` heights are zero, anchoring the
-  lowercase source top at `'o'` `y_max` when strictly between x-height and cap-height, snapping
-  x-height (`>= 3` px) to `ceil(xh_raw - 3/32)`, snapping cap-height (`>= 4` px) when its rounded
-  gap above the lowercase top is within `1/3` px in the same direction (otherwise pinning at
-  `max(ch_src, xh_snap + 0.5)`), and leaving X coordinates and descenders (`y > 0`) untouched.
+  monotone piecewise-linear Y-down zone map with up to 3 anchors (cap-height, lowercase top,
+  baseline), preferring `'H'` and `'x'` glyph `y_max` with fallback to `OS/2` `cap_height` and
+  `x_height`, and preferring `'o'` `y_max` for the lowercase top whenever positive and below
+  cap-height. It snaps the lowercase top (`lo_raw >= 3` px) to
+  `floor(lo_raw * 1.035 + cap_pull + 0.5)` where `cap_pull` is
+  `0.15 * clamp(floor(ch_raw * 1.005 + 0.5) - ch_raw, -1.0, 1.0)` when cap-height is active, snaps
+  cap-height (`ch_raw >= 4` px) to `floor(ch_raw + 0.5)` alone or, when paired with a lowercase
+  anchor, to `target` (`ceil(ch_raw)` if `xh_snap >= lo_raw`, else `floor(ch_raw + 0.5)`) when
+  `target >= xh_snap + 1` and `|(target - xh_snap) - gap| + r <= 0.20 * gap` (otherwise pinning at
+  `max(ch_src, xh_snap + 0.5)`), and leaves X coordinates and descenders (`y > 0`) untouched.
 - **Subpixel bins:** `subpixel_bin_count` selects `4` bins below `20` ppem, `2` below `40` ppem,
   and `1` at `40` ppem or above (or for non-finite/`<= 0` sizes). `quantize_subpixel_x` rounds in
   `f64` (ties toward `+infinity`, carrying `bin == bins` into `pixel_x + 1`) to `(pixel_x, phase)`

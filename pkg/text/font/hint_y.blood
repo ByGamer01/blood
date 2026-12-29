@@ -1,16 +1,20 @@
 /// Clean-room vertical zone alignment for small integer pixel sizes (18 ppem and below).
 ///
-/// Aligns baseline, x-height (using the lowercase 'o' top when strictly between x-height and
-/// cap-height), and cap-height with a strictly monotone piecewise-linear Y-down map stored on the
-/// stack (at most 3 anchors, zero heap allocations). Never modifies X coordinates or descenders
-/// below the baseline.
+/// Aligns baseline, lowercase top (preferring 'o' glyph bounds when positive and below cap-height,
+/// then 'x' glyph bounds, then `OS/2` x-height), and cap-height (preferring 'H' glyph bounds, then
+/// `OS/2` cap-height) with a strictly monotone piecewise-linear Y-down map stored on the stack (at
+/// most 3 anchors, zero heap allocations). Never modifies X coordinates or descenders below the
+/// baseline.
 namespace text.font
 
 priv const HINT_MAX_PPEM: f64 = 19.0
 priv const HINT_MIN_X_HEIGHT_PX: f64 = 3.0
 priv const HINT_MIN_CAP_HEIGHT_PX: f64 = 4.0
-priv const HINT_XH_DEADBAND: f64 = 3.0 / 32.0
-priv const HINT_CAP_GAP_TOL: f64 = 1.0 / 3.0
+priv const HINT_LO_SCALE: f64 = 1.035
+priv const HINT_CAP_PULL: f64 = 0.15
+priv const HINT_CAP_BIAS: f64 = 1.005
+priv const HINT_CAP_RESIDUAL_LIMIT: f64 = 1.0
+priv const HINT_CAP_GAP_TOL: f64 = 0.20
 priv const HINT_MIN_CAP_GAP: f64 = 0.5
 priv const HINT_SRC_EPS: f64 = 1.0e-4
 priv const HINT_ZERO_SNAP_EPS: f64 = 1.0e-12
@@ -71,32 +75,41 @@ priv fn compute_zones(
         return empty_y_zones()
     }
     let upem = metrics.units_per_em.to_f64()
-    let xh_fu = if metrics.x_height > 0 {
-        metrics.x_height
-    } else {
-        glyph_y_max(face, HINT_SCALAR_X)
-    }
-    let ch_fu = if metrics.cap_height > 0 {
-        metrics.cap_height
-    } else {
-        glyph_y_max(face, HINT_SCALAR_H)
-    }
+    let h_ym = glyph_y_max(face, HINT_SCALAR_H)
+    let ch_fu = if h_ym > 0 { h_ym } else { metrics.cap_height }
+    let x_ym = glyph_y_max(face, HINT_SCALAR_X)
+    let xh_fu = if x_ym > 0 { x_ym } else { metrics.x_height }
     let o_ym = glyph_y_max(face, HINT_SCALAR_O)
-    let lo_fu = if o_ym > xh_fu && (ch_fu <= 0 || o_ym < ch_fu) { o_ym } else { xh_fu }
+    let lo_fu = if o_ym > 0 && (ch_fu <= 0 || o_ym < ch_fu) { o_ym } else { xh_fu }
 
-    let xh_raw = if xh_fu > 0 { xh_fu.to_f64() * ppem / upem } else { 0.0 }
     let lo_raw = if lo_fu > 0 { lo_fu.to_f64() * ppem / upem } else { 0.0 }
-    let has_xh = xh_fu > 0 && xh_raw >= HINT_MIN_X_HEIGHT_PX
-    let xh_snap = if has_xh { std.f64.ceil(xh_raw - HINT_XH_DEADBAND) } else { 0.0 }
-    let xh_src = if has_xh { lo_raw + top_extra_y } else { 0.0 }
-
     let ch_raw = if ch_fu > 0 { ch_fu.to_f64() * ppem / upem } else { 0.0 }
+    let xh_src = lo_raw + top_extra_y
     let ch_src = ch_raw + top_extra_y
+    let has_xh = lo_fu > 0 && lo_raw >= HINT_MIN_X_HEIGHT_PX
     let has_ch = (!has_xh || (ch_fu > lo_fu && ch_src > xh_src))
         && ch_fu > 0
         && ch_raw >= HINT_MIN_CAP_HEIGHT_PX
     if !has_xh && !has_ch {
         return empty_y_zones()
+    }
+
+    // Clamp the biased cap rounding residual so crafted faces with cap_height >> units_per_em
+    // cannot pull the lowercase anchor away from its own scale (no-op for normal metrics).
+    let cap_pull = if has_ch {
+        let residual = std.f64.clamp(
+            std.f64.floor(ch_raw * HINT_CAP_BIAS + 0.5) - ch_raw,
+            -HINT_CAP_RESIDUAL_LIMIT,
+            HINT_CAP_RESIDUAL_LIMIT,
+        )
+        HINT_CAP_PULL * residual
+    } else {
+        0.0
+    }
+    let xh_snap = if has_xh {
+        std.f64.floor(lo_raw * HINT_LO_SCALE + cap_pull + 0.5)
+    } else {
+        0.0
     }
 
     let zero = YAnchor { src: 0.0, dst: 0.0 }
@@ -107,10 +120,14 @@ priv fn compute_zones(
             std.f64.floor(ch_raw + 0.5)
         } else {
             let gap = ch_raw - lo_raw
-            let rounded_gap = std.f64.max(1.0, std.f64.floor(gap + 0.5))
-            let target = xh_snap + rounded_gap
-            let same_dir = target >= ch_raw || xh_snap < lo_raw
-            if std.f64.abs(gap - rounded_gap) <= HINT_CAP_GAP_TOL && same_dir {
+            let target = if xh_snap >= lo_raw {
+                std.f64.ceil(ch_raw)
+            } else {
+                std.f64.floor(ch_raw + 0.5)
+            }
+            let ry = 0.5 * top_extra_y
+            if target >= xh_snap + 1.0
+                && std.f64.abs((target - xh_snap) - gap) + ry <= HINT_CAP_GAP_TOL * gap {
                 target
             } else {
                 std.f64.max(ch_src, xh_snap + HINT_MIN_CAP_GAP)
