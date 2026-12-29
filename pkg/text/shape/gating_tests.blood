@@ -69,7 +69,9 @@ test "falls back to legacy kern when GPOS lacks a kern feature" {
         plain_request(face_id, av, no_coordinates, no_features),
         mut out,
     )?
-    assert out.glyphs[0].x_advance == 400
+    assert out.glyphs[0].x_advance == 500
+    assert out.glyphs[1].x_offset == -100
+    assert out.glyphs[1].x_advance == 500
     assert out.glyphs[0].flags.is_empty()
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
 
@@ -103,7 +105,9 @@ test "falls back to legacy kern when GPOS lacks a kern feature" {
         plain_request(face_id, av, no_coordinates, no_features),
         mut out,
     )?
-    assert out.glyphs[0].x_advance == 400
+    assert out.glyphs[0].x_advance == 500
+    assert out.glyphs[1].x_offset == -100
+    assert out.glyphs[1].x_advance == 500
 
     let a_acute_raw: [u8; 3] = [0x41, 0xCC, 0x81]
     let acute_request = plain_request(face_id, a_acute_raw[0..3], no_coordinates, no_features)
@@ -137,7 +141,9 @@ test "combines required-only GPOS kern with legacy kern fallback" {
     let av: [u8] = "AV"
 
     engine.shape_into(face, plain_request(face_id, av, no_coordinates, no_features), mut out)?
-    assert out.glyphs[0].x_advance == 480
+    assert out.glyphs[0].x_advance == 520
+    assert out.glyphs[1].x_offset == -40
+    assert out.glyphs[1].x_advance == 560
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
     assert matches_general_path(mut engine, face, face_id, av, 0, 2, no_features)?
 
@@ -300,7 +306,9 @@ test "fails closed on legacy kern when GDEF classifies a glyph as a mark" {
     ])
     let face = text.font.Face.from_bytes(bytes.view_of())?
     engine.shape_into(face, plain_request(face_id, av, no_coordinates, no_features), mut out)?
-    assert out.glyphs[0].x_advance == 520
+    assert out.glyphs[0].x_advance == 560
+    assert out.glyphs[1].x_offset == -40
+    assert out.glyphs[1].x_advance == 560
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
     assert ascii_summary(engine.plans[0].ascii) == .ReadyWithKern
 
@@ -336,7 +344,9 @@ test "fails closed on legacy kern when GDEF classifies a glyph as a mark" {
         mut out,
     )?
     assert ascii_summary(engine.plans[0].ascii) == .Ineligible
-    assert out.glyphs[0].x_advance == 520
+    assert out.glyphs[0].x_advance == 560
+    assert out.glyphs[1].x_offset == -40
+    assert out.glyphs[1].x_advance == 560
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
 
     let caret_text: [u8] = "A^V"

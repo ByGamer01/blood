@@ -2,12 +2,12 @@
 ///
 /// Built lazily per cached `Plan` when a printable-ASCII run arrives, producing identical glyph
 /// output and flags to `shape_general_into` whenever both paths succeed. Any condition that could
-/// diverge in output (covered unsupported lookup, ignored `GDEF` glyph class including class-3
-/// marks under legacy `kern`, `value_format_2 != 0`, non-`X_ADVANCE` or Device fields, canceling
-/// non-zero adjustments that still require `UnsafeToBreak`, or `i16` overflow) marks the plan
-/// `Ineligible` so the general path runs unchanged. Because `MAX_SHAPE_WORK` counts actual
-/// general-path probes, a huge printable-ASCII run with many disjoint non-ASCII guards can succeed
-/// on this flat table while hitting `LimitExceeded` on the general path.
+/// diverge in output (covered unsupported lookup, ignored `GDEF` glyph class, any `GDEF` class-3
+/// mark glyph, `value_format_2 != 0`, non-`X_ADVANCE` or Device fields, canceling non-zero `GPOS`
+/// adjustments that still require `UnsafeToBreak`, or `i16` overflow) marks the plan `Ineligible`
+/// so the general path runs unchanged. Because `MAX_SHAPE_WORK` counts actual general-path probes,
+/// a huge printable-ASCII run with many disjoint non-ASCII guards can succeed on this flat table
+/// while hitting `LimitExceeded` on the general path.
 namespace text.shape
 
 priv const ASCII_FIRST: u8 = 0x20
@@ -24,8 +24,10 @@ priv struct AsciiGlyph { priv id: text.font.GlyphId, priv advance: u16 }
 
 priv struct AsciiTable {
     priv glyphs: Vec<AsciiGlyph>,
-    /// Empty when no printable-ASCII pair has a non-zero adjustment; otherwise `95 * 95` entries.
+    /// Empty when no printable-ASCII pair has a non-zero `GPOS` delta; otherwise `95 * 95`.
     priv kern: Vec<i16>,
+    /// Empty when no printable-ASCII pair has a non-zero legacy `kern` delta; otherwise `95 * 95`.
+    priv legacy_kern: Vec<i16>,
 }
 
 priv enum AsciiState { Unbuilt, Ineligible, Ready(AsciiTable) }
@@ -49,8 +51,9 @@ priv fn ascii_glyphs_clear_guards(face: text.font.Face, plan: Plan, glyphs: [Asc
             }
         }
     }
-    // Includes GDEF class-3 marks when legacy `kern` is active with a GDEF GlyphClassDef.
-    let mask = plan.ignored_class_mask
+    // Reject any ignored GDEF class and any GDEF class-3 mark (whose advance is zeroed post-GPOS).
+    let mark_mask = if plan.gdef_class_def is .Some { gdef_class_bit(GDEF_CLASS_MARK) } else { 0 }
+    let mask = plan.ignored_class_mask | mark_mask
     if mask != 0 {
         let .Some(class_def) = plan.gdef_class_def else { return false }
         let .Some(gdef) = face.table_bytes(text.font.Tag.from_u32(TAG_GDEF)) else { return false }
@@ -61,10 +64,9 @@ priv fn ascii_glyphs_clear_guards(face: text.font.Face, plan: Plan, glyphs: [Asc
     true
 }
 
-priv fn ascii_pair_delta(
-    face: text.font.Face,
+priv fn ascii_gpos_pair_delta(
     plan: Plan,
-    gpos_table: Option<[u8]>,
+    gpos: [u8],
     subtables: [PairSubtable],
     left_id: text.font.GlyphId,
     right_id: text.font.GlyphId,
@@ -72,26 +74,17 @@ priv fn ascii_pair_delta(
 ) -> Option<i16> {
     let sum: i32 = 0
     let any_nonzero = false
-    if gpos_table is .Some(gpos) {
-        for lookup in plan.pair_lookups {
-            let probed = try match_pair_lookup(
-                gpos, subtables, lookup, left_id, right_id, mut work_left,
-            )
-            let .Ok(found) = probed else { return .None }
-            if found is .Some(matched) {
-                let delta = matched.first.x_advance
-                if delta != 0 {
-                    any_nonzero = true
-                    sum += delta.to_i32()
-                }
+    for lookup in plan.pair_lookups {
+        let probed = try match_pair_lookup(
+            gpos, subtables, lookup, left_id, right_id, mut work_left,
+        )
+        let .Ok(found) = probed else { return .None }
+        if found is .Some(matched) {
+            let delta = matched.first.x_advance
+            if delta != 0 {
+                any_nonzero = true
+                sum += delta.to_i32()
             }
-        }
-    }
-    if plan.use_legacy_kern {
-        let delta = face.kern_advance(left_id, right_id)
-        if delta != 0 {
-            any_nonzero = true
-            sum += delta.to_i32()
         }
     }
     if !any_nonzero { return .Some(0) }
@@ -99,26 +92,21 @@ priv fn ascii_pair_delta(
     .Some(sum.to_i16())
 }
 
-priv fn build_ascii_kern_matrix(
+priv fn build_ascii_gpos_matrix(
     face: text.font.Face,
     plan: Plan,
     glyphs: [AsciiGlyph],
 ) -> Option<Vec<i16>> {
-    if plan.pair_lookups.is_empty() && !plan.use_legacy_kern { return .Some(Vec.new()) }
-    let gpos_table: Option<[u8]> = if plan.pair_lookups.is_empty() {
-        .None
-    } else {
-        face.table_bytes(text.font.Tag.from_u32(TAG_GPOS))
-    }
-    if !plan.pair_lookups.is_empty() && gpos_table is .None { return .None }
+    if plan.pair_lookups.is_empty() { return .Some(Vec.new()) }
+    let .Some(gpos) = face.table_bytes(text.font.Tag.from_u32(TAG_GPOS)) else { return .None }
     let subtables = plan.pair_subtables.view_of()
     let work_left = MAX_SHAPE_WORK
     let kern: Vec<i16> = Vec.new()
     for left_index in 0..ASCII_COUNT {
         let left_id = glyphs[left_index].id
         for right_index in 0..ASCII_COUNT {
-            let .Some(delta) = ascii_pair_delta(
-                face, plan, gpos_table, subtables, left_id, glyphs[right_index].id, mut work_left,
+            let .Some(delta) = ascii_gpos_pair_delta(
+                plan, gpos, subtables, left_id, glyphs[right_index].id, mut work_left,
             ) else { return .None }
             if delta != 0 {
                 if kern.is_empty() { kern = Vec.filled<i16>(ASCII_PAIR_COUNT, 0) }
@@ -127,6 +115,26 @@ priv fn build_ascii_kern_matrix(
         }
     }
     .Some(move kern)
+}
+
+priv fn build_ascii_legacy_matrix(
+    face: text.font.Face,
+    plan: Plan,
+    glyphs: [AsciiGlyph],
+) -> Vec<i16> {
+    let kern: Vec<i16> = Vec.new()
+    if !plan.use_legacy_kern { return kern }
+    for left_index in 0..ASCII_COUNT {
+        let left_id = glyphs[left_index].id
+        for right_index in 0..ASCII_COUNT {
+            let delta = face.kern_advance(left_id, glyphs[right_index].id)
+            if delta != 0 {
+                if kern.is_empty() { kern = Vec.filled<i16>(ASCII_PAIR_COUNT, 0) }
+                kern[left_index * ASCII_COUNT + right_index] = delta
+            }
+        }
+    }
+    kern
 }
 
 priv fn build_ascii_state(face: text.font.Face, plan: Plan) -> AsciiState {
@@ -146,11 +154,10 @@ priv fn build_ascii_state(face: text.font.Face, plan: Plan) -> AsciiState {
         glyphs.push(AsciiGlyph { id, advance: face.advance_width(id) })
     }
     if !ascii_glyphs_clear_guards(face, plan, glyphs.view_of()) { return .Ineligible }
-    let matrix = build_ascii_kern_matrix(face, plan, glyphs.view_of())
-    match move matrix {
-        .Some(kern) => .Ready(AsciiTable { glyphs: move glyphs, kern: move kern }),
-        .None => .Ineligible,
-    }
+    let matrix = build_ascii_gpos_matrix(face, plan, glyphs.view_of())
+    let .Some(kern) = move matrix else { return .Ineligible }
+    let legacy_kern = build_ascii_legacy_matrix(face, plan, glyphs.view_of())
+    .Ready(AsciiTable { glyphs: move glyphs, kern: move kern, legacy_kern: move legacy_kern })
 }
 
 priv fn shape_ascii_into(
@@ -168,21 +175,39 @@ priv fn shape_ascii_into(
     let empty_flags = std.Flags8.empty<Glyph.Flag>()
     let unsafe_flags = std.Flags8.of<Glyph.Flag>(.UnsafeToBreak)
     let has_kern = !table.kern.is_empty()
+    let has_legacy_kern = !table.legacy_kern.is_empty()
     let previous_slot: u64 = 0
     for offset in 0..count {
         let slot = (input[start_offset + offset] - ASCII_FIRST).to_u64()
         let entry = table.glyphs[slot]
         let flags = empty_flags
-        if has_kern && offset > 0 {
-            let delta = table.kern[previous_slot * ASCII_COUNT + slot]
-            if delta != 0 {
-                let previous_index = offset - 1
-                out.glyphs[previous_index].x_advance += delta.to_i32()
-                flags = unsafe_flags
+        let x_advance = entry.advance.to_i32()
+        let x_offset: i32 = 0
+        if offset > 0 && (has_kern || has_legacy_kern) {
+            let pair_index = previous_slot * ASCII_COUNT + slot
+            let previous_index = offset - 1
+            if has_kern {
+                let delta = table.kern[pair_index]
+                if delta != 0 {
+                    out.glyphs[previous_index].x_advance += delta.to_i32()
+                    flags = unsafe_flags
+                }
+            }
+            if has_legacy_kern {
+                let delta = table.legacy_kern[pair_index]
+                if delta != 0 {
+                    let (first, second) = split_legacy_kern(delta)
+                    out.glyphs[previous_index].x_advance += first.to_i32()
+                    x_offset = second.to_i32()
+                    x_advance += second.to_i32()
+                    flags = unsafe_flags
+                }
             }
         }
         let cluster = (start_offset + offset).to_u32()
-        out.glyphs.push(plain_glyph(entry.id, cluster, entry.advance.to_i32(), flags))
+        out.glyphs.push(Glyph {
+            id: entry.id, cluster, x_advance, y_advance: 0, x_offset, y_offset: 0, flags,
+        })
         previous_slot = slot
     }
     out.units_per_em = .Some(units_per_em)

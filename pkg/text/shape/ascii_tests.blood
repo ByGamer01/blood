@@ -5,7 +5,11 @@ priv fn ascii_summary(state: AsciiState) -> AsciiSummary {
     match state {
         .Unbuilt => .Unbuilt,
         .Ineligible => .Ineligible,
-        .Ready(table) => if table.kern.is_empty() { .ReadyEmptyKern } else { .ReadyWithKern },
+        .Ready(table) => if table.kern.is_empty() && table.legacy_kern.is_empty() {
+            .ReadyEmptyKern
+        } else {
+            .ReadyWithKern
+        },
     }
 }
 

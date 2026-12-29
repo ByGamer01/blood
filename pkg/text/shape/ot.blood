@@ -1402,12 +1402,35 @@ priv fn apply_legacy_kern_in_place(mut glyphs: Vec<Glyph>, face: text.font.Face)
     while index + 1 < count {
         let delta = face.kern_advance(glyphs[index].id, glyphs[index + 1].id)
         if delta != 0 {
-            let updated_advance = add_i32_checked(glyphs[index].x_advance, delta)?
+            let (first, second) = split_legacy_kern(delta)
+            let left_advance = add_i32_checked(glyphs[index].x_advance, first)?
+            let right_offset = add_i32_checked(glyphs[index + 1].x_offset, second)?
+            let right_advance = add_i32_checked(glyphs[index + 1].x_advance, second)?
             let updated_flags = glyphs[index + 1].flags.with(.UnsafeToBreak)
-            glyphs[index].x_advance = updated_advance
+            glyphs[index].x_advance = left_advance
+            glyphs[index + 1].x_offset = right_offset
+            glyphs[index + 1].x_advance = right_advance
             glyphs[index + 1].flags = updated_flags
         }
         index += 1
+    }
+}
+
+priv fn zero_gdef_mark_advances_in_place(
+    mut glyphs: Vec<Glyph>,
+    face: text.font.Face,
+    plan: Plan,
+    mut work_left: u64,
+) fails { Error } {
+    let .Some(class_def) = plan.gdef_class_def else { return }
+    let .Some(gdef) = face.table_bytes(text.font.Tag.from_u32(TAG_GDEF))
+        else { fail font_error(.MissingTable, 0) }
+    let mark_bit = gdef_class_bit(GDEF_CLASS_MARK)
+    for index in 0..glyphs.len() {
+        charge_work(mut work_left, 1)?
+        if ignored_class_bit_for_glyph(gdef, class_def, glyphs[index].id, mark_bit) != 0 {
+            glyphs[index].x_advance = 0
+        }
     }
 }
 
@@ -1426,18 +1449,21 @@ priv fn shape_general_into(
         fail .UnsupportedFeature(text.font.Tag.from_u32(tag))
     }
     if fraction_slash is .Present {
-        if plan.fraction_feature is .Some(tag) { fail .UnsupportedFeature(text.font.Tag.from_u32(tag)) }
+        if plan.fraction_feature is .Some(tag) {
+            fail .UnsupportedFeature(text.font.Tag.from_u32(tag))
+        }
     }
     out.clear()
     out.reserve(scalar_count.to_u64())
     let start_offset = start.to_u64()
     let slice = input[start_offset..end.to_u64()]
     let empty_flags = std.Flags8.empty<Glyph.Flag>()
+    let has_default_ignorable = false
     let position: u64 = 0
     while position < slice.len() {
         let decoded = decode_scalar_at(slice, position, start_offset)?
-        let id = face.glyph_id(decoded.scalar) ?? text.font.GlyphId.NOTDEF
-        let advance = face.advance_width(id).to_i32()
+        if is_default_ignorable(decoded.scalar) { has_default_ignorable = true }
+        let (id, advance) = map_scalar_glyph(face, decoded.scalar)
         out.push(plain_glyph(id, (start_offset + position).to_u32(), advance, empty_flags))
         position += decoded.width
     }
@@ -1453,4 +1479,8 @@ priv fn shape_general_into(
         }
     }
     if plan.use_legacy_kern && out.len() >= 2 { apply_legacy_kern_in_place(mut out, face)? }
+    zero_gdef_mark_advances_in_place(mut out, face, plan, mut work_left)?
+    if has_default_ignorable {
+        hide_default_ignorables_in_place(mut out, face, slice, start_offset)?
+    }
 }

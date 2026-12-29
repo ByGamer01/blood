@@ -1,0 +1,288 @@
+/// Unicode fallback, default-ignorable, GDEF mark-width, and legacy `kern` split tests.
+namespace text.shape
+
+/// Builds a Windows BMP Unicode (3, 1) format-4 `cmap` from sorted `(code, glyph_id)` pairs.
+priv fn build_cmap_pairs(pairs: [(u16, u16)]) -> Vec<u8> {
+    let segment_count = (pairs.len() + 1).to_u16()
+    let double_count = segment_count * 2
+    let power: u16 = 1
+    let selector: u16 = 0
+    while power * 2 <= segment_count {
+        power = power * 2
+        selector += 1
+    }
+    let search_range = power * 2
+    let subtable_len: u16 = 16 + segment_count * 8
+    let out = Vec.new<u8>()
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    out.push_u16_be(3)
+    out.push_u16_be(1)
+    out.push_u32_be(12)
+    out.push_u16_be(4)
+    out.push_u16_be(subtable_len)
+    out.push_u16_be(0)
+    out.push_u16_be(double_count)
+    out.push_u16_be(search_range)
+    out.push_u16_be(selector)
+    out.push_u16_be(double_count - search_range)
+    for pair in pairs { out.push_u16_be(pair.0) }
+    out.push_u16_be(0xFFFF)
+    out.push_u16_be(0)
+    for pair in pairs { out.push_u16_be(pair.0) }
+    out.push_u16_be(0xFFFF)
+    for pair in pairs { out.push_u16_be(cmap_delta(pair.0, pair.1)) }
+    out.push_u16_be(1)
+    for _ in 0..segment_count.to_u64() { out.push_u16_be(0) }
+    out
+}
+
+priv fn build_custom_font(
+    units_per_em: u16,
+    advances: [u16],
+    cmap_pairs: [(u16, u16)],
+    move extra: Vec<TableEntry>,
+) -> Vec<u8> {
+    let glyph_count = advances.len().to_u16()
+    let hmtx = Vec.new<u8>()
+    for advance in advances {
+        hmtx.push_u16_be(advance)
+        hmtx.push_u16_be(0)
+    }
+    let tables: Vec<TableEntry> = Vec.with_capacity(7 + extra.len())
+    tables.push(TableEntry { tag: TAG_HEAD, body: build_head(units_per_em) })
+    tables.push(TableEntry { tag: TEST_TAG_HHEA, body: build_hhea(glyph_count) })
+    tables.push(TableEntry { tag: TEST_TAG_MAXP, body: build_maxp(glyph_count) })
+    tables.push(TableEntry { tag: TEST_TAG_HMTX, body: move hmtx })
+    tables.push(TableEntry { tag: TEST_TAG_CMAP, body: build_cmap_pairs(cmap_pairs) })
+    let loca_len = (advances.len() + 1) * 2
+    tables.push(TableEntry { tag: TEST_TAG_LOCA, body: Vec.filled<u8>(loca_len, 0) })
+    tables.push(TableEntry { tag: TEST_TAG_GLYF, body: Vec.filled<u8>(4, 0) })
+    for entry in move extra { tables.push(move entry) }
+    pack_sfnt(tables)
+}
+
+priv fn shape_utf8(face: text.font.Face, input: [u8]) -> Buffer fails { Error } {
+    let engine = Engine.new()
+    let out = Buffer.new()
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    engine.shape_into(face, plain_request(face_id, input, no_coordinates, no_features), mut out)?
+    out
+}
+
+test "hides default-ignorable code points after kerning" {
+    // Glyph 1 = ' ' (560), 2 = 'b' (600), 3 = 'c' (600), 4 = U+200B (600 monospace width).
+    let advances: [u16; 5] = [500, 560, 600, 600, 600]
+    let cmap: [(u16, u16); 4] = [(0x0020, 1), (0x0062, 2), (0x0063, 3), (0x200B, 4)]
+    // Kern ('b', ' ') and ('b', 'c') must NOT trigger when U+200B sits between 'b' and 'c'.
+    let kern_pairs: [(u16, u16, i16); 2] = [(2, 1, -120), (2, 3, -80)]
+    let raw = build_custom_font(
+        2048,
+        advances[0..5],
+        cmap[0..4],
+        [TableEntry { tag: TAG_KERN, body: build_legacy_kern(kern_pairs[0..2]) }],
+    )
+    let face = text.font.Face.from_bytes(raw.view_of())?
+    let space_id = text.font.GlyphId.from_u16(1)
+
+    let b_zwsp_c: [u8] = "b\u{200B}c"
+    let out = shape_utf8(face, b_zwsp_c)?
+    assert out.len() == 3
+    assert out.glyphs[0].x_advance == 600
+    assert out.glyphs[1].id == space_id
+    assert out.glyphs[1].cluster == 1
+    assert out.glyphs[1].x_advance == 0
+    assert out.glyphs[1].x_offset == 0
+    assert out.glyphs[1].y_offset == 0
+    assert out.glyphs[1].flags.is_empty()
+    assert out.glyphs[2].cluster == 4
+    assert out.glyphs[2].x_advance == 600
+
+    // Unmapped default ignorables (SHY, ZWNJ, ZWJ, BOM, U+180E, U+180F, U+E0100) also hide.
+    let unmapped: [u8] = "\u{00AD}\u{200C}\u{200D}\u{FEFF}\u{180E}\u{180F}\u{E0100}"
+    let hidden = shape_utf8(face, unmapped)?
+    assert hidden.len() == 7
+    for glyph in hidden.glyphs {
+        assert glyph.id == space_id
+        assert glyph.x_advance == 0
+    }
+
+    // Without a mapped U+0020 glyph, default ignorables are omitted instead of emitting .notdef.
+    let no_space_cmap: [(u16, u16); 2] = [(0x0062, 2), (0x0063, 3)]
+    let no_space_raw = build_custom_font(2048, advances[0..5], no_space_cmap[0..2], [])
+    let no_space_face = text.font.Face.from_bytes(no_space_raw.view_of())?
+    let omitted = shape_utf8(no_space_face, b_zwsp_c)?
+    assert omitted.len() == 2
+    assert omitted.glyphs[0].id == text.font.GlyphId.from_u16(2)
+    assert omitted.glyphs[0].cluster == 0
+    assert omitted.glyphs[1].id == text.font.GlyphId.from_u16(3)
+    assert omitted.glyphs[1].cluster == 4
+
+    // Exact UCD 16.0.0 boundary checks.
+    assert !is_default_ignorable(0x00AC)
+    assert !is_default_ignorable(0x00AE)
+    assert is_default_ignorable(0x180B)
+    assert is_default_ignorable(0x180F)
+    assert !is_default_ignorable(0x1810)
+    assert is_default_ignorable(0x1BCA0)
+    assert is_default_ignorable(0x1D17A)
+    assert is_default_ignorable(0xE0FFF)
+    assert !is_default_ignorable(0xE1000)
+}
+
+test "synthesizes unmapped Unicode space fallbacks using U+0020" {
+    let advances: [u16; 2] = [692, 560]
+    let cmap: [(u16, u16); 1] = [(0x0020, 1)]
+    let raw = build_custom_font(2048, advances[0..2], cmap[0..1], [])
+    let face = text.font.Face.from_bytes(raw.view_of())?
+    let space_id = text.font.GlyphId.from_u16(1)
+
+    let cases: [(str, i32); 15] = [
+        ("\u{00A0}", 560),
+        ("\u{2000}", 1024),
+        ("\u{2001}", 2048),
+        ("\u{2002}", 1024),
+        ("\u{2003}", 2048),
+        ("\u{2004}", 683),
+        ("\u{2005}", 512),
+        ("\u{2006}", 341),
+        ("\u{2007}", 560),
+        ("\u{2008}", 560),
+        ("\u{2009}", 410),
+        ("\u{200A}", 128),
+        ("\u{202F}", 280),
+        ("\u{205F}", 455),
+        ("\u{3000}", 2048),
+    ]
+    for item in cases {
+        let bytes = std.bytes.of_str(item.0)
+        let out = shape_utf8(face, bytes.view_of())?
+        assert out.len() == 1
+        assert out.glyphs[0].id == space_id
+        assert out.glyphs[0].x_advance == item.1
+    }
+
+    // Ogham space mark (U+1680) and ASCII tab (U+0009) are not blank-space fallbacks.
+    let ogham = shape_utf8(face, "\u{1680}")?
+    assert ogham.glyphs[0].id == text.font.GlyphId.NOTDEF
+    assert ogham.glyphs[0].x_advance == 692
+    let tab = shape_utf8(face, "\t")?
+    assert tab.glyphs[0].id == text.font.GlyphId.NOTDEF
+
+    // U+2007 uses '0' width, U+2008 uses '.' width, and mapped U+00A0 keeps its own glyph.
+    let rich_adv: [u16; 5] = [692, 560, 275, 1100, 777]
+    let rich_cmap: [(u16, u16); 4] = [(0x0020, 1), (0x002E, 2), (0x0030, 3), (0x00A0, 4)]
+    let rich_raw = build_custom_font(2048, rich_adv[0..5], rich_cmap[0..4], [])
+    let rich_face = text.font.Face.from_bytes(rich_raw.view_of())?
+    let fig = shape_utf8(rich_face, "\u{2007}\u{2008}\u{00A0}")?
+    assert fig.glyphs[0].id == space_id && fig.glyphs[0].x_advance == 1100
+    assert fig.glyphs[1].id == space_id && fig.glyphs[1].x_advance == 275
+    assert fig.glyphs[2].id == text.font.GlyphId.from_u16(4) && fig.glyphs[2].x_advance == 777
+
+    // Without mapped U+0020, unmapped spaces stay .notdef.
+    let empty_cmap: [(u16, u16); 0] = []
+    let bare_raw = build_custom_font(2048, advances[0..2], empty_cmap[0..0], [])
+    let bare_face = text.font.Face.from_bytes(bare_raw.view_of())?
+    let bare = shape_utf8(bare_face, "\u{00A0}\u{2003}")?
+    assert bare.glyphs[0].id == text.font.GlyphId.NOTDEF
+    assert bare.glyphs[1].id == text.font.GlyphId.NOTDEF
+}
+
+test "falls back unmapped U+2011 to U+2010 then U+002D" {
+    let advances: [u16; 4] = [1229, 739, 610, 500]
+    let both_cmap: [(u16, u16); 2] = [(0x002D, 1), (0x2010, 2)]
+    let both_raw = build_custom_font(2048, advances[0..4], both_cmap[0..2], [])
+    let both_face = text.font.Face.from_bytes(both_raw.view_of())?
+    let via_2010 = shape_utf8(both_face, "\u{2011}")?
+    assert via_2010.glyphs[0].id == text.font.GlyphId.from_u16(2)
+    assert via_2010.glyphs[0].x_advance == 610
+
+    let minus_cmap: [(u16, u16); 1] = [(0x002D, 1)]
+    let minus_raw = build_custom_font(2048, advances[0..4], minus_cmap[0..1], [])
+    let minus_face = text.font.Face.from_bytes(minus_raw.view_of())?
+    let via_minus = shape_utf8(minus_face, "\u{2011}\u{2010}")?
+    assert via_minus.glyphs[0].id == text.font.GlyphId.from_u16(1)
+    assert via_minus.glyphs[0].x_advance == 739
+    assert via_minus.glyphs[1].id == text.font.GlyphId.NOTDEF
+    assert via_minus.glyphs[1].x_advance == 1229
+
+    let direct_cmap: [(u16, u16); 2] = [(0x002D, 1), (0x2011, 3)]
+    let direct_raw = build_custom_font(2048, advances[0..4], direct_cmap[0..2], [])
+    let direct_face = text.font.Face.from_bytes(direct_raw.view_of())?
+    let direct = shape_utf8(direct_face, "\u{2011}")?
+    assert direct.glyphs[0].id == text.font.GlyphId.from_u16(3)
+    assert direct.glyphs[0].x_advance == 500
+}
+
+test "zeros x_advance for GDEF class-3 marks and keeps AsciiTable parity" {
+    let glyph_a = ascii_gid('A')
+    let glyph_b = ascii_gid('B')
+    let mark_ranges: [(u16, u16, u16); 1] = [(glyph_b, glyph_b, GDEF_CLASS_MARK)]
+    let raw = build_font([
+        TableEntry {
+            tag: TAG_GDEF,
+            body: build_gdef(0, .Some(build_class_def_format2(mark_ranges[0..1]))),
+        },
+        TableEntry {
+            tag: TAG_GPOS,
+            body: build_gpos_kern_layout(TAG_OT_LATN, 0, glyph_b, glyph_a, -50),
+        },
+    ])
+    let face = text.font.Face.from_bytes(raw.view_of())?
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let aba: [u8] = "ABA"
+    let engine = Engine.new()
+    let out = Buffer.new()
+    engine.shape_into(face, plain_request(face_id, aba, no_coordinates, no_features), mut out)?
+    assert ascii_summary(engine.plans[0].ascii) == .Ineligible
+    assert out.len() == 3
+    assert out.glyphs[0].x_advance == 600
+    assert out.glyphs[1].x_advance == 0
+    assert out.glyphs[2].x_advance == 600
+    assert out.glyphs[2].flags.contains(.UnsafeToBreak)
+    assert matches_general_path(mut engine, face, face_id, aba, 0, 3, no_features)?
+}
+
+test "splits legacy kern evenly and with floor division on odd and extreme deltas" {
+    assert split_legacy_kern(-40) == (-20, -20)
+    assert split_legacy_kern(500) == (250, 250)
+    assert split_legacy_kern(-1) == (-1, 0)
+    assert split_legacy_kern(1) == (0, 1)
+    assert split_legacy_kern(-41) == (-21, -20)
+    assert split_legacy_kern(std.i16.MIN) == (-16_384, -16_384)
+    assert split_legacy_kern(std.i16.MAX) == (16_383, 16_384)
+
+    let glyph_a = ascii_gid('A')
+    let glyph_c = ascii_gid('C')
+    let glyph_dot = ascii_gid('.')
+    let pairs: [(u16, u16, i16); 3] = [
+        (glyph_dot, glyph_dot, 500),
+        (glyph_a, glyph_c, -41),
+        (glyph_c, glyph_a, -1),
+    ]
+    let raw = build_font_one(TAG_KERN, build_legacy_kern(pairs[0..3]))
+    let face = text.font.Face.from_bytes(raw.view_of())?
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let engine = Engine.new()
+    let out = Buffer.new()
+    let sample: [u8] = "ACA.."
+    engine.shape_into(face, plain_request(face_id, sample, no_coordinates, no_features), mut out)?
+    assert ascii_summary(engine.plans[0].ascii) == .ReadyWithKern
+    assert matches_general_path(mut engine, face, face_id, sample, 0, 5, no_features)?
+
+    // A (600 - 21), C (600 - 20 - 1, xo = -20), A (600 + 0, xo = 0), . (850), . (850, xo = 250).
+    assert out.glyphs[0].x_advance == 579 && out.glyphs[0].x_offset == 0
+    assert out.glyphs[1].x_advance == 579 && out.glyphs[1].x_offset == -20
+    assert out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert out.glyphs[2].x_advance == 600 && out.glyphs[2].x_offset == 0
+    assert out.glyphs[2].flags.contains(.UnsafeToBreak)
+    assert out.glyphs[3].x_advance == 850 && out.glyphs[3].x_offset == 0
+    assert out.glyphs[4].x_advance == 850 && out.glyphs[4].x_offset == 250
+    assert out.glyphs[4].flags.contains(.UnsafeToBreak)
+}

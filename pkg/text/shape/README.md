@@ -87,12 +87,21 @@ provide { text.shape.Shaper.Fixed(600, 1000) } {
   it). It checks `text.font.Face.kern_status` first, failing closed with `UnsupportedFeature(kern)` when
   `.Unsupported` (such as Apple `kern` v1, cross-stream or minimum subtables, non-zero subtable
   versions, non-format-0 subtables, truncation, unsorted or duplicate pairs, or more than 64
-  subtables), and otherwise delegates to `text.font.Face.kern_advance` (OpenType v0, subtable v0, format
-  0, additive and override subtables, `i16`-saturated, applied to the first glyph's `x_advance`,
-  with `UnsafeToBreak` set when the combined adjustment is non-zero). If `GDEF` provides a
-  `GlyphClassDef`, any class-3 mark glyph in the run fails closed with `UnsupportedFeature(kern)`,
-  while without `GDEF` legacy `kern` does not synthesize Unicode mark classes (consistent with
-  precomposed-only input).
+  subtables), and otherwise delegates to `text.font.Face.kern_advance` (OpenType v0, subtable v0,
+  format 0, additive and override subtables, `i16`-saturated). Each non-zero legacy `kern` delta
+  is split with floor division (`k1 = delta >> 1`, `k2 = delta - k1`): `k1` is added to the first
+  glyph's `x_advance`, `k2` is added to the second glyph's `x_offset` and `x_advance`, and
+  `UnsafeToBreak` is set on the second glyph. If `GDEF` provides a `GlyphClassDef`, any class-3
+  mark glyph in the run fails closed with `UnsupportedFeature(kern)` under active legacy `kern`,
+  and otherwise has its `x_advance` zeroed after `GPOS`; without `GDEF`, Unicode mark classes are
+  not synthesized (consistent with precomposed-only input).
+- **Unicode fallbacks and default ignorables:** when `cmap` leaves a blank space (`U+00A0`,
+  `U+2000..=U+200A`, `U+202F`, `U+205F`, `U+3000`; excluding `U+1680` and ASCII controls) unmapped
+  and `U+0020` is mapped, it maps to the `U+0020` glyph with a half-up rounded fallback advance
+  (`U+2007` prefers mapped `'0'`, `U+2008` prefers mapped `'.'`). Unmapped `U+2011` falls back to
+  `U+2010`, then `U+002D`. After positioning, UCD 16.0.0 `Default_Ignorable_Code_Point` scalars
+  are replaced with the mapped `U+0020` glyph at zero advance and zero offset (so kerning does not
+  see the substitute space), or omitted when `U+0020` is unmapped.
 - **Fail-closed gating:** active `GSUB` lookups and non-`PairPos` `GPOS` lookups check each
   subtable's required primary `Coverage` against the run's glyphs, so unrelated runs (such as plain
   Latin under `mark`/`mkmk`) still succeed. `PairPos` `lookupFlag` ignore and mark-filtering bits
@@ -103,14 +112,15 @@ provide { text.shape.Shaper.Fixed(600, 1000) } {
   `STAT` tables, `size_points`, or feature overrides (including `kern=0` and `trak=0`).
 - **Printable-ASCII fast path:** eligible cached plans lazily build a flat table for `0x20..=0x7E`
   that produces identical glyph output and flags to the general path when both paths succeed,
-  retaining the `95 x 95` `i16` kern matrix only when the plan is eligible and at least one ASCII
-  pair is non-zero.
+  retaining each `95 x 95` `i16` matrix (`GPOS` and legacy `kern`) only when the plan is eligible
+  and at least one ASCII pair is non-zero (and bailing out when any printable-ASCII glyph has
+  `GDEF` class 3).
 
 ## Non-goals
 
 - No Unicode NFC/NFD normalization; input is mapped directly via `text.font.Face.glyph_id`.
 - No bidirectional reordering, right-to-left shaping, or vertical shaping.
-- No default-ignorable or control-character glyph synthesis, and no complex-script shapers.
+- No control-character glyph synthesis, and no complex-script shapers.
 - No `GSUB` substitution execution, `GPOS` mark/cursive/contextual positioning, or non-zero Device
   table adjustments.
 - No variable-font instancing (non-empty `coordinates` fail closed via

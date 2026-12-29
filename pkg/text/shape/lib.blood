@@ -2,9 +2,11 @@
 ///
 /// Shapes precomposed left-to-right `Latin`, `Common`, and `Inherited` runs directly through
 /// `text.font.Face.glyph_id` in exact font design units, with fail-closed `GSUB`/`GPOS`/AAT gating,
-/// `GPOS` `PairPos` (formats 1 and 2), legacy `kern` fallback, and a cached printable-ASCII fast
-/// path. Unicode NFC/NFD normalization, bidirectional reordering, and default-ignorable or
-/// control-character glyph synthesis are not currently performed; `U+2044` (fraction slash) fails
+/// `GPOS` `PairPos` (formats 1 and 2), half-split legacy `kern` fallback, post-positioning `GDEF`
+/// class-3 mark advance zeroing, unmapped Unicode space and `U+2011` fallbacks, UCD 16.0.0
+/// `Default_Ignorable_Code_Point` hiding, and a cached printable-ASCII fast path. Unicode NFC/NFD
+/// normalization, bidirectional reordering, and control-character glyph synthesis are not
+/// currently performed; `U+2044` (fraction slash) fails
 /// closed when `frac`, `numr`, or `dnom` is present in the selected `LangSys` and not disabled.
 namespace text.shape
 
