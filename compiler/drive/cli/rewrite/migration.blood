@@ -801,7 +801,7 @@ priv fn build_rewrite_plan_with_std(
     let program = move discovered.program
     let lock = move discovered.lock
     strip_excluded_files(mut program, root, exclude_id)
-    // Clone before `lib.mount`, which is not idempotent (`prepare_rewrite_read` mounts again).
+    // Clone before `lib.mount`, which is not idempotent (`prepare_rewrite_read_profiled` mounts again).
     let raw_program: Option<blood.drive_core.PkgProgram> =
         if check_opts is .Some && has_rename_rule(migration) { .Some(program.clone()) } else { .None }
     if lib.mount(mut program) is .Some(reason) { return .Err(rewrite_error("discover_failed", reason, fmt, 1)) }
@@ -1017,7 +1017,7 @@ priv fn build_rewrite_plan_with_std(
     }
     if blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move blocked)) }
 
-    let DotSettleResult { retained: retained_dot_notes, planned: pending_dot, watched: watched_dot, pre_unattributed } = move dot_settled
+    let DotSettleResult { retained: retained_dot_notes, planned: pending_dot, pre_unattributed } = move dot_settled
     let rounds_left = MAX_DOT_VERIFY_ROUNDS
     let max_outer = MAX_DOT_VERIFY_ROUNDS + 2u64
     for outer in 0u64..max_outer {
@@ -1036,7 +1036,7 @@ priv fn build_rewrite_plan_with_std(
         if outer > 0 && snapshot_selected_edits(ops, scan_order.view_of(), filters, drafts) == prev_edits { break }
         let vr = match verify_plan_dot_calls(
             root, raw_program, digests, plan, ops, scan_order.view_of(), filters,
-            std.mem.take(mut pending_dot), watched_dot.view_of(), pre_unattributed,
+            std.mem.take(mut pending_dot), pre_unattributed,
             mut rounds_left, fmt, mut dot_session, mut drafts,
         ) {
             .Ok(v) => v
