@@ -215,7 +215,7 @@ test "Framer single-chunk fast path performs zero heap allocations" {
     assert total == w.len()
 }
 
-@budget(max_heap_allocs: 1)
+@budget(max_heap_allocs: 1, runtime: true)
 priv fn write_payload_once(tag: u8, s: view str) -> Vec<u8> fails { Error } {
     let w = Writer.new()
     if tag == FMT_STR8 {
@@ -237,4 +237,9 @@ test "fresh Writer allocates once for 64-byte str, bin, and ext payloads" {
     assert ws.len() == 66 && ws[0] == FMT_STR8 && ws[1] == 64 && std.bytes.eq(ws.view_of()[2..66], raw)
     assert wb.len() == 66 && wb[0] == FMT_BIN8 && wb[1] == 64 && std.bytes.eq(wb.view_of()[2..66], raw)
     assert we.len() == 67 && we[0] == FMT_EXT8 && we[1] == 64 && we[2] == 7 && std.bytes.eq(we.view_of()[3..67], raw)
+    let s63 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    let s62 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd"
+    assert write_payload_once(FMT_STR8, s63)?.len() == 65
+    assert write_payload_once(FMT_BIN8, s63)?.len() == 65
+    assert write_payload_once(FMT_EXT8, s62)?.len() == 65
 }

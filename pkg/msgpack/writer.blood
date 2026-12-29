@@ -462,24 +462,51 @@ pub fn Writer.write_ext_header(mut w: Writer, kind: i8, len: u32) {
     }
 }
 
-/// Writes a MessagePack extension value in canonical shortest format.
-/// Does not special-case or validate reserved timestamp type `-1`; writes `data` verbatim.
-/// Fails `Fault.LengthOverflow` if `data.len > 2^32 - 1`.
-@inline
-pub fn Writer.write_ext(mut w: Writer, kind: i8, data: [u8]) fails { Error } {
+@cold
+priv fn Writer.write_ext_var(mut w: Writer, kind: i8, data: [u8]) fails { Error } {
     let n: u64 = data.len
     if n > MAX_WIRE_LEN {
         fail err_length_overflow(n)
     }
-    let header_len: u64 = match n {
-        1u64 | 2u64 | 4u64 | 8u64 | 16u64 => 2u64,
-        _ => if n <= 255u64 { 3u64 } else if n <= 65_535u64 { 4u64 } else { 6u64 },
-    }
+    let header_len: u64 = if n <= 255u64 { 3u64 } else if n <= 65_535u64 { 4u64 } else { 6u64 }
     w.out.reserve(header_len + n)
-    w.write_ext_header(kind, n.to_u32())
+    if n <= 255u64 {
+        push_tag_u8(mut w.out, FMT_EXT8, n.to_u8())
+    } else if n <= 65_535u64 {
+        push_tag_u16_be(mut w.out, FMT_EXT16, n.to_u16())
+    } else {
+        push_tag_u32_be(mut w.out, FMT_EXT32, n.to_u32())
+    }
+    w.out.push_byte(kind.to_u8())
     if n > 0u64 {
         w.out.push_bytes(data)
     }
+}
+
+/// Writes a MessagePack extension value in canonical shortest format.
+/// Does not special-case or validate reserved timestamp type `-1`; writes `data` verbatim.
+/// Fails `Fault.LengthOverflow` if `data.len > 2^32 - 1`.
+@inline(always)
+pub fn Writer.write_ext(mut w: Writer, kind: i8, data: [u8]) fails { Error } {
+    let n: u64 = data.len
+    if n > 16u64 {
+        w.write_ext_var(kind, data)?
+        return
+    }
+    let tag: u8 = match n {
+        1u64 => FMT_FIXEXT1,
+        2u64 => FMT_FIXEXT2,
+        4u64 => FMT_FIXEXT4,
+        8u64 => FMT_FIXEXT8,
+        16u64 => FMT_FIXEXT16,
+        _ => {
+            w.write_ext_var(kind, data)?
+            return
+        },
+    }
+    w.out.reserve(2u64 + n)
+    push_tag_u8(mut w.out, tag, kind.to_u8())
+    w.out.push_bytes(data)
 }
 
 @cold
