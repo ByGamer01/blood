@@ -5,7 +5,7 @@
 >
 > `grpc` uses TLS 1.3 via `pkg/http`, `pkg/tls/io`, and [Blood's TLS 1.3 implementation](../tls/README.md) when configured with TLS. See the [security policy](../../.github/SECURITY.md).
 
-`grpc` implements gRPC over HTTP/2 (`http.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip/deflate/zstd compression, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`; deps `http`, `proto`, `tls`, `tls.io`. Use a managed h2c listener or supply your own sockets and TLS identities.
+`grpc` implements gRPC over HTTP/2 (`http.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip/deflate/zstd compression, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`; deps `http`, `proto`, `tls`, `tls.io`. Use a managed h2c or TLS listener, or supply accepted sockets.
 
 ## Quickstart
 
@@ -69,6 +69,15 @@ provide { Files } { server.run()? }
 on that loop. Key shared streaming state by `(call.conn_id(), call.id())`: connection
 IDs start at one, but stream IDs repeat across connections.
 
+For TLS 1.3, `server.run_tls(move tls_server)?` consumes both servers, requires ALPN
+`h2` and applies `handshake_timeout_ms` (10,000 by default) per connection. Set
+`tls.ServerConfig.client_auth` to `.Some(.Required { roots })` for mTLS or
+`.Some(.Optional { roots })` to also allow anonymous clients. Both policies reject
+invalid client certificates. In either RPC driver, `call.peer_cert_der()` borrows the
+verified client leaf, if present. `peer_sans()` and `peer_uri_sans()` return owned
+RFC 5280 names in certificate order, or empty lists without a verified certificate.
+The application decides which identities are authorized.
+
 Borrow the `grpc.ServerHandle` from a sibling task or use `share()` and release each
 owned handle. `shutdown()` wakes the loop; `wait()` or `wait_timeout(ns)` waits for
 cleanup. `is_stopping()` and `is_done()` report progress. Use `server.close()`
@@ -99,13 +108,30 @@ while !conn.is_closed() {
 conn.close()
 ```
 
-With the trait driver, the app owns the listener, accept loop, TLS identity and connection table. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.accept_tls(fd, server, http.H2Config.streaming(), deadline)`; h2c uses `http.H2Socket.accept(fd, http.H2Config.streaming())`.
+With the trait driver, the app owns the listener, accept loop, TLS identity and connection table. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.H2Socket.accept_tls(move fd, server, http.H2Config.streaming(), std.sys.Clock.wall(), deadline)`; h2c uses `http.H2Socket.accept(fd, http.H2Config.streaming())`.
 
 ## Configuration
 
-- `cleartext(host, port)`/`cleartext_url(url)` is the only h2c opt-in (no TLS fallback); private/loopback stay refused until `.with_private_ips()`. `tls(host, port, roots)`/`tls_url(url, roots)` never cleartext, verifies only the supplied `tls.TrustStore` (never system/user store), verifies `url.host` as identity and requires ALPN `h2` over TLS 1.3; no insecure-skip-verify; private/loopback also need `.with_private_ips()`.
+`pkg/tls` is pre-alpha and unaudited. For mTLS, pass a `tls.ClientIdentity` at open,
+not to the configuration builder. The channel consumes it even on failure.
+
+```blood
+let config = grpc.ChannelConfig.tls(host, port, move roots)?
+    .with_sni("svc.example.internal")?
+    .with_expected_uri_sans(["spiffe://example.internal/ns/app/sa/svc"])?
+let channel = grpc.Channel.open_mtls(move config, move identity)?
+defer channel.close()
+```
+
+Both builders also work with `Channel.open` and reject cleartext. `with_sni` changes
+only the TLS server name (DNS SNI and default DNS/IP SAN check). A nonempty list of
+nonempty URI SANs replaces DNS/IP matching with an exact byte match to any entry.
+The trusted path, serverAuth and URI check precede sending a client certificate.
+This supports SPIFFE-style URIs without changing SNI, dialing or RPC `:authority`.
+
+- `cleartext(host, port)`/`cleartext_url(url)` is the only h2c opt-in (no TLS fallback); private/loopback stay refused until `.with_private_ips()`. `tls(host, port, roots)`/`tls_url(url, roots)` never cleartext, verifies only the supplied `tls.TrustStore` (never system/user store), uses `url.host` as the default identity and requires ALPN `h2` over TLS 1.3; no insecure-skip-verify; private/loopback also need `.with_private_ips()`.
 - Hosts: bare ASCII DNS/IPv4 `[A-Za-z0-9._-]` or bracketed IPv6 literal; ports/userinfo/paths/queries/fragments/backslashes and non-ASCII/IDN fail `InvalidArgument`.
-- `ChannelConfig.with_authority("service.example:8443")?` sets the RPC `:authority` only. Use a host or bracketed IPv6 literal with an optional port (1 to 65535). DNS, address policy, TCP dialing, TLS SNI and certificate verification still use the configured URL.
+- `ChannelConfig.with_authority("service.example:8443")?` sets the RPC `:authority` only. Use a host or bracketed IPv6 literal with an optional port (1 to 65535). This changes neither the dial target nor the TLS settings.
 - Builders: `with_private_ips()`, `with_connect_timeout_ms(ms)` (10,000), `with_default_timeout_ms(ms)` (30,000), `without_default_timeout()`, `with_envelope_limits(EnvelopeLimits)` (4 MiB send/receive per message), `with_queue_limits(max_messages, max_bytes)` (64 / 8,388,608 per call). `Channel.open` uses `http.H2Config.streaming()`; `Channel.close(move ch)` closes the socket.
 - One `Channel` owns one HTTP/2 connection and multiplexes calls interleaved on caller poll turns (no background worker); a stream-changing error fails only its call; `Channel.failure()` is sticky; reconnect with a new channel.
 

@@ -52,34 +52,50 @@ priv fn routed_error(move err: std.sys.IoError) -> http.FetchError {
     .Network { err }
 }
 
-priv fn routed_transport(config: ChannelConfig, deadline: u64) -> http.Socket
+/// Both channel and listener handshakes wipe the returned seed immediately after use.
+priv fn handshake_seed() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(32) catch { err => fail std.sys.io_of(err.code, "random") }
+    defer bytes.zeroize()
+    if bytes.len() != 32 { fail std.sys.io(.Invalid, "random seed length") }
+    tls.array32(bytes.view_of())
+}
+
+priv fn channel_tls_config(config: ChannelConfig, move identity: Option<tls.ClientIdentity>) -> tls.ClientConfig
+    fails { http.FetchError } {
+    // Validate the dial host even with an independent server name, including bracketed IPv6.
+    let host = tls.ServerName.parse(config.url.host) catch {
+        tls.BadServerName => {
+            wipe_identity(move identity)
+            fail http.FetchError.BadUrl { url: config.url.host.clone() }
+        },
+    }
+    tls.ClientConfig {
+        server_name: config.sni_override.clone() ?? host,
+        roots: config.roots.clone(), alpn: ["h2"], client_identity: identity,
+        expected_uri_sans: config.expected_uri_sans.clone(),
+    }
+}
+
+priv fn routed_transport(config: ChannelConfig, move identity: Option<tls.ClientIdentity>, deadline: u64) -> http.Socket
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { http.FetchError } {
-    let name = tls.ServerName.parse(config.url.host) ?? fail http.FetchError.BadUrl { url: config.url.host.clone() }
     if config.url.scheme is .Http {
+        wipe_identity(move identity)
+        let _ = tls.ServerName.parse(config.url.host) ?? fail http.FetchError.BadUrl { url: config.url.host.clone() }
         if !config.policy.allow_http { fail http.FetchError.Insecure { url: config.url.host.clone() } }
         let fd = routed_connect(config, deadline)?
         return try { http.Socket.from_fd(move fd)? } catch { err => fail routed_error(move err) }
     }
+    let client = tls.Client.from_config(channel_tls_config(config, move identity)?)
+    defer client.close()
     let fd = routed_connect(config, deadline)?
     try { std.sys.Net.set_nonblocking(fd, true)? } catch {
         err => { std.sys.Net.close_quiet(move fd); fail routed_error(move err) },
     }
-    let bytes = try { std.sys.Random.bytes(32)? } catch {
-        err => {
-            std.sys.Net.close_quiet(move fd)
-            fail routed_error(std.sys.io_of(err.code, "random"))
-        },
+    let seed = handshake_seed() catch {
+        err => { std.sys.Net.close_quiet(move fd); fail routed_error(move err) },
     }
-    if bytes.len() != 32 {
-        std.sys.Net.close_quiet(move fd)
-        bytes.zeroize()
-        fail http.FetchError.Network { err: std.sys.io(.Invalid, "random seed length") }
-    }
-    let seed = tls.array32(bytes.view_of())
-    bytes.zeroize()
-    let settings = tls.ClientConfig { server_name: name, roots: config.roots.clone(), alpn: ["h2"] }
-    let handshake = tls.io.Handshake.client_manual(move settings, move fd, seed, std.sys.Clock.wall())
+    let handshake = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
     std.mem.volatile_zero(mut seed)
     let socket = try { http.Socket.handshake(move handshake, deadline)? } catch {
         std.sys.IoError { kind, path } => fail routed_error(std.sys.IoError { kind, path }),
@@ -92,10 +108,10 @@ priv fn routed_transport(config: ChannelConfig, deadline: u64) -> http.Socket
     socket
 }
 
-priv fn open_routed_socket(config: ChannelConfig, deadline: u64) -> RoutedSocket
+priv fn open_routed_socket(config: ChannelConfig, move identity: Option<tls.ClientIdentity>, deadline: u64) -> RoutedSocket
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { http.FetchError } {
-    let io = routed_transport(config, deadline)?
+    let io = routed_transport(config, move identity, deadline)?
     let output = std.bytes.Bytes.new()
     let conn = http.H2Conn.open(.Client, config.h2, mut output)
     RoutedSocket { io, conn, output }

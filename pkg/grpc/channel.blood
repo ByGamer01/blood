@@ -4,6 +4,8 @@ namespace grpc;
 
 pub struct ChannelConfig {
     priv authority_override: Option<str> = .None,
+    priv sni_override: Option<tls.ServerName> = .None,
+    priv expected_uri_sans: Vec<str> = [],
     priv url: http.Url,
     priv policy: http.H2Policy,
     priv roots: tls.TrustStore,
@@ -94,6 +96,27 @@ pub fn ChannelConfig.tls(host: str, port: u16, move roots: tls.TrustStore) -> Ch
         fail Status.invalid_argument("invalid tls channel address")
     }
     ChannelConfig.tls_url(move url, move roots)?
+}
+
+/// Override the TLS server name (DNS SNI and default DNS/IP SAN check) without changing
+/// the dial target or RPC `:authority`. Requires HTTPS.
+pub fn ChannelConfig.with_sni(move c: ChannelConfig, sni: str) -> ChannelConfig fails { Status } {
+    if !(c.url.scheme is .Https) { fail Status.invalid_argument("SNI requires TLS") }
+    let name = tls.ServerName.parse(sni) ?? fail Status.invalid_argument("invalid TLS server name")
+    let out = move c
+    out.sni_override = .Some(move name)
+    out
+}
+
+/// Require serverAuth and a byte-for-byte match to one of these URI SANs instead of DNS/IP
+/// matching, before sending any client certificate. SNI still uses `with_sni` or the URL host.
+pub fn ChannelConfig.with_expected_uri_sans(move c: ChannelConfig, move uris: Vec<str>) -> ChannelConfig
+    fails { Status } {
+    if !(c.url.scheme is .Https) { fail Status.invalid_argument("URI SANs require TLS") }
+    if uris.is_empty() || uris.contains("") { fail Status.invalid_argument("expected nonempty URI SANs") }
+    let out = move c
+    out.expected_uri_sans = move uris
+    out
 }
 
 /// Override only the RPC `:authority`, never the dial target or TLS server name.
@@ -345,18 +368,44 @@ priv fn channel_authority_of(url: http.Url) -> str {
 pub fn Channel.open(move config: ChannelConfig) -> Channel
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
     fails { Status } {
-    let raw_nonce: Vec<u8> = try {
-        std.sys.Random.bytes(8)?
-    } catch { _ => fail Status.unavailable("random source unavailable") }
+    channel_open(move config, .None)?
+}
+
+/// Open a TLS channel that presents `identity` if requested. Consumes it even on failure.
+pub fn Channel.open_mtls(move config: ChannelConfig, move identity: tls.ClientIdentity) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    if !(config.url.scheme is .Https) {
+        identity.wipe()
+        fail Status.invalid_argument("client authentication requires TLS")
+    }
+    channel_open(move config, .Some(move identity))?
+}
+
+priv fn wipe_identity(move identity: Option<tls.ClientIdentity>) {
+    if move identity is .Some(id) { id.wipe() }
+}
+
+priv fn channel_open(move config: ChannelConfig, move identity: Option<tls.ClientIdentity>) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let raw_nonce = std.sys.Random.bytes(8) ?? []
     if raw_nonce.len() != 8 {
+        wipe_identity(move identity)
         fail Status.unavailable("random source unavailable")
     }
     let nonce: u64 = std.bytes.load_u64_be(raw_nonce.view_of(), 0)
     let connect_deadline: u64 = http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)
     let socket: ChannelWire = try {
         if config.authority_override is .Some {
-            ChannelWire.Routed(open_routed_socket(config, connect_deadline)?)
+            ChannelWire.Routed(open_routed_socket(config, move identity, connect_deadline)?)
+        } else if config.url.scheme is .Https && (identity is .Some || config.sni_override is .Some
+            || !config.expected_uri_sans.is_empty()) {
+            let settings = channel_tls_config(config, move identity)?
+            ChannelWire.Origin(http.H2Socket.connect_tls(config.url, config.policy, move settings,
+                config.h2, connect_deadline)?)
         } else {
+            wipe_identity(move identity)
             ChannelWire.Origin(http.H2Socket.connect(config.url, config.policy, config.roots, config.h2, connect_deadline)?)
         }
     } catch { err => fail channel_fetch_status(err) }

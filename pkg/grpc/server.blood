@@ -36,6 +36,7 @@ pub enum CancelCause {
 /// Per-call handle passed to handler hooks. Handlers queue response metadata/messages/status;
 /// the connection driver frames and sends them after the hook returns.
 pub struct ServerCall {
+    priv peer_cert: Option<Vec<u8>> = .None
     priv conn_id: u64 = 0u64
     priv stream: u32
     priv path: str
@@ -100,6 +101,32 @@ pub fn ServerCall.id(c: ServerCall) -> u32 { c.stream }
 pub fn ServerCall.conn_id(c: ServerCall) -> u64 { c.conn_id }
 
 priv fn server_call_set_conn_id(mut c: ServerCall, id: u64) { c.conn_id = id }
+
+priv fn owned_peer_cert(leaf: Option<[u8]>) -> Option<Vec<u8>> {
+    match leaf { .Some(der) => .Some(der.to_vec()), .None => .None }
+}
+
+/// Borrow the TLS-verified client leaf DER. None for cleartext or unauthenticated clients.
+pub fn ServerCall.peer_cert_der(c: ServerCall) -> Option<[u8]> {
+    match c.peer_cert { .Some(der) => .Some(der.view_of()), .None => .None }
+}
+
+/// Supported RFC 5280 subject alternative names in certificate order. Empty if the client
+/// did not authenticate with a certificate or its names could not be parsed.
+pub fn ServerCall.peer_sans(c: ServerCall) -> Vec<tls.Cert.San> {
+    let .Some(der) = c.peer_cert_der() else { return [] }
+    let cert = tls.Cert.parse(der) ?? return []
+    cert.sans(der) ?? []
+}
+
+/// URI SANs from the verified client certificate, without normalization or deduplication.
+pub fn ServerCall.peer_uri_sans(c: ServerCall) -> Vec<str> {
+    let uris: Vec<str> = []
+    for san in move c.peer_sans() {
+        if move san is .Uri(uri) { uris.push(move uri) }
+    }
+    uris
+}
 
 /// Exact request `:path` (for example `/buildlog.v1.BuildLog/GetRun`).
 pub fn ServerCall.path(c: ServerCall) -> str { c.path.clone() }
@@ -405,6 +432,7 @@ pub trait ServerHandler {
 }
 
 pub struct ServerConnection<H: ServerHandler> {
+    priv peer_cert: Option<Vec<u8>>
     priv socket: http.H2Socket
     priv handler: H
     priv calls: Vec<ServerCall>
@@ -432,7 +460,9 @@ pub fn ServerConnection.new_with_limits<H: ServerHandler>(
     move handler: H,
     limits: EnvelopeLimits,
 ) -> ServerConnection<H> {
+    let peer_cert = owned_peer_cert(socket.peer_cert_der())
     ServerConnection {
+        peer_cert,
         socket,
         handler,
         calls: [],
@@ -457,8 +487,7 @@ pub fn ServerConnection.is_closed<H: ServerHandler>(c: ServerConnection<H>) -> b
 /// once on this explicit close path too.
 pub fn ServerConnection.close<H: ServerHandler>(move c: ServerConnection<H>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids } = move c
-    let conn = ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids }
+    let conn = move c
     conn.disconnect()
     let ServerConnection { socket, .. } = move conn
     http.H2Socket.close(move socket)
@@ -1059,7 +1088,7 @@ pub fn ServerConnection.apply_call_actions<H: ServerHandler>(mut c: ServerConnec
 }
 
 priv fn server_request_call(
-    stream: u32, move head: RequestHead, limits: EnvelopeLimits, request: RequestState,
+    stream: u32, move head: RequestHead, limits: EnvelopeLimits, request: RequestState, peer_cert: Option<Vec<u8>>,
 ) -> (ServerCall, u64) needs { std.sys.Clock } {
     let RequestHead { path, encoding, timeout_ns, accepted_encodings, metadata, .. } = move head
     let now: u64 = if timeout_ns is .Some { std.sys.Clock.now() } else { 0 }
@@ -1068,6 +1097,7 @@ priv fn server_request_call(
         .None => .None,
     }
     let call = ServerCall.new(stream, move path, move metadata, encoding, deadline, limits, request)
+    call.peer_cert = peer_cert.clone()
     server_call_set_accepted_encodings(mut call, accepted_encodings)
     (call, now)
 }
@@ -1091,7 +1121,7 @@ priv fn ServerConnection.on_headers<H: ServerHandler>(
         },
     }
     let .Some(head) = move parsed else { return }
-    let (call, now) = server_request_call(stream, move head, c.limits, request)
+    let (call, now) = server_request_call(stream, move head, c.limits, request, c.peer_cert)
     let accepted_encodings = call.accepted_encodings()
     let preferred = if accepted_encodings.gzip {
         Compression.Gzip

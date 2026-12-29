@@ -2,7 +2,7 @@
 /// bounded envelopes, reusable client `Channel` and `ServerConnection`, typed calls/servers and
 /// affine `Receiver` stream combinators with non-consuming close/close_checked and
 /// channel-mismatch cleanup. Effectful applications can own a socket or bind a managed h2c
-/// server. TLS channels use the configured origin for certificate verification.
+/// or TLS 1.3 server. TLS channels support mTLS and exact URI SAN matching.
 Package {
     name: "grpc"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
