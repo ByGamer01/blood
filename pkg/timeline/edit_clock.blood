@@ -17,26 +17,65 @@ priv struct Run {
 pub struct EditClock {
     priv start: u64
     priv rate: f64
+    priv rate_num: std.u64.Wide
+    priv rate_den: std.u64.Wide
     priv runs: Vec<Run>
 }
 
-/// Cross-canceled `source / delivery` ratio as `f64` for `source >= delivery`, preserving exact
-/// `1.0` on equal rates and exact integer multiples without intermediate double rounding.
-priv fn ratio_f64(source: Timebase, delivery: Timebase) -> f64 {
+/// Cross-canceled `source / delivery` ratio `(num, den)` with `gcd(num, den) == 1`.
+priv fn ratio_wide(source: Timebase, delivery: Timebase) -> (std.u64.Wide, std.u64.Wide) {
     let sn = source.num()
     let sd = source.den()
     let dn = delivery.num()
     let dd = delivery.den()
     let g1 = gcd_u64(sn, dn)
     let g2 = gcd_u64(sd, dd)
-    let rn = (sn / g1).mul_wide(dd / g2)
-    let rd = (sd / g2).mul_wide(dn / g1)
+    ((sn / g1).mul_wide(dd / g2), (sd / g2).mul_wide(dn / g1))
+}
+
+@inline
+priv fn wide_to_f64(w: std.u64.Wide) -> f64 {
+    w.hi.to_f64() * 18446744073709551616.0 + w.lo.to_f64()
+}
+
+priv fn wide_ratio_f64(rn: std.u64.Wide, rd: std.u64.Wide) -> f64 {
     if rn.hi == rd.hi && rn.lo == rd.lo {
         return 1.0
     }
-    let scale = 18446744073709551616.0
-    let r = (rn.hi.to_f64() * scale + rn.lo.to_f64()) / (rd.hi.to_f64() * scale + rd.lo.to_f64())
+    let r = wide_to_f64(rn) / wide_to_f64(rd)
     if r < 1.0 { 1.0 } else { r }
+}
+
+/// Cross-canceled `source / delivery` ratio as `f64` for `source >= delivery`, preserving exact
+/// `1.0` on equal rates and exact integer multiples without intermediate double rounding.
+priv fn ratio_f64(source: Timebase, delivery: Timebase) -> f64 {
+    let (rn, rd) = ratio_wide(source, delivery)
+    wide_ratio_f64(rn, rd)
+}
+
+/// Output span `frames * rate_den / rate_num` as `f64` for `rate_num >= rate_den >= 1`, keeping
+/// exact integer multiples exact instead of dividing by a rounded `f64` rate.
+priv fn native_span_f64(frames: u64, rate_num: std.u64.Wide, rate_den: std.u64.Wide) -> f64 {
+    if rate_num.hi == 0 {
+        let num = rate_num.lo
+        let prod = frames.mul_wide(rate_den.lo)
+        // `rate_den <= rate_num` ensures `prod.hi < num`, so division fits in `u64`.
+        let (q, rem) = try { std.u64.div_rem_wide(prod, num)? } catch {
+            std.DivByZero {} => (0u64, 0u64)
+            std.Overflow {} => (frames, 0u64)
+        }
+        return if rem == 0 { q.to_f64() } else { q.to_f64() + rem.to_f64() / num.to_f64() }
+    }
+    let p = mul_wide_u64(rate_den, frames)
+    let scale = 18446744073709551616.0
+    let numer = (p.0.to_f64() * scale + p.1.to_f64()) * scale + p.2.to_f64()
+    let est = numer / wide_to_f64(rate_num)
+    let q = std.f64.floor(est)
+    if q < scale && cmp_u192(mul_wide_u64(rate_num, q.to_u64()), p) == Ordering.Greater {
+        q
+    } else {
+        est
+    }
 }
 
 /// Starts a clock at source frame `first`, delivering at rational timebase `delivery` from a
@@ -45,7 +84,9 @@ pub fn EditClock.capture_timebase(source: Timebase, delivery: Timebase, first: u
     if source < delivery {
         fail Error.Timeline { detail: "capture is slower than delivery" }
     }
-    EditClock { start: first, rate: ratio_f64(source, delivery), runs: [] }
+    let (rate_num, rate_den) = ratio_wide(source, delivery)
+    let rate = wide_ratio_f64(rate_num, rate_den)
+    EditClock { start: first, rate, rate_num, rate_den, runs: [] }
 }
 
 /// Starts a clock at source frame `first`, delivering at `delivery` from a `source` capture.
@@ -83,7 +124,11 @@ priv fn EditClock.append(mut c: EditClock, to: u64, speed: f64) fails { Error } 
     }
     // The integral of the raised cosine is exactly the trapezoid area. Halve before adding so
     // huge finite speeds cannot overflow the denominator to infinity.
-    let span = (to - base_from).to_f64() / (0.5 * initial + 0.5 * speed)
+    let span = if initial == c.rate && speed == c.rate {
+        native_span_f64(to - base_from, c.rate_num, c.rate_den)
+    } else {
+        (to - base_from).to_f64() / (0.5 * initial + 0.5 * speed)
+    }
     let end = base_start + span
     if !std.f64.is_finite(span) || !(span > 0.0) || !std.f64.is_finite(end) || !(end > start) {
         fail Error.Timeline { detail: "a take must span a positive, representable output duration" }
@@ -136,6 +181,17 @@ priv fn is_unit_speed(r: Run) -> bool {
     r.initial == 1.0 && r.final == 1.0
 }
 
+/// Exact nearest captured frame (halfway ties round up) for a native-rate run starting at output
+/// tick 0, avoiding `f64` ratio drift across half-frame boundaries.
+priv fn native_rate_exposure(origin: u64, frame: u64, num: u64, den: u64) -> u64 {
+    let (q, rem) = try { std.u64.div_rem_wide(frame.mul_wide(num), den)? } catch {
+        std.DivByZero {} => return std.u64.MAX
+        std.Overflow {} => return std.u64.MAX
+    }
+    let offset = if rem >= den - rem { std.u64.saturating_add(q, 1) } else { q }
+    std.u64.saturating_add(origin, offset)
+}
+
 /// Rounds a unit-speed run's fractional phase once at its first output tick and advances by exact
 /// integer ticks so `f - r.start` rounding cannot drift across the half-frame threshold.
 priv fn unit_speed_exposure(start_run: Run, frame: u64) -> u64 {
@@ -186,7 +242,11 @@ pub fn EditClock.exposure(c: EditClock, frame: u64) -> u64 {
     let cap = std.num.max<u64>(c.start, std.u64.saturating_sub(last - 1, rem))
     if find_run_at(c.runs.view_of(), f) is .Some(i) {
         let r = c.runs[i]
-        let raw = if is_unit_speed(r) {
+        let native = r.start == 0.0 && c.rate_num.hi == 0 && r.initial == c.rate
+            && r.final == c.rate
+        let raw = if native {
+            native_rate_exposure(r.from, frame, c.rate_num.lo, c.rate_den.lo)
+        } else if is_unit_speed(r) {
             unit_speed_exposure(r, frame)
         } else {
             add_rounded_offset(r.from, run_offset(r, f))
