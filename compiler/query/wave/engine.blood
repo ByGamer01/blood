@@ -252,7 +252,7 @@ priv enum ReleaseSlot {
 
 /// Move `Portable` bulk containers out of `r` and drop them concurrently across the pool,
 /// always resetting `r.wave`, `r.links`, and `r.members` to empty defaults. `r.cache.maps`
-/// and `r.cache.ordinals.{base_map, tail_map}` hold `std.rt.ReadView` (`!Portable`) and stay
+/// and `r.cache.ordinals.{base_map, tail_map, lookup.rv}` hold `!Portable` `ReadView`s and stay
 /// on `r.cache` (already closed) for the caller's replacement.
 priv fn release_bulk_par(mut r: PinnedQuery, domains: StageDomains) needs { std.tasks.Tasks } {
     let bulk: Vec<ReleaseSlot> = Vec.with_capacity<ReleaseSlot>(20)
@@ -310,9 +310,9 @@ priv fn release_bulk_par(mut r: PinnedQuery, domains: StageDomains) needs { std.
     if r.cache.ordinals.hashes.len() != 0 {
         bulk.push(ReleaseSlot.U64s(std.mem.replace<Vec<u64>>(mut r.cache.ordinals.hashes, Vec.new<u64>())))
     }
-    if r.cache.ordinals.lookup.len() != 0 || r.cache.ordinals.frames.len() != 0 ||
+    if r.cache.ordinals.lookup.slots != 0 || r.cache.ordinals.frames.len() != 0 ||
         r.cache.ordinals.instances.len() != 0 || r.cache.ordinals.missing.len() != 0 {
-        let lookup = std.mem.replace<Vec<u8>>(mut r.cache.ordinals.lookup, Vec.new<u8>())
+        let lookup = std_hints_take_owned(mut r.cache.ordinals.lookup)
         let frames = std.mem.replace<Vec<InternFrame>>(mut r.cache.ordinals.frames, Vec.new<InternFrame>())
         let instances = std.mem.replace<Map<blood_core.DefId, Vec<u32>>>(mut r.cache.ordinals.instances, Map.new<blood_core.DefId, Vec<u32>>())
         let missing = std.mem.replace<Map<u32, Vec<blood_core.Facet>>>(mut r.cache.ordinals.missing, Map.new<u32, Vec<blood_core.Facet>>())
@@ -838,7 +838,7 @@ priv enum AncestorScope {
 /// When the delta from `base` to `before` is purely additive (only `DefEvent.Create` events, no
 /// changed existing member or asset inputs, and below `COLD_BAILOUT_TOUCHED`) and stripping newly
 /// created unspecialized `.Member` roots from `request.scope` leaves a non-empty strict subset with
-/// matching `access_only_roots` parity and `seal_coverage` equal to `seal.coverage`, return
+/// matching `check_and_access_roots` parity and `seal_coverage` equal to `seal.coverage`, return
 /// `touched` so `open_ancestor_cache` can also confirm no cached memo reads any changed input.
 priv fn ancestor_roots_subset(
     mut owner: blood.store_v2.Session,
@@ -876,7 +876,7 @@ priv fn ancestor_roots_subset(
     }
     if kept.len() == 0 || kept.len() == products.len() { return .None }
     let kept_scope = QueryScope.Roots(move kept)
-    if access_only_roots(request.scope) != access_only_roots(kept_scope) { return .None }
+    if check_and_access_roots(request.scope) != check_and_access_roots(kept_scope) { return .None }
     if seal_coverage(QueryRequest { scope: move kept_scope, ..request.clone() }) != seal.coverage {
         return .None
     }

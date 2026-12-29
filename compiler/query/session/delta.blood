@@ -111,6 +111,16 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
         expected_in_bucket[b] += 1u32
         unit_idx_to_meta.push(ri)
     }
+    let seen_stub_keys = Set.with_capacity<DevKey>(manifest.stubs.len())
+    for s in manifest.stubs {
+        if row_by_key.contains(s.key) || !seen_stub_keys.insert(s.key) ||
+            s.unit_index >= manifest.total_units || seen_uidx[s.unit_index] ||
+            (s.content_digest.a | s.content_digest.b | s.content_digest.c | s.content_digest.d) == 0 {
+            saw_corrupt = true
+            return .None
+        }
+        seen_uidx[s.unit_index] = true
+    }
     for b in 0..CLOSE_BUCKETS {
         if manifest.buckets[b].count != expected_in_bucket[b] {
             saw_corrupt = true
@@ -204,6 +214,21 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
                 dirty.push((mi, unit_idx_to_meta[mi], got_checked))
             }
         }
+        for s in manifest.stubs {
+            let p = s.key.instance()
+            if close_wave_checks_product(wave, same_base_selection, same_base_ranked_settled, .Exact(p)) {
+                if close_live_facet_digest(mut cache, mut wave, p, .CheckedUnit) != .Some(s.checked_digest) {
+                    close_set_miss(mut cache, .UnitSetChanged)
+                    return .None
+                }
+            }
+            if close_wave_checks_binding(wave, same_base, .Some(s.key.id)) {
+                if close_live_binding_digest(mut owner, env.pin, wave, s.key.id) != .Some(s.binding_digest) {
+                    close_set_miss(mut cache, .BindingChanged)
+                    return .None
+                }
+            }
+        }
     }
     if dirty.len() > 4 && dirty.len() > units_meta.len() / 2 { close_set_miss(mut cache, .TooManyDirty); return .None }
     if dirty_contracts.len() > 4 && dirty_contracts.len() > contracts.len() / 2 { close_set_miss(mut cache, .TooManyDirty); return .None }
@@ -227,6 +252,7 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
         let unit_hashes = Set.with_capacity<blood.Hash>(manifest.total_units)
         if manifest.dispatch_hash is .Some(dh) { let _ = unit_hashes.insert(dh) }
         for mi in 0..units_meta.len() { let _ = unit_hashes.insert(units_meta[mi].content) }
+        for s in manifest.stubs { let _ = unit_hashes.insert(s.content) }
         let digest_buf: Vec<u8> = []
         for (mi, _ri, new_checked) in dirty {
             let ukey = units_meta[mi].key
@@ -244,8 +270,9 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
             let qual = if binding.pkg == "std" && header.std_trusted { label } else { "${binding.pkg}:$label" }
             let sym = close_symbol(ukey, qual, answer.spec ?? answer.id)
             let lu = blood.link.LinkUnit {
-                id: answer.id, unit: answer.unit, refs: answer.refs, nominals: []
-                origin: close_origin(answer.origin), symbol: .Some(sym), inst_digest: answer.inst_digest
+                id: answer.id, unit: move answer.unit, refs: move answer.refs, nominals: []
+                origin: close_origin_owned(move answer.origin), symbol: .Some(sym),
+                inst_digest: answer.inst_digest, cond_rt_bits: answer.cond_rt_bits,
             }
             let uid = blood.link.unit_id_of(lu)
             if uid != units_meta[mi].id { close_set_miss(mut cache, .UnitSetChanged); return .None }
@@ -268,29 +295,40 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
         saw_corrupt = true
         return .None
     }
-    let .Some(tail_plain) = close_frame_decode(.Tail, tail_raw.view_of(), .Some(manifest.tail_digest)) else {
+    // Verify the tail trailer before reading any unit bucket so a damaged tail fails with zero
+    // buckets read or inflated; defer inflation to overlap with buckets when no fn sig changed.
+    let .Some((tail_end, _)) = close_frame_verify(
+        .Tail, tail_raw.view_of(), .Some(manifest.tail_digest),
+    ) else {
         saw_corrupt = true
         return .None
     }
-    let decomp_bytes: u64 = tail_plain.len()
-    cache.stats.close = .Some(blood.drive_core.CloseProfile { decompressed_bytes: decomp_bytes })
-    let .Some(tail) = (try blood_core.unpacked_within<CloseTailWire>(tail_plain.view_of(), QUERY_UNPACK_LIMIT)).ok() else {
-        saw_corrupt = true
-        return .None
-    }
-    let sig_len = tail.sigs.sigs.len()
-    let .Some(def_rows) = close_validate_tail_def_rows(tail) else {
-        saw_corrupt = true
-        return .None
-    }
+    let decomp_bytes: u64 = 0u64
+    let early_tail: Option<(CloseTailWire, Map<blood.Hash, u32>)> = .None
     // Validate and patch changed plain-fn signature rows before reading the 64 unit buckets so an
     // ineligible signature edit falls back without unpacking clean unit payloads.
     if dirty_fn_sigs.len() != 0 {
+        let tail_out = close_decode_tail(tail_raw.view_of(), tail_end)
+        tail_raw = []
+        if tail_out.plain_len is .Some(n) {
+            decomp_bytes = n
+            cache.stats.close = .Some(blood.drive_core.CloseProfile {
+                decompressed_bytes: decomp_bytes,
+            })
+        }
+        let .Some((patched_tail, patched_rows)) = move tail_out.body else {
+            saw_corrupt = true
+            return .None
+        }
         let bakes_path = close_bakes_path(env.disk_dir, header.key, manifest.bakes_digest)
-        if !close_patch_dirty_fn_sigs(mut tail, def_rows, units_meta.view_of(), uidx_to_meta.view_of(), move dirty_fn_sigs, bakes_path, manifest.bakes_digest, mut bakes, mut saw_corrupt) {
+        if !close_patch_dirty_fn_sigs(
+            mut patched_tail, patched_rows, units_meta.view_of(), uidx_to_meta.view_of(),
+            move dirty_fn_sigs, bakes_path, manifest.bakes_digest, mut bakes, mut saw_corrupt,
+        ) {
             close_set_miss(mut cache, .ContractChanged)
             return .None
         }
+        early_tail = .Some((move patched_tail, move patched_rows))
     }
     let decode_jobs: Vec<CloseBucketDecodeJob> = []
     let buckets_read: u64 = 0
@@ -308,16 +346,30 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
     }
     let dirty_count: u64 = dirty.len()
     let clean_decoded: u64 = std.u64.saturating_sub(units_meta.len(), dirty_count)
-    let decoded_buckets: Vec<Option<(u64, u64, Vec<CloseBucketItem>)>> = if decode_jobs.len() >= CLOSE_PAR_BUCKETS_MIN && manifest.total_units >= CLOSE_PAR_UNITS_MIN {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            std.tasks.par_map_dynamic(decode_jobs.view_of(), 1u64, close_decode_bucket_job)
-        }
+    let workers = if decode_jobs.len() >= CLOSE_PAR_BUCKETS_MIN &&
+        manifest.total_units >= CLOSE_PAR_UNITS_MIN {
+        CLOSE_ENCODE_WORKERS_MAX
     } else {
-        let out: Vec<Option<(u64, u64, Vec<CloseBucketItem>)>> = Vec.with_capacity(decode_jobs.len())
-        for job in decode_jobs { out.push(close_decode_bucket_job(job)) }
-        out
+        1u64
     }
-    decode_jobs = []
+    let (tail_pair, decoded_buckets) = match move early_tail {
+        .Some(pair) => {
+            let rows = close_decode_buckets(decode_jobs.view_of(), workers)
+            decode_jobs = []
+            (Option.Some(move pair), move rows)
+        }
+        .None => {
+            let (tail_out, rows) = close_decode_all(
+                tail_raw.view_of(), tail_end, decode_jobs.view_of(), workers,
+            )
+            tail_raw = []
+            decode_jobs = []
+            if tail_out.plain_len is .Some(n) {
+                decomp_bytes = std.u64.saturating_add(decomp_bytes, n)
+            }
+            (move tail_out.body, move rows)
+        }
+    }
     let decoded_clean: u64 = 0
     for maybe_bucket in decoded_buckets {
         if maybe_bucket is .Some((b, plain_len, _)) {
@@ -330,6 +382,11 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
         buckets_read,
         decompressed_bytes: decomp_bytes,
     })
+    let .Some((tail, def_rows)) = move tail_pair else {
+        saw_corrupt = true
+        return .None
+    }
+    let sig_len = tail.sigs.sigs.len()
     let slots: Vec<Option<FinalUnit>> = [Option<FinalUnit>.None for _ in 0..manifest.total_units]
     let filled = 0u64
     match (dispatch_unit_opt, manifest.dispatch_hash, move tail.dispatch_unit) {
@@ -355,6 +412,31 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
             saw_corrupt = true
             return .None
         }
+    }
+    let stub_units = move tail.stub_units
+    if stub_units.len() != manifest.stubs.len() {
+        saw_corrupt = true
+        return .None
+    }
+    let stub_pos: u64 = 0
+    for (uidx, sw) in move stub_units {
+        let want = manifest.stubs[stub_pos]
+        stub_pos += 1
+        if uidx != want.unit_index || uidx >= manifest.total_units || slots[uidx] is .Some(_) {
+            saw_corrupt = true
+            return .None
+        }
+        if sw.id != want.id || !sw.content.eq(want.content) || !sw.content_digest.eq(want.content_digest) {
+            saw_corrupt = true
+            return .None
+        }
+        let fu = close_unit_from_wire(move sw)
+        if !fu.content_digest.eq(raw_unit_content_digest(fu.unit.unit)) || fu.id != blood.link.unit_id_of(fu.unit) {
+            saw_corrupt = true
+            return .None
+        }
+        slots[uidx] = .Some(move fu)
+        filled += 1
     }
     let seen_bucket_item = Vec.filled<bool>(manifest.total_units, false)
     for maybe_bucket in move decoded_buckets {
@@ -468,7 +550,10 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
         lineages: move sw.lineages, slot: move sw.slot, defs: move sw.defs, sigs: move sw.sigs
         edges: move sw.edges, names: move sw.names, edge_lens: move sw.edge_lens
         slot_index: move sw.slot_index
-        shells: [match s { .Some((flags, packet)) => .Some(blood.ShellValue { flags, packet }), .None => .None } for s in sw.shells]
+        shells: [match move s {
+            .Some((flags, packet)) => .Some(blood.ShellValue { flags, packet: move packet })
+            .None => .None
+        } for s in move sw.shells]
     }
     let (test_cones, test_case_plans) = if inputs.request.roots is .Tests {
         (inputs.cones.clone(), inputs.cases.clone())
@@ -519,7 +604,8 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
         let encode_ok = true
         let encoded: Vec<Option<CloseEncodedBucket>> = if need_tail {
             let workers = if plans.len() >= 1u64 && dirty_bucket_units >= CLOSE_PAR_UNITS_MIN { CLOSE_ENCODE_WORKERS_MAX } else { 1u64 }
-            let (tail_enc, rows) = close_encode_all(program, dispatch_unit_opt, units_meta.view_of(), plans.view_of(), workers)
+            let stub_indices: Vec<u64> = [s.unit_index for s in manifest.stubs]
+            let (tail_enc, rows) = close_encode_all(program, dispatch_unit_opt, stub_indices.view_of(), units_meta.view_of(), plans.view_of(), workers)
             match move tail_enc {
                 .Some((framed, digest)) => {
                     manifest.tail_digest = digest
@@ -568,6 +654,7 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
                     std_meta_seen: manifest.std_meta_seen, request: manifest.request.clone()
                     entry: std.mem.replace(mut manifest.entry, .Exports { exports: [] })
                     total_units: manifest.total_units, dispatch_hash: manifest.dispatch_hash
+                    stubs: std.mem.take(mut manifest.stubs)
                     tail_digest: manifest.tail_digest
                     bindings_digest: manifest.bindings_digest
                     contracts_digest: manifest.contracts_digest

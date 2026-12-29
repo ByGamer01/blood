@@ -165,7 +165,10 @@ priv fn pkg_git_export_workspace_manifests_staged(
 priv fn pkg_git_validate_export_args(mirror: str, commit: str, dest: str) fails { PkgFault } {
     if mirror == "" { fail PkgFault { why: "Git mirror path is empty" } }
     if dest == "" { fail PkgFault { why: "export destination path is empty" } }
-    if !pkg_git_is_commit_sha(commit) { fail PkgFault { why: "invalid Git commit SHA (expected 40 lowercase hex chars): $commit" } }
+    if !pkg_git_is_commit_sha(commit) {
+        let why = "invalid Git commit SHA (expected 40 or 64 lowercase hex chars): $commit"
+        fail PkgFault { why }
+    }
 }
 
 priv fn pkg_git_resolve_export_mirror(mirror: str) -> (str, str) needs { std.sys.Fs } fails { PkgFault } {
@@ -181,7 +184,9 @@ priv fn pkg_git_resolve_export_mirror(mirror: str) -> (str, str) needs { std.sys
 /// and verify `commit` is present locally.
 priv fn pkg_git_verify_export_mirror(mirror_clean: str, mirror_abs: str, commit: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
     pkg_git_export_recheck_mirror(mirror_clean, mirror_abs)?
-    if pkg_git_local_commit(mirror_abs, commit) is .None { fail PkgFault { why: "Git commit $commit is not present in mirror" } }
+    if pkg_git_local_exact_commit(mirror_abs, commit) is .None {
+        fail PkgFault { why: "Git commit $commit is not present in mirror" }
+    }
 }
 
 priv fn pkg_git_prepare_export_parent(dest: str) -> (str, str) needs { std.sys.Fs } fails { PkgFault } {
@@ -201,7 +206,7 @@ priv struct PkgGitStageDir { priv raw: str, priv root: str, priv work_tree: str 
 /// via `pkg_git_remove_tree`.
 priv fn pkg_git_create_staging_dir(parent_dir: str, prefix: str, label: str) -> PkgGitStageDir needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
     let raw = try { std.os.temp_dir(parent_dir, prefix)? } catch {
-        std.os.Errno { code } => fail PkgFault { why: "cannot create $label staging directory: errno $code" }
+        std.os.Errno { code } => fail PkgFault { why: "cannot create $label staging directory: ${blood.drive_core.io_code_text(parent_dir, code)}" }
     }
     errdefer pkg_git_remove_tree(raw)
     let root = try { std.sys.Fs.resolve(raw)? } catch {
@@ -344,7 +349,7 @@ priv fn pkg_git_export_workspace_manifests(
 priv fn pkg_workspace_member_raw_ok(member: str) -> bool {
     if member == "" || member.starts_with("/") || member.contains("\\") { return false }
     if std.text.find_byte_in(member, 0, member.len(), 0u8) < member.len() { return false }
-    if member.len() >= 2 && blood.drive_core.ascii_is_alpha(member.byte(0)) && member.byte(1) == ':' { return false }
+    if member.len() >= 2 && std.text.is_ascii_alpha(member.byte(0)) && member.byte(1) == ':' { return false }
     for seg in member.split("/") {
         if seg == ".." { return false }
     }

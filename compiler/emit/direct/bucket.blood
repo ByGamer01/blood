@@ -30,7 +30,7 @@ pub struct DirectBucketJob {
     buf_facts_global: bool = false
     /// Sorted nonzero `clean_buf_params` masks for this shard's members, leaves and referenced callees.
     ext_clean: Vec<(blood.link.UnitId, u64)> = []
-    /// Sorted nonzero `never_static_params` masks for this shard's members.
+    /// Sorted nonzero `never_static_params` masks for this shard's members and mirrored leaves.
     ext_never_static: Vec<(blood.link.UnitId, u64)> = []
     /// Small pure baked constants this shard references, mirrored as `available_externally`
     /// definitions so `-O3` folds their loads, bounds checks, and loops without LTO.
@@ -104,12 +104,14 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     // Walk back-to-front so the last row per non-runtime UnitId wins for both ABI and failure
     // set, never leaving a superseded `Some(fs)` or its failure nominal when a later row is `None`.
     let switch_arm_inline_ids = Set.new<blood.link.UnitId>()
+    let with_capacity_empty_ids = Set.new<blood.link.UnitId>()
     let callees_v = table.callees
     for _i in 0..callees_v.len() {
         let ce = callees_v.pop() ?? break
         if !rt_callee_ids.contains(ce.id) && !callee_by_id.contains(ce.id) {
             callee_by_id.insert(ce.id, ce.abi)
             if ce.switch_arm_inline { let _ = switch_arm_inline_ids.insert(ce.id) }
+            if ce.with_capacity_empty { let _ = with_capacity_empty_ids.insert(ce.id) }
             if ce.failure is Option.Some(fs) { blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fs); failure_by_id.insert(ce.id, fs) }
         }
     }
@@ -129,7 +131,7 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     let env = blood.link.DirectEmitEnv {
         callee_by_id, failure_by_id, nominal_by_id, const_by_id, rt_by_name: env_rt_by_name,
         rt_index, rt_type_deps, label_by_id, blame_by_id, nominal_label_by_id,
-        nominal_hash_by_id, switch_arm_inline_ids,
+        nominal_hash_by_id, switch_arm_inline_ids, with_capacity_empty_ids,
     }
     let opts = blood.link.UnitDirectOptions {
         target: target_str.clone(), located: false, unchecked_bounds,
@@ -204,8 +206,9 @@ priv fn emit_verified_direct_unit(
     compiler.emit_fn_unit_in_shard(verified.into_input(), mut shard_md, mut shard_glue)?
 }
 
-/// Whether `refs` reaches `std.Box<T>` through `env.nominal_by_id`, so the unit's shard mirrors
-/// `box_alloc_cell` / `buf_free_sized` and their `@inline(always)` fast paths.
+/// Whether `refs` reaches `std.Box<T>` or a recursive-enum cell through `env.nominal_by_id`, so
+/// the unit's shard mirrors `box_alloc_cell` / `buf_free_sized` and their `@inline(always)` fast
+/// paths.
 priv fn emit_direct_refs_reach_std_box(
     refs: Vec<Option<blood.link.DefRef>>,
     env: blood.link.DirectEmitEnv,
@@ -221,6 +224,7 @@ priv fn emit_direct_refs_reach_std_box(
         let lid = seen[cursor]
         cursor += 1u64
         let Option.Some(nom) = env.nominal_by_id.get_view(lid) else { continue }
+        if blood.link.nominal_has_rec_cells(nom) is Option.Some(true) { return true }
         match nom {
             blood.link.NominalLayout.Struct { fields, field_ranges, types, defs } => {
                 if compiler.is_std_box_struct(fields, field_ranges, types) { return true }
@@ -394,7 +398,8 @@ priv fn emit_direct_run_bucket_core(
             }
         }
     }
-    let facts = if job.buf_facts_global {
+    let buf_facts_global = job.buf_facts_global
+    let facts = if buf_facts_global {
         emit_direct_buf_facts_from_job(job.ext_clean, job.ext_never_static)
     } else {
         emit_direct_buf_facts(ids, counted, decs, pool.cands, raw_idxs, private_ids, ctx.env.nominal_by_id)
@@ -487,8 +492,12 @@ priv fn emit_direct_run_bucket_core(
                 }
                 for li in 0..uin.leaves.len() {
                     if li < attached.len() {
-                        let k = leaf_idx.get_cloned(attached[li]) ?? fail compiler.BodyGap { reason: "an attached leaf is not in its shard's leaf table" }
+                        let lid = attached[li]
+                        let k = leaf_idx.get_cloned(lid) ?? fail compiler.BodyGap { reason: "an attached leaf is not in its shard's leaf table" }
                         uin.leaves[li].source = pool.sources[kept[k]].clone()
+                        if buf_facts_global {
+                            uin.leaves[li].never_static_params = facts.never_static.get_cloned(lid) ?? 0u64
+                        }
                     }
                 }
                 if private_ids.contains(ids[idx]) { self_sym = uin.self_sym.fn_sym.raw.clone() }
@@ -527,6 +536,11 @@ priv fn emit_direct_run_bucket_core(
     let (glue_defs, glue_support) = emit_extract_shard_glue(mut assembly)
     try { emit_mirror_shard_consts(mut assembly, move job.const_mirrors)? } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }
+    }
+    if compiler.target_from_triple(ctx.target) is .Some(lt) {
+        try { compiler.shard_add_elf_pie_flags(mut assembly, lt, ctx.opts.rt_mode)? } catch {
+            compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }
+        }
     }
     let shard_ir = try { compiler.shard_finish(assembly, compiler.ShardConfig { target: ctx.target.clone() })? } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }
