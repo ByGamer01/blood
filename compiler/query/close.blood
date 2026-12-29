@@ -444,6 +444,13 @@ priv fn stub_bake_vm_string_allocator(symbol: compiler.SymbolName, mut answer: I
     true
 }
 
+/// Referenced constant `DefId` at `i` (skipping `.QuoteDef`); requires matching `refs` lengths.
+priv fn close_const_ref_id(body: InstanceBody, i: u64) -> Option<blood_core.DefId> {
+    let .Some(h) = body.refs[i] else { return .None }
+    if body.unit.refs[i] is .QuoteDef { .. } { return .None }
+    if blood.ingest.slot_handle_lineage(h) is .Some(lin) { .Some(as_id(lin)) } else { .None }
+}
+
 fn close_step<R: blood_core.Reads + FrontReads>(
     mut ctx: R,
     mut f: Frontier,
@@ -492,10 +499,7 @@ fn close_step<R: blood_core.Reads + FrontReads>(
                 // The entry graph omits constants used only by runtime helpers.
                 let waiting: Option<blood_core.ReadFault> = .None
                 for i in 0..answer.refs.len() {
-                    let .Some(h) = answer.refs[i] else { continue }
-                    if answer.unit.refs[i] is .QuoteDef { .. } { continue }
-                    if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
-                        let id = as_id(lin)
+                    if close_const_ref_id(answer, i) is .Some(id) {
                         if f.baking == .Some(id) { cone.cyclic = true }
                         let bake = try { close_const(mut ctx, mut f.rows, mut f.data, mut cone.constants, id, f.baking is .Some(_))? } catch {
                             fault => { record_need(mut ctx, mut waiting, fault)?; continue }

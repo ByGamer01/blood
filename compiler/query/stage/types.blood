@@ -1156,8 +1156,13 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(
         if header {
             qt_header_core(closed.sig_view(member.row.to_u64()).hash, move witnesses)
         } else {
+            let folded = witness_lineages(checked.folded_rows.view_of(), closed, member.id)?
+            let op_folded: Vec<Vec<blood.ingest.Lineage>> = Vec.with_capacity(checked.op_folded_rows.len())
+            for frows in checked.op_folded_rows {
+                op_folded.push(witness_lineages(frows.view_of(), closed, member.id)?)
+            }
             let law = qt_law_body(checked, move source.form, move source.targets)
-            let types = qt_checked(move checked, as_lineage(member.id), closed.sig_view(member.row.to_u64()), closed, names.pre_rows, member.body_kind, move impl_written_ops, move witnesses)
+            let types = qt_checked(move checked, as_lineage(member.id), closed.sig_view(member.row.to_u64()), closed, names.pre_rows, member.body_kind, move impl_written_ops, move witnesses, move folded, move op_folded)
             qt_access_hints(mut ctx, member.id, types, closed)
             blood_core.Answer.Ready(blood_core.packed(CheckCore { types, law, bounds }))
         }

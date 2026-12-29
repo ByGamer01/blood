@@ -1226,7 +1226,14 @@ priv struct InstOutcome {
     priv source_id: blood_core.DefId
     priv source_name: Option<blood_core.DefName> = .None
     priv source_def_hash: blood.Hash
-    priv spliced: Vec<blood_core.DefId> = []
+    priv spliced: Vec<blood_core.DefId>
+}
+
+priv fn inst_take_op(mut ops: Vec<Vec<u8>>, mut op_spliced: Vec<Vec<blood_core.DefId>>, idx: u64) -> (blood.cfg.Cfg, Vec<blood_core.DefId>) fails { blood_core.ReadFault, ConductFault } {
+    if op_spliced.len() != ops.len() { fail .Inconsistent }
+    let raw = ops.swap_remove(idx) ?? fail inst_gap()
+    let prov = op_spliced.swap_remove(idx) ?? fail inst_gap()
+    (decode_answer<blood.cfg.Cfg>(raw.view_of())?, move prov)
 }
 
 /// A lifted callback's solve. The request carries the callback's whole graph and row table, so
@@ -1253,6 +1260,8 @@ priv fn inst_lifted<R: blood_core.Reads + FrontReads>(
         scanned: .None
         source_id: as_id(row.lin)
         source_def_hash: row.def_hash
+        // Lifted callbacks are only reached from their parent unit, which carries their provenance.
+        spliced: []
     }
 }
 
@@ -1300,13 +1309,12 @@ priv fn inst_derived_default<R: blood_core.Reads + FrontReads>(
     let .Some(raw_unit) = move unit_bytes else { fail .Inconsistent }
     let trait_access = decode_answer<AccessUnit>(raw_unit)?
     let .Solved(trait_member) = move trait_access else { fail .Inconsistent }
-    let BodyMemberSealed { lin: tlin, def_hash: thash, kind: tkind, spliced: trait_spliced, .. } = move trait_member
+    let BodyMemberSealed { lin: tlin, def_hash: thash, kind: tkind, .. } = move trait_member
     if tlin != as_lineage(trait_id) || thash != trait_def_hash {
         fail .Inconsistent
     }
-    let .ImplOps { ops: trait_ops, slot_lineages: trait_slots, .. } = move tkind else { fail inst_gap() }
-    let raw = trait_ops.swap_remove(default_idx.to_u64()) ?? fail inst_gap()
-    let body = decode_answer<blood.cfg.Cfg>(raw.view_of())?
+    let .ImplOps { ops: trait_ops, slot_lineages: trait_slots, op_spliced: trait_op_spliced, .. } = move tkind else { fail inst_gap() }
+    let (body, trait_spliced) = inst_take_op(mut trait_ops, mut trait_op_spliced, default_idx.to_u64())?
     let (solved, def_syms) = inst_specialize(
         mut ctx, trait_id, trait_key, move body, trait_slots, false, .None, false,
     )?
@@ -1360,23 +1368,18 @@ priv fn inst_apply<R: blood_core.Reads + FrontReads>(
         }
         .Template { cfg, slot_lineages, has_contract_bounds } => (cfg, slot_lineages, has_contract_bounds)
         .Deferred { cfg, slot_lineages, has_contract_bounds } => (cfg, slot_lineages, has_contract_bounds)
-        .ImplOps { ops, slot_lineages, written_ops } => {
+        .ImplOps { ops, slot_lineages, written_ops, op_spliced } => {
             // Decode only the requested method; sibling ops stay packed.
             let op = req_key.op ?? fail inst_gap()
-            if written_ops is .Some(wops) {
+            let idx = if written_ops is .Some(wops) {
                 match blood.impl_dense_op(wops, op) {
-                    .Some(dense) => {
-                        let raw = ops.swap_remove(dense.to_u64()) ?? fail inst_gap()
-                        let body = decode_answer<blood.cfg.Cfg>(raw.view_of())?
-                        (move body, slot_lineages, false)
-                    }
+                    .Some(dense) => dense.to_u64()
                     .None => return inst_derived_default(mut ctx, row, move req_key)?
                 }
-            } else {
-                let raw = ops.swap_remove(op.to_u64()) ?? fail inst_gap()
-                let body = decode_answer<blood.cfg.Cfg>(raw.view_of())?
-                (move body, slot_lineages, false)
-            }
+            } else { op.to_u64() }
+            let (body, op_prov) = inst_take_op(mut ops, mut op_spliced, idx)?
+            spliced = move op_prov
+            (move body, slot_lineages, false)
         }
         .Header { .. } | .Intrinsic { .. } => fail inst_gap()
     }
@@ -1483,7 +1486,7 @@ priv fn inst_access<R: blood_core.Reads + FrontReads>(
             inst_apply(mut ctx, row, move req_key, move member)?
         }
         .Some(.Value(body)) => {
-            let ValueBody { lin, def_hash, cfg, slot_lineages, slot_hashes } = move body
+            let ValueBody { lin, def_hash, cfg, slot_lineages, slot_hashes, spliced } = move body
             let own_sub: blood.DefSubject = .Definition { hi: id.hi, lo: id.lo }
             if lin != row.lin || def_hash != row.def_hash || !req_key.is_plain() ||
                 req_key.def != own_sub { fail .Inconsistent }
@@ -1496,6 +1499,7 @@ priv fn inst_access<R: blood_core.Reads + FrontReads>(
                 scanned: .None
                 source_id: id
                 source_def_hash: row.def_hash
+                spliced: move spliced
             }
         }
         .None => fail .Inconsistent

@@ -551,18 +551,6 @@ priv fn body_package_grant<R: blood_core.Reads + FrontReads>(
     grant
 }
 
-priv fn body_binding_package_grant<R: blood_core.Reads + FrontReads>(
-    mut ctx: R,
-    id: blood_core.DefId,
-    mut package_cache: Map<str, PackageGrant>,
-) -> (blood_core.DefName, PackageGrant) fails { blood_core.ReadFault } {
-    let .Some(name) = FrontReads.binding(mut ctx, id)? else {
-        fail blood_core.ReadFault.Inconsistent
-    }
-    let grant = body_package_grant(mut ctx, name.pkg, mut package_cache)?
-    (move name, grant)
-}
-
 /// Resolves the trait and optional attached target named by a primary derive stub (never a
 /// companion placeholder) from one reflection read, failing closed with `ReadFault.Inconsistent`
 /// if the reflected declaration is not a valid primary stub.
@@ -594,49 +582,41 @@ priv fn body_intersect_derive_trait_grant<R: blood_core.Reads + FrontReads>(
     mut chain_hops: Vec<(blood_core.DefId, blood_core.DefName)>,
     mut cone_pkgs: Vec<str>,
 ) -> Option<u32> fails { blood_core.ReadFault } {
-    let seen = Set.new<blood_core.DefId>()
+    let chain = resolve_deriver_chain(mut ctx, trait_id)?
+    let chain_seen = Set.new<str>()
     let any_vouched_std = false
-    loop (current: blood_core.DefId = trait_id, combined: Option<u32> = granted, hop: DeriverHop = .RootTrait) {
-        if !seen.insert(current) { fail blood_core.ReadFault.Inconsistent }
-        let (hop_name, hop_grant) = body_binding_package_grant(mut ctx, current, mut package_cache)?
-        if hop_grant is .VouchedStd { any_vouched_std = true }
-        if hop_name.pkg != own_pkg && !chain_pkgs.contains(hop_name.pkg) {
+    let leaf_vouched_std = false
+    let acc = granted
+    for (hop_id, hop_name) in move chain.hops {
+        let hop_grant = body_package_grant(mut ctx, hop_name.pkg, mut package_cache)?
+        leaf_vouched_std = hop_grant is .VouchedStd
+        if leaf_vouched_std { any_vouched_std = true }
+        if hop_name.pkg != own_pkg && !chain_seen.contains_str(hop_name.pkg) {
+            let _ = chain_seen.insert(hop_name.pkg.clone())
             chain_pkgs.push(hop_name.pkg.clone())
         }
-        chain_hops.push((current, move hop_name))
-        let next_combined = match hop_grant {
-            .External(ceiling) => body_intersect_grant(combined, ceiling)
-            .Unbounded | .VouchedStd => combined
-        }
-        let current_def = reflect_read(mut ctx, current)?.def
-        match deriver_step(current_def)? {
-            .Forward(next) => continue(next, next_combined, .Forwarded)
-            .Executable => match hop {
-                .Forwarded => {
-                    if hop_grant is .VouchedStd { break next_combined }
-                    let prov_id = if any_vouched_std { current } else { trait_id }
-                    let prov = expand_provenance_required(mut ctx, prov_id)?
-                    let acc = next_combined
-                    for pkg in prov.pkgs {
-                        if !cone_pkgs.contains(pkg) { cone_pkgs.push(pkg.clone()) }
-                        if body_package_grant(mut ctx, pkg, mut package_cache)? is .External(ceiling) {
-                            acc = body_intersect_grant(acc, ceiling)
-                            if pkg != own_pkg && !chain_pkgs.contains(pkg) {
-                                chain_pkgs.push(pkg.clone())
-                            }
-                        }
-                    }
-                    break acc
-                }
-                .RootTrait => fail blood_core.ReadFault.Inconsistent
-            }
-            .NoDeriver => match hop {
-                .RootTrait => break next_combined
-                .Forwarded => fail blood_core.ReadFault.Inconsistent
-            }
-            .Invalid => fail blood_core.ReadFault.Inconsistent
+        chain_hops.push((hop_id, move hop_name))
+        if hop_grant is .External(ceiling) {
+            acc = body_intersect_grant(acc, ceiling)
         }
     }
+    if chain.executable is .Some(leaf) {
+        if deriver_chain_prov_id(trait_id, leaf, any_vouched_std, leaf_vouched_std) is .Some(prov_id) {
+            let prov = expand_provenance_required(mut ctx, prov_id)?
+            for pkg in prov.pkgs {
+                if body_package_grant(mut ctx, pkg, mut package_cache)? is .External(ceiling) {
+                    acc = body_intersect_grant(acc, ceiling)
+                    if pkg != own_pkg && !chain_seen.contains_str(pkg) {
+                        let _ = chain_seen.insert(pkg.clone())
+                        chain_pkgs.push(pkg.clone())
+                    }
+                }
+            }
+            // `DeriverProvenance.pkgs` is already sorted and deduplicated.
+            cone_pkgs = move prov.pkgs
+        }
+    }
+    acc
 }
 
 /// Single owner for external capability-grant attribution. Returns `id`'s binding package

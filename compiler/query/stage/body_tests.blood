@@ -44,7 +44,7 @@ test "body_finish emits ValueBody when plan_env has erased shells" {
 
     let want_loan = blood_core.packed(BodyFactsSig { sig: .Some(checked.facts.sig.clone()) })
     let want_unit = blood_core.packed(AccessUnit.Value(ValueBody {
-        lin, def_hash, cfg: cfg.clone(), slot_lineages: slot_lineages.clone(), slot_hashes: slot_hashes.clone()
+        lin, def_hash, cfg: cfg.clone(), slot_lineages: slot_lineages.clone(), slot_hashes: slot_hashes.clone(), spliced: [slot_id]
     }))
 
     let pub_outs = body_publish(
@@ -56,7 +56,7 @@ test "body_finish emits ValueBody when plan_env has erased shells" {
 
     let pt = blood.link.PlanUnitTiming {}
     let .Ok(outs) = body_finish(
-        id, def_hash, cfg.clone(), slot_lineages.clone(), slot_hashes.clone(), [],
+        id, def_hash, cfg.clone(), slot_lineages.clone(), slot_hashes.clone(), [slot_id],
         BodyShape { is_template: false, has_closures: false, has_contract_bounds: false },
         move checked, sb_shelled_env(), false, mut pt,
     ) else { assert false; return }
@@ -73,6 +73,7 @@ test "body_finish emits ValueBody when plan_env has erased shells" {
     }
     assert vb.lin == lin
     assert vb.def_hash.eq(def_hash)
+    assert vb.spliced == [slot_id]
     assert blood_core.packed(vb.cfg) == blood_core.packed(cfg)
     assert blood_core.packed(vb.slot_lineages) == blood_core.packed(slot_lineages)
     assert blood_core.packed(vb.slot_hashes) == blood_core.packed(slot_hashes)
@@ -683,7 +684,7 @@ test "body_attempt_mode DeferCaps skips CheckedUnit and keeps ControlFlowLoan an
     let lcore = CheckCore {
         types: .Checked {
             cfg: blood.cfg.Cfg { entry: blood.Ordinal.of(0) },
-            ops: [op_cfg], closing: [], closing_lineages: [],
+            ops: [op_cfg], closing: [], closing_lineages: [], op_folded: [[]],
             slot_lineages: [], slot_hashes: [], body_kind: .Service,
             walk: TypesWalk { called: [], calls: [], demand: [], has_closures: false, spliced: false },
         }

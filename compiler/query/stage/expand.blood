@@ -14,7 +14,8 @@ pub struct DeriverProgram {
 
 /// Sorted, deduplicated non-vouched-`std` `DefName.pkg` names contributing to a `@deriver`'s
 /// transitive compile-time execution cone (walked units, inherited default-method owners, `@inline`
-/// spliced receivers, transitive `const` initializers, and `derived_primary` chains). Published
+/// spliced receivers, `Check`-time folded owners, transitive `const` initializers, and
+/// `derived_primary` chains). Published
 /// under `(.Behavior, .Effects)` unfiltered by `is_external` so downstream `pkg_meta` reads track
 /// workspace-to-external transitions and cut off when a body edit keeps the same package set.
 @derive(Eq, bind.Pack)
@@ -965,7 +966,7 @@ priv enum DeriverStep {
 }
 
 /// Single rule mapping a declaration to its `@deriver` executable step, shared by `stage_deriver`
-/// and `body_intersect_derive_trait_grant` so forwarding provenance cannot diverge from execution.
+/// and `resolve_deriver_chain` so forwarding provenance cannot diverge from execution.
 priv fn deriver_step(def: blood.Def) -> DeriverStep fails { blood_core.ReadFault } {
     match def.kind {
         .Fn => .Executable
@@ -978,6 +979,31 @@ priv fn deriver_step(def: blood.Def) -> DeriverStep fails { blood_core.ReadFault
         .Trait { deriver_fn: .None, .. } => .NoDeriver
         .Struct | .Enum | .Const | .Test | .Service | .Layer | .Refined | .Impl | .Bundle | .Unsupported => .Invalid
     }
+}
+
+priv struct DeriverChain { priv hops: Vec<(blood_core.DefId, blood_core.DefName)>, priv executable: Option<blood_core.DefId> }
+
+/// Resolves `trait_id`'s `deriver_step` chain in walk order (binding before reflection), failing
+/// closed on cycles, non-`Trait` roots, non-executable forwarded targets, or missing bindings.
+priv fn resolve_deriver_chain<R: blood_core.Reads + FrontReads>(mut ctx: R, trait_id: blood_core.DefId) -> DeriverChain fails { blood_core.ReadFault } {
+    let seen = Set.new<blood_core.DefId>()
+    let hops: Vec<(blood_core.DefId, blood_core.DefName)> = []
+    loop (cur: blood_core.DefId = trait_id, hop: DeriverHop = .RootTrait) {
+        if !seen.insert(cur) { fail blood_core.ReadFault.Inconsistent }
+        let name = FrontReads.binding(mut ctx, cur)? ?? fail blood_core.ReadFault.Inconsistent
+        hops.push((cur, move name))
+        match (deriver_step(reflect_read(mut ctx, cur)?.def)?, hop) {
+            (.Forward(next), _) => continue(next, .Forwarded)
+            (.Executable, .Forwarded) => break DeriverChain { hops, executable: .Some(cur) }
+            (.NoDeriver, .RootTrait) => break DeriverChain { hops, executable: .None }
+            _ => fail blood_core.ReadFault.Inconsistent
+        }
+    }
+}
+
+/// Member whose `(.Behavior, .Effects)` holds the chain's provenance, or `.None` for vouched `std`.
+priv fn deriver_chain_prov_id(trait_id: blood_core.DefId, leaf: blood_core.DefId, any_std: bool, leaf_std: bool) -> Option<blood_core.DefId> {
+    if leaf_std { .None } else if any_std { .Some(leaf) } else { .Some(trait_id) }
 }
 
 priv struct ProvWalk {
@@ -1009,16 +1035,16 @@ priv fn prov_is_vouched_std<R: blood_core.Reads + FrontReads>(
 
 /// Records `id`'s package (unless vouched `std`) and queues its `derived_primary` stub when
 /// generated. Returns whether `id` lives in vouched `std`. Never called on laid-out nominal rows.
-priv fn prov_record_def<R: blood_core.Reads + FrontReads>(
+priv fn prov_record_named<R: blood_core.Reads + FrontReads>(
     mut ctx: R,
     mut st: ProvWalk,
     id: blood_core.DefId,
+    pkg: str,
 ) -> bool fails { blood_core.ReadFault } {
     if st.def_is_std.get_cloned(id) is .Some(is_std) { return is_std }
-    let name = FrontReads.binding(mut ctx, id)? ?? fail blood_core.ReadFault.Inconsistent
-    let is_std = prov_is_vouched_std(mut ctx, mut st, name.pkg)?
+    let is_std = prov_is_vouched_std(mut ctx, mut st, pkg)?
     if !is_std {
-        let _ = st.pkgs.insert(name.pkg.clone())
+        let _ = st.pkgs.insert(pkg.clone())
         let shell = FrontReads.signature(mut ctx, id)? ?? fail blood_core.ReadFault.Inconsistent
         if shell.derived_primary is .Some(primary_id) {
             st.primary_queue.push(primary_id)
@@ -1026,6 +1052,12 @@ priv fn prov_record_def<R: blood_core.Reads + FrontReads>(
     }
     st.def_is_std.insert(id, is_std)
     is_std
+}
+
+priv fn prov_record_def<R: blood_core.Reads + FrontReads>(mut ctx: R, mut st: ProvWalk, id: blood_core.DefId) -> bool fails { blood_core.ReadFault } {
+    if st.def_is_std.get_cloned(id) is .Some(is_std) { return is_std }
+    let name = FrontReads.binding(mut ctx, id)? ?? fail blood_core.ReadFault.Inconsistent
+    prov_record_named(mut ctx, mut st, id, name.pkg)?
 }
 
 priv fn prov_walk_const<R: blood_core.Reads + FrontReads>(
@@ -1070,11 +1102,7 @@ priv fn prov_walk_unit<R: blood_core.Reads + FrontReads>(
     }
     for sid in body.spliced { st.def_queue.push(sid) }
     for i in 0..body.refs.len() {
-        let .Some(h) = body.refs[i] else { continue }
-        if body.unit.refs[i] is .QuoteDef { .. } { continue }
-        if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
-            st.const_queue.push(as_id(lin))
-        }
+        if close_const_ref_id(body, i) is .Some(cid) { st.const_queue.push(cid) }
     }
     for child in calls { st.unit_queue.push(child.key) }
 }
@@ -1087,36 +1115,20 @@ priv fn prov_walk_primary<R: blood_core.Reads + FrontReads>(
     if !st.seen_primaries.insert(primary_id) { return }
     let (trait_id, _) = body_primary_derive_edges(mut ctx, primary_id)?
     if !st.seen_traits.insert(trait_id) { return }
-    let seen = Set.new<blood_core.DefId>()
+    let chain = resolve_deriver_chain(mut ctx, trait_id)?
     let any_is_std = false
-    loop (cur: blood_core.DefId = trait_id, hop: DeriverHop = .RootTrait) {
-        if !seen.insert(cur) { fail blood_core.ReadFault.Inconsistent }
-        let cur_is_std = prov_record_def(mut ctx, mut st, cur)?
-        if cur_is_std { any_is_std = true }
-        let cur_def = reflect_read(mut ctx, cur)?.def
-        match deriver_step(cur_def)? {
-            .Forward(next) => continue(next, .Forwarded)
-            .Executable => match hop {
-                .Forwarded => {
-                    if !cur_is_std {
-                        let prov_id = if any_is_std { cur } else { trait_id }
-                        if prov_id == st.root_id || cur == st.root_id {
-                            fail blood_core.ReadFault.Inconsistent
-                        }
-                        let sub = expand_provenance_required(mut ctx, prov_id)?
-                        for pkg in sub.pkgs { let _ = st.pkgs.insert(pkg.clone()) }
-                    }
-                    break
-                }
-                .RootTrait => fail blood_core.ReadFault.Inconsistent
-            }
-            .NoDeriver => match hop {
-                .RootTrait => break
-                .Forwarded => fail blood_core.ReadFault.Inconsistent
-            }
-            .Invalid => fail blood_core.ReadFault.Inconsistent
-        }
+    let leaf_is_std = false
+    for (hop_id, hop_name) in chain.hops {
+        leaf_is_std = prov_record_named(mut ctx, mut st, hop_id, hop_name.pkg)?
+        if leaf_is_std { any_is_std = true }
     }
+    let .Some(leaf) = chain.executable else { return }
+    let .Some(prov_id) = deriver_chain_prov_id(trait_id, leaf, any_is_std, leaf_is_std) else { return }
+    if prov_id == st.root_id || leaf == st.root_id {
+        fail blood_core.ReadFault.Inconsistent
+    }
+    let sub = expand_provenance_required(mut ctx, prov_id)?
+    for pkg in sub.pkgs { let _ = st.pkgs.insert(pkg.clone()) }
 }
 
 priv fn prov_finish<R: blood_core.Reads + FrontReads>(

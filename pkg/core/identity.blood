@@ -90,7 +90,8 @@ pub fn ContentDigest.load_le(raw: [u8], at: u64) -> Option<ContentDigest> {
     })
 }
 
-/// Format 47 adds `BodyMemberSealed.spliced`, `InstanceBody.spliced`, and the
+/// Format 47 adds `FrontTypesAnswer.Checked.{folded, op_folded}`, `BodyMemberSealed.spliced`,
+/// `BodyMemberKind.ImplOps.op_spliced`, `ValueBody.spliced`, `InstanceBody.spliced`, and the
 /// `(.Behavior, .Effects)` `DeriverProvenance` facet for `@deriver` helper-cone ceilings.
 /// Format 46 removes `IntrinsicId.CellDropAt` (renumbering later intrinsic ordinals) and
 /// `BirSlotOwn.CellDrop` (BIR wire v33, `CLOSE_CACHE_VERSION` 10).

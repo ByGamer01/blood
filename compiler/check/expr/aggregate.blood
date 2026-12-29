@@ -725,6 +725,18 @@ priv fn sig_value_arg_mode(
     }
 }
 
+/// Records a non-self `env.sigs` row whose stored `SigValue` or `SigConstValue.Bits` was folded
+/// directly into the current graph so downstream provenance keeps the owner without a unit ref.
+priv fn record_folded_owner(env: Env, mut s: State, path: blood.SlotPath, at: blood.Site) fails { blood.Unsupported } {
+    if is_self_slot(path) { return }
+    let row = row_of(env, path, at)?
+    if row > std.u32.MAX.to_u64() { fail missing(at, blood.Construct.Malformed) }
+    let r = row.to_u32()
+    if s.folded_rows.len() == 0 || s.folded_rows[s.folded_rows.len() - 1] != r {
+        s.folded_rows.push(r)
+    }
+}
+
 priv fn agg_default_value_owner(
     env: Env,
     mut s: State,
@@ -737,6 +749,7 @@ priv fn agg_default_value_owner(
 ) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     if id.to_u64() >= limit || id.to_u64() >= owner.sig.values.len() { fail missing(at, blood.Construct.Malformed) }
+    record_folded_owner(env, mut s, owner.path, at)?
     // Preserve open structural expectations (e.g. `Vec<?0>` for omitted `items: Vec<T> = []`).
     let hint = Mode.expected(mode)
     match owner.sig.values[id.to_u64()] {
@@ -951,6 +964,8 @@ priv fn agg_default_make_sig(env: Env, mut s: State, r: Request, build: DefaultB
 
 priv fn agg_default_make_fields(env: Env, mut s: State, r: Request, build: FieldsBuild) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if build.fields.len() != build.decl.len() { fail missing(build.at, blood.Construct.Malformed) }
+    // `sv_make_fields` imports omitted nested field defaults into the outer owner's `Sig.values`.
+    if build.decl.any(|f| f.has_default) { record_folded_owner(env, mut s, build.slot, build.at)? }
     let values: Vec<u32> = Vec.with_capacity(build.fields.len())
     for k in 0..build.fields.len() {
         let t = import_inst(env, mut s, build.sig.types, build.slot, build.decl[k].ty, build.instance, build.at)?

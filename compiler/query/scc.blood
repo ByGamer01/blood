@@ -1564,7 +1564,7 @@ priv enum SccMemberMark { Pending, Failed, Fallback }
 struct AccessTail {
     slot_lineages: Vec<Option<blood.ingest.Lineage>>
     slot_hashes: Vec<blood.Hash>
-    spliced: Vec<blood_core.DefId> = []
+    spliced: Vec<blood_core.DefId>
     def_hash: blood.Hash
     shape: BodyShape
 }

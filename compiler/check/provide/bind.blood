@@ -526,6 +526,7 @@ priv fn provide_state_init(env: Env, mut s: State, r: Request, owner_path: blood
 priv fn provide_step_call(env: Env, mut s: State, r: Request, owner_path: blood.SlotPath, owner_sig: blood.Sig, index: u64, call: u32, expected: Option<blood.TyId>, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     if call.to_u64() >= owner_sig.values.len() { fail missing(at, blood.Construct.Malformed) }
+    record_folded_owner(env, mut s, owner_path, at)?
     if owner_sig.values[call.to_u64()] is .AssertMessage { service, call: tag } {
         if tag >= call || !(owner_sig.values[tag.to_u64()] is .Call { .. }) { fail missing(at, .Malformed) }
         let dest = target_path(env, owner_path, service, at)?
