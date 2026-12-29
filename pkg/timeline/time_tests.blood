@@ -1177,6 +1177,34 @@ test "timeline.edit: EditClock keeps exact rational capture spans and exposures"
     assert ramped.duration() > 1666.0 && ramped.duration() < 1667.0
     assert ramped.exposure(499) == 499 && ramped.exposure(500) == 501
     assert ramped.exposure(999) == 1000 && ramped.exposure(1000) > 1000
+
+    // Wide (rate_num.hi > 0) ratios must neither overshoot past frames nor undershoot 1000.0.
+    let w_src = Timebase.new(4_294_967_298, 4_294_967_297)?
+    let w_dst = Timebase.new(4_294_967_299, 4_294_967_298)?
+    let wide_hi = EditClock.capture_timebase(w_src, w_dst, 0)?
+    let cap53 = (1u64 << 53) - 1
+    wide_hi.play(cap53)?
+    assert wide_hi.duration() == cap53.to_f64()
+    assert wide_hi.exposure(0) == 0 && wide_hi.exposure(1) == 1
+    wide_hi.play(1u64 << 53)?
+    assert wide_hi.duration() == (1u64 << 53).to_f64()
+
+    let u_src = Timebase.new(1001, 1000)?
+    let u_dst = Timebase.new(36_028_797_018_964_028, 36_028_797_018_964_023)?
+    let wide_lo = EditClock.capture_timebase(u_src, u_dst, 0)?
+    wide_lo.play(1001)?
+    assert wide_lo.duration() > 1000.0 && std.f64.ceil(wide_lo.duration()) == 1001.0
+
+    // Exact 192/128 boundaries: rem == 0, rem == d - 1, and (hi, mid) >= d overflow guard.
+    let wd = std.u64.Wide { hi: 3, lo: 7 }
+    let .Some((eq, er)) = div_rem_u192_wide(mul_wide_u64(wd, std.u64.MAX), wd) else { assert false }
+    assert eq == std.u64.MAX && er.hi == 0 && er.lo == 0
+    let (m2, m1, m0) = mul_wide_u64(wd, std.u64.MAX)
+    let (s0, b0) = std.u64.sub_borrow(m0, 1, 0)
+    let (s1, b1) = std.u64.sub_borrow(m1, 0, b0)
+    let .Some((mq, mr)) = div_rem_u192_wide((m2 - b1, s1, s0), wd) else { assert false }
+    assert mq == std.u64.MAX - 1 && mr.hi == 3 && mr.lo == 6
+    assert div_rem_u192_wide((3, 7, 0), wd) is .None
 }
 
 /// Whether `TimeRamp.compile(pins)` fails with `Error.Timeline`.
@@ -1334,7 +1362,9 @@ priv fn budget_timeline_core() -> bool fails { Error } {
 priv fn budget_edit_clock(c: EditClock) -> bool {
     let tb60 = Timebase.from_fps(Fps(60))
     let tb30 = Timebase.from_fps(Fps(30))
-    let ratio_ok = ratio_f64(tb60, tb30) == 2.0 && ratio_f64(tb60, tb60) == 1.0
+    let (r2n, r2d) = ratio_wide(tb60, tb30)
+    let (r1n, r1d) = ratio_wide(tb60, tb60)
+    let ratio_ok = wide_ratio_f64(r2n, r2d) == 2.0 && wide_ratio_f64(r1n, r1d) == 1.0
     let at_before = c.at(-1.0)
     let at_early = c.at(5.0)
     let at_late = c.at(15.0)
