@@ -178,10 +178,17 @@ test "client issuance rejects invalid URI SANs and enforces the byte limit" {
     let root = xwt_root()?
     for invalid in [
         "", "/relative/path", "not a uri", "spiffe:", "spiffe://cluster.test/a b",
+        "spiffe:///svc", "spiffe://", "spiffe://:443/svc", "https://user@/svc",
+        "spiffe://bad..host/svc", "https://-invalid.example/",
         "spiffe://cluster.test/a\r\nb", "spiffe://cluster.test/\t", "spiffe://cluster.test/\x7f",
         "spiffe://cluster.test/\x00", "spiffe://cluster.test/é", "spiffe://cluster.test/%zz", "urn:a%2",
     ] {
         assert (try client_leaf(root.view_of(), invalid)) is .Err(.BadUri)
+    }
+    for valid in ["urn:example:workload", "https://192.0.2.1:8443/svc", "https://[2001:db8::1]/svc"] {
+        let leaf = client_leaf(root.view_of(), valid)?
+        let parsed = Cert.parse(leaf.view_of())?
+        assert parsed.sans(leaf.view_of())? == [Cert.San.Uri(valid.clone())]
     }
     let uri = "urn:"
     uri.push(std.text.repeat("a", HANDSHAKE_MAX_LEN - 4))

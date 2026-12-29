@@ -386,8 +386,9 @@ pub fn cert_leaf_p256(host: str, validity: CertValidity, ca_der: [u8], ca_key: [
 
 /// Issue a clientAuth leaf with an empty subject and one critical URI SAN (RFC 5280 §4.2.1.6).
 /// The issuer must permit clientAuth. The URI must be absolute, ASCII, at most 65536 bytes and
-/// have a nonempty scheme-specific part. Raw spaces, controls and malformed percent escapes are
-/// invalid. The writer preserves the original bytes or fails with `CertWriteError.BadUri`.
+/// have a nonempty scheme-specific part. An authority must have a host accepted by
+/// `ServerName.parse`. Raw spaces, controls and malformed percent escapes are invalid.
+/// The writer preserves the original bytes or fails with `CertWriteError.BadUri`.
 pub fn cert_client_leaf_p256(uri: str, validity: CertValidity, ca_der: [u8], ca_key: [u8; 32], leaf_key: [u8; 32], serial: [u8; 16]) -> Vec<u8> fails { CertWriteError } {
     xw_check_uri(uri)?
     let leaf = LeafProfile { usage: .Client, uri: .Some(uri), hosts: [], san_size: xw_name_size(uri.len()) }
@@ -399,6 +400,9 @@ priv fn xw_check_uri(uri: str) fails { CertWriteError } {
     let parsed = try { std.url.parse_view(uri)? } catch { std.Malformed => fail .BadUri }
     let start = parsed.scheme.len() + 1
     if start >= uri.len() { fail .BadUri }
+    if std.bytes.starts_with(uri[start..], b"//") {
+        if parsed.host.is_empty() || (try ServerName.parse(parsed.host)) is .Err { fail .BadUri }
+    }
     // parse_view leaves percent escapes in the path, query and fragment unchecked.
     for i in start..uri.len() {
         if uri.byte(i) != '%' { continue }
@@ -408,8 +412,9 @@ priv fn xw_check_uri(uri: str) fails { CertWriteError } {
 }
 
 /// Issue a leaf with one critical SAN: the exact URI followed by normalized DNS and IP hosts.
-/// URI rules are those of `cert_client_leaf_p256`. The encoded GeneralName entries together
-/// must fit in 65536 bytes. The issuer must permit every requested TLS purpose.
+/// URI rules are those of `cert_client_leaf_p256`. Each entry in `hosts` uses `ServerName.parse`.
+/// The 65,536-byte limit covers the encoded GeneralName entries together, not the full TLS
+/// Certificate message. The issuer must permit every requested TLS purpose.
 pub fn cert_workload_leaf_p256(
     uri: str,
     hosts: [str],
