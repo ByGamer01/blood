@@ -76,7 +76,7 @@ test "hides default-ignorable code points after kerning" {
     // Glyph 1 = ' ' (560), 2 = 'b' (600), 3 = 'c' (600), 4 = U+200B (600 monospace width).
     let advances: [u16; 5] = [500, 560, 600, 600, 600]
     let cmap: [(u16, u16); 4] = [(0x0020, 1), (0x0062, 2), (0x0063, 3), (0x200B, 4)]
-    // Kern ('b', ' ') and ('b', 'c') must NOT trigger when U+200B sits between 'b' and 'c'.
+    // ('b', ' ') must NOT trigger; ('b', 'c') = -80 MUST trigger across U+200B.
     let kern_pairs: [(u16, u16, i16); 2] = [(2, 1, -120), (2, 3, -80)]
     let raw = build_custom_font(
         2048,
@@ -90,15 +90,18 @@ test "hides default-ignorable code points after kerning" {
     let b_zwsp_c: [u8] = "b\u{200B}c"
     let out = shape_utf8(face, b_zwsp_c)?
     assert out.len() == 3
-    assert out.glyphs[0].x_advance == 600
+    assert out.glyphs[0].x_advance == 560
+    assert out.glyphs[0].flags.is_empty()
     assert out.glyphs[1].id == space_id
     assert out.glyphs[1].cluster == 1
     assert out.glyphs[1].x_advance == 0
     assert out.glyphs[1].x_offset == 0
     assert out.glyphs[1].y_offset == 0
-    assert out.glyphs[1].flags.is_empty()
+    assert out.glyphs[1].flags.contains(.UnsafeToBreak)
     assert out.glyphs[2].cluster == 4
-    assert out.glyphs[2].x_advance == 600
+    assert out.glyphs[2].x_offset == -40
+    assert out.glyphs[2].x_advance == 560
+    assert out.glyphs[2].flags.contains(.UnsafeToBreak)
 
     // Unmapped default ignorables (SHY, ZWNJ, ZWJ, BOM, U+180E, U+180F, U+E0100) also hide.
     let unmapped: [u8] = "\u{00AD}\u{200C}\u{200D}\u{FEFF}\u{180E}\u{180F}\u{E0100}"
@@ -238,7 +241,7 @@ test "zeros x_advance for GDEF class-3 marks and keeps AsciiTable parity" {
     let engine = Engine.new()
     let out = Buffer.new()
     engine.shape_into(face, plain_request(face_id, aba, no_coordinates, no_features), mut out)?
-    assert ascii_summary(engine.plans[0].ascii) == .Ineligible
+    assert cached_ascii_summary(engine, face, face_id, no_features) == .Some(.Ineligible)
     assert out.len() == 3
     assert out.glyphs[0].x_advance == 600
     assert out.glyphs[1].x_advance == 0
@@ -273,7 +276,7 @@ test "splits legacy kern evenly and with floor division on odd and extreme delta
     let out = Buffer.new()
     let sample: [u8] = "ACA.."
     engine.shape_into(face, plain_request(face_id, sample, no_coordinates, no_features), mut out)?
-    assert ascii_summary(engine.plans[0].ascii) == .ReadyWithKern
+    assert cached_ascii_summary(engine, face, face_id, no_features) == .Some(.ReadyWithKern)
     assert matches_general_path(mut engine, face, face_id, sample, 0, 5, no_features)?
 
     // A (600 - 21), C (600 - 20 - 1, xo = -20), A (600 + 0, xo = 0), . (850), . (850, xo = 250).
@@ -285,4 +288,234 @@ test "splits legacy kern evenly and with floor division on odd and extreme delta
     assert out.glyphs[3].x_advance == 850 && out.glyphs[3].x_offset == 0
     assert out.glyphs[4].x_advance == 850 && out.glyphs[4].x_offset == 250
     assert out.glyphs[4].flags.contains(.UnsafeToBreak)
+}
+
+test "skips mapped default ignorables in GPOS PairPos and legacy kern" {
+    // Glyph 1 = ' ', 2 = 'T', 3 = hyphen (also mapped from U+00AD), 4 = 'o', 5 = 'x'.
+    let advances: [u16; 6] = [500, 600, 600, 600, 600, 600]
+    let cmap: [(u16, u16); 6] = [
+        (0x0020, 1), (0x002D, 3), (0x0054, 2), (0x006F, 4), (0x0078, 5), (0x00AD, 3),
+    ]
+    let no_space_cmap: [(u16, u16); 4] = [(0x002D, 3), (0x0054, 2), (0x006F, 4), (0x00AD, 3)]
+    let space_id = text.font.GlyphId.from_u16(1)
+    let t_only: [u16; 1] = [2]
+    let t_shy_o: [u8] = "T\u{00AD}o"
+    let padded: [u8] = "xxT\u{00AD}oxx"
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let subslice = Request {
+        face: face_id,
+        text: padded,
+        start: 2,
+        end: 6,
+        coordinates: no_coordinates,
+        features: no_features,
+    }
+
+    // GPOS PairPos: (T, hyphen) = -100, (T, o) = -40.
+    let gpos_sub = build_pair_pos_format1(
+        build_coverage_format1(t_only[0..1]),
+        VALUE_X_ADVANCE,
+        0,
+        [build_pair_set([
+            PairValueSpec { second: 3, words: [i16_word(-100)] },
+            PairValueSpec { second: 4, words: [i16_word(-40)] },
+        ])],
+    )
+    let gpos_body = build_single_feature_layout(
+        TAG_OT_LATN, TAG_KERN, build_lookup(GPOS_LOOKUP_PAIR, 0, [move gpos_sub]),
+    )
+    let gpos_raw = build_custom_font(
+        1000, advances[0..6], cmap[0..6], [TableEntry { tag: TAG_GPOS, body: gpos_body.clone() }],
+    )
+    let gpos_face = text.font.Face.from_bytes(gpos_raw.view_of())?
+    let gpos_out = shape_utf8(gpos_face, t_shy_o)?
+    assert gpos_out.len() == 3
+    assert gpos_out.glyphs[0].x_advance == 560 && gpos_out.glyphs[0].flags.is_empty()
+    assert gpos_out.glyphs[1].id == space_id && gpos_out.glyphs[1].x_advance == 0
+    assert gpos_out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert gpos_out.glyphs[2].x_advance == 600 && gpos_out.glyphs[2].flags.contains(.UnsafeToBreak)
+
+    // Non-zero request.start exercises cluster - start_offset decoding.
+    let engine = Engine.new()
+    let sub_out = Buffer.new()
+    engine.shape_into(gpos_face, subslice, mut sub_out)?
+    assert sub_out.len() == 3
+    assert sub_out.glyphs[0].cluster == 2 && sub_out.glyphs[0].x_advance == 560
+    assert sub_out.glyphs[1].cluster == 3 && sub_out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert sub_out.glyphs[2].cluster == 5 && sub_out.glyphs[2].flags.contains(.UnsafeToBreak)
+
+    // Legacy kern: (T, hyphen) = -100, (T, o) = -40 (split -20 / -20).
+    let kern_pairs: [(u16, u16, i16); 2] = [(2, 3, -100), (2, 4, -40)]
+    let kern_raw = build_custom_font(
+        1000,
+        advances[0..6],
+        cmap[0..6],
+        [TableEntry { tag: TAG_KERN, body: build_legacy_kern(kern_pairs[0..2]) }],
+    )
+    let kern_face = text.font.Face.from_bytes(kern_raw.view_of())?
+    let kern_out = shape_utf8(kern_face, t_shy_o)?
+    assert kern_out.len() == 3
+    assert kern_out.glyphs[0].x_advance == 580 && kern_out.glyphs[0].x_offset == 0
+    assert kern_out.glyphs[1].id == space_id && kern_out.glyphs[1].x_advance == 0
+    assert kern_out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert kern_out.glyphs[2].x_offset == -20 && kern_out.glyphs[2].x_advance == 580
+    assert kern_out.glyphs[2].flags.contains(.UnsafeToBreak)
+
+    engine.clear()
+    engine.shape_into(kern_face, subslice, mut sub_out)?
+    assert sub_out.len() == 3
+    assert sub_out.glyphs[0].cluster == 2 && sub_out.glyphs[0].x_advance == 580
+    assert sub_out.glyphs[1].cluster == 3 && sub_out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert sub_out.glyphs[2].cluster == 5 && sub_out.glyphs[2].x_offset == -20
+    assert sub_out.glyphs[2].x_advance == 580 && sub_out.glyphs[2].flags.contains(.UnsafeToBreak)
+
+    // Unmapped U+0020 omits U+00AD while still kerning T and o.
+    let omit_gpos_raw = build_custom_font(
+        1000, advances[0..6], no_space_cmap[0..4],
+        [TableEntry { tag: TAG_GPOS, body: move gpos_body }],
+    )
+    let omit_gpos_face = text.font.Face.from_bytes(omit_gpos_raw.view_of())?
+    let omit_gpos = shape_utf8(omit_gpos_face, t_shy_o)?
+    assert omit_gpos.len() == 2
+    assert omit_gpos.glyphs[0].cluster == 0 && omit_gpos.glyphs[0].x_advance == 560
+    assert omit_gpos.glyphs[1].cluster == 3 && omit_gpos.glyphs[1].x_advance == 600
+    assert omit_gpos.glyphs[1].flags.contains(.UnsafeToBreak)
+
+    let omit_kern_raw = build_custom_font(
+        1000, advances[0..6], no_space_cmap[0..4],
+        [TableEntry { tag: TAG_KERN, body: build_legacy_kern(kern_pairs[0..2]) }],
+    )
+    let omit_kern_face = text.font.Face.from_bytes(omit_kern_raw.view_of())?
+    let omit_kern = shape_utf8(omit_kern_face, t_shy_o)?
+    assert omit_kern.len() == 2
+    assert omit_kern.glyphs[0].cluster == 0 && omit_kern.glyphs[0].x_advance == 580
+    assert omit_kern.glyphs[1].cluster == 3 && omit_kern.glyphs[1].x_offset == -20
+    assert omit_kern.glyphs[1].x_advance == 580
+    assert omit_kern.glyphs[1].flags.contains(.UnsafeToBreak)
+
+    // GPOS valueFormat2 != 0 (step == 2) skips (o, x) across U+200B and marks through x.
+    let t_and_o: [u16; 2] = [2, 4]
+    let step2_sub = build_pair_pos_format1(
+        build_coverage_format1(t_and_o[0..2]),
+        VALUE_X_ADVANCE,
+        VALUE_X_ADVANCE,
+        [
+            build_pair_set([
+                PairValueSpec { second: 3, words: [i16_word(-100), 0] },
+                PairValueSpec { second: 4, words: [i16_word(-40), i16_word(-10)] },
+            ]),
+            build_pair_set([PairValueSpec { second: 5, words: [i16_word(-70), 0] }]),
+        ],
+    )
+    let step2_gpos = build_single_feature_layout(
+        TAG_OT_LATN, TAG_KERN, build_lookup(GPOS_LOOKUP_PAIR, 0, [move step2_sub]),
+    )
+    let step2_raw = build_custom_font(
+        1000, advances[0..6], cmap[0..6], [TableEntry { tag: TAG_GPOS, body: move step2_gpos }],
+    )
+    let step2_face = text.font.Face.from_bytes(step2_raw.view_of())?
+    let step2_out = shape_utf8(step2_face, "T\u{00AD}o\u{200B}x")?
+    assert step2_out.len() == 5
+    assert step2_out.glyphs[0].x_advance == 560 && step2_out.glyphs[0].flags.is_empty()
+    assert step2_out.glyphs[1].id == space_id && step2_out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert step2_out.glyphs[2].x_advance == 590
+    assert step2_out.glyphs[2].flags.contains(.UnsafeToBreak)
+    assert step2_out.glyphs[3].id == space_id && step2_out.glyphs[3].flags.contains(.UnsafeToBreak)
+    assert step2_out.glyphs[4].x_advance == 600
+    assert step2_out.glyphs[4].flags.contains(.UnsafeToBreak)
+}
+
+test "budgets legacy kern subtable probes against MAX_SHAPE_WORK" {
+    let kern = Vec.new<u8>()
+    kern.push_u16_be(0)
+    kern.push_u16_be(64)
+    for _ in 0..64 {
+        kern.push_u16_be(0)
+        kern.push_u16_be(20)
+        kern.push_u16_be(0x0001)
+        kern.push_u16_be(1)
+        kern.push_u16_be(6)
+        kern.push_u16_be(0)
+        kern.push_u16_be(0)
+        kern.push_u16_be(GID_E_ACUTE)
+        kern.push_u16_be(GID_E_ACUTE)
+        push_i16_be(mut kern, -2)
+    }
+    let raw = build_font_one(TAG_KERN, move kern)
+    let face = text.font.Face.from_bytes(raw.view_of())?
+    assert face.kern_status() == .Supported
+    assert face.kern_subtable_count() == 64
+
+    // 262_146 U+00E9 scalars => 262_145 pairs * 64 subtables = 16_777_280 > 16_777_216.
+    let count: u64 = 262_146
+    let input: Vec<u8> = Vec.with_capacity(count * 2)
+    for _ in 0..count {
+        input.push(0xC3)
+        input.push(0xA9)
+    }
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let engine = Engine.new()
+    let sentinel = sentinel_buffer()
+    let request = plain_request(face_id, input.view_of(), no_coordinates, no_features)
+    assert shape_error(mut engine, face, request, mut sentinel) == .Some(.LimitExceeded)
+    assert sentinel_intact(sentinel)
+
+    // With has_ignorable = true, 1 skipped U+200B + 1 visible pair costs 1 + 64 = 65 steps.
+    let slice: [u8] = "\u{00E9}\u{200B}\u{00E9}"
+    let empty_flags = std.Flags8.empty<Glyph.Flag>()
+    let e_acute = text.font.GlyphId.from_u16(GID_E_ACUTE)
+    let glyphs: Vec<Glyph> = [
+        plain_glyph(e_acute, 0, 600, empty_flags),
+        plain_glyph(text.font.GlyphId.NOTDEF, 2, 500, empty_flags),
+        plain_glyph(e_acute, 5, 600, empty_flags),
+    ]
+    let short_budget: u64 = 64
+    let short_res = try apply_legacy_kern_in_place(
+        mut glyphs, face, 64, slice, 0, true, mut short_budget,
+    )
+    assert short_res is .Err(.LimitExceeded)
+
+    let exact_budget: u64 = 65
+    apply_legacy_kern_in_place(mut glyphs, face, 64, slice, 0, true, mut exact_budget)?
+    assert exact_budget == 0
+    assert glyphs[0].x_advance == 536
+    assert glyphs[1].flags.contains(.UnsafeToBreak)
+    assert glyphs[2].x_offset == -64 && glyphs[2].x_advance == 536
+    assert glyphs[2].flags.contains(.UnsafeToBreak)
+}
+
+test "matches UCD 16.0.0 Default_Ignorable_Code_Point across all code points" {
+    let .Some(ranges) = regex.ucd.script_ranges("di") else {
+        assert false
+        return
+    }
+    assert ranges.len() > 0
+    assert ranges.len() % 2 == 0
+    let pair_index: u64 = 0
+    while pair_index + 1 < ranges.len() {
+        let lo = ranges.get(pair_index)
+        let hi = ranges.get(pair_index + 1)
+        assert lo <= hi
+        if pair_index >= 2 { assert ranges.get(pair_index - 1) < lo }
+        pair_index += 2
+    }
+    let cursor: u64 = 0
+    let total: u32 = 0
+    let scalar: u32 = 0
+    while scalar <= 0x10_FFFF {
+        while cursor + 1 < ranges.len() && scalar > ranges.get(cursor + 1) {
+            cursor += 2
+        }
+        let expected = cursor + 1 < ranges.len()
+            && scalar >= ranges.get(cursor)
+            && scalar <= ranges.get(cursor + 1)
+        assert is_default_ignorable(scalar) == expected
+        if expected { total += 1 }
+        scalar += 1
+    }
+    assert total == 4_174
 }

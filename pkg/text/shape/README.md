@@ -1,9 +1,10 @@
 # text.shape
 
-Early pre-alpha OpenType text shaping in pure Blood: zero FFI, zero `unsafe`, depending only on
-`std` and `pkg/text/font`. Outputs exact font design units with UTF-8 byte-offset clusters, fails closed
-whenever an active unsupported OpenType or AAT feature could affect a run, and leaves the output
-`Buffer` untouched on every error. Warmed `Engine.shape_into` runs with zero heap allocations,
+Early pre-alpha OpenType text shaping in pure Blood: zero FFI, zero `unsafe`, `caps: []`, depending
+only on `std`, `pkg/cache`, and `pkg/text/font`. Outputs exact font design units with UTF-8
+byte-offset clusters, fails closed whenever an active unsupported OpenType or AAT feature could
+affect a run, and leaves the output `Buffer` untouched on every error. Warmed `Engine.shape_into`
+runs with zero heap allocations,
 verified with `@budget(max_heap_allocs: 0)` in `ascii_tests.blood`.
 
 ## Usage
@@ -32,9 +33,10 @@ Disabling unsupported default-on `GSUB` features explicitly (later entries for t
 
 ```blood
 let features: [text.shape.Feature; 3] = [
-    text.shape.Feature { tag: text.font.Tag.from_bytes([0x6C, 0x69, 0x67, 0x61]), value: 0 }, // liga
-    text.shape.Feature { tag: text.font.Tag.from_bytes([0x63, 0x61, 0x6C, 0x74]), value: 0 }, // calt
-    text.shape.Feature { tag: text.font.Tag.from_bytes([0x63, 0x63, 0x6D, 0x70]), value: 0 }, // ccmp
+    // liga, calt, ccmp
+    text.shape.Feature { tag: text.font.Tag.from_bytes([0x6C, 0x69, 0x67, 0x61]), value: 0 },
+    text.shape.Feature { tag: text.font.Tag.from_bytes([0x63, 0x61, 0x6C, 0x74]), value: 0 },
+    text.shape.Feature { tag: text.font.Tag.from_bytes([0x63, 0x63, 0x6D, 0x70]), value: 0 },
 ]
 let request = text.shape.Request {
     face: face_id,
@@ -84,8 +86,8 @@ provide { text.shape.Shaper.Fixed(600, 1000) } {
   is always set on the second glyph and (if present) the following third glyph, even when both
   `ValueRecord`s are all zeros. Legacy `kern` fallback runs when `kern` is enabled and the selected
   `GPOS` `LangSys.featureIndices` has no `kern` feature (a required-only `kern` does not suppress
-  it). It checks `text.font.Face.kern_status` first, failing closed with `UnsupportedFeature(kern)` when
-  `.Unsupported` (such as Apple `kern` v1, cross-stream or minimum subtables, non-zero subtable
+  it). It checks `text.font.Face.kern_status` first, failing closed with `UnsupportedFeature(kern)`
+  when `.Unsupported` (such as Apple `kern` v1, cross-stream or minimum subtables, non-zero subtable
   versions, non-format-0 subtables, truncation, unsorted or duplicate pairs, or more than 64
   subtables), and otherwise delegates to `text.font.Face.kern_advance` (OpenType v0, subtable v0,
   format 0, additive and override subtables, `i16`-saturated). Each non-zero legacy `kern` delta
@@ -99,9 +101,12 @@ provide { text.shape.Shaper.Fixed(600, 1000) } {
   `U+2000..=U+200A`, `U+202F`, `U+205F`, `U+3000`; excluding `U+1680` and ASCII controls) unmapped
   and `U+0020` is mapped, it maps to the `U+0020` glyph with a half-up rounded fallback advance
   (`U+2007` prefers mapped `'0'`, `U+2008` prefers mapped `'.'`). Unmapped `U+2011` falls back to
-  `U+2010`, then `U+002D`. After positioning, UCD 16.0.0 `Default_Ignorable_Code_Point` scalars
-  are replaced with the mapped `U+0020` glyph at zero advance and zero offset (so kerning does not
-  see the substitute space), or omitted when `U+0020` is unmapped.
+  `U+2010`, then `U+002D`. Both `GPOS` `PairPos` and legacy `kern` step over UCD 16.0.0
+  `Default_Ignorable_Code_Point` glyphs, marking any skipped ignorables and the right glyph
+  `UnsafeToBreak` when a pair adjusts or skips the second glyph (and, when `valueFormat2 != 0`,
+  marking through the next visible glyph as well). After positioning, default ignorables are
+  replaced with the mapped `U+0020` glyph at zero advance and zero offset (preserving flags), or
+  omitted when `U+0020` is unmapped.
 - **Fail-closed gating:** active `GSUB` lookups and non-`PairPos` `GPOS` lookups check each
   subtable's required primary `Coverage` against the run's glyphs, so unrelated runs (such as plain
   Latin under `mark`/`mkmk`) still succeed. `PairPos` `lookupFlag` ignore and mark-filtering bits
@@ -121,8 +126,12 @@ provide { text.shape.Shaper.Fixed(600, 1000) } {
 - No Unicode NFC/NFD normalization; input is mapped directly via `text.font.Face.glyph_id`.
 - No bidirectional reordering, right-to-left shaping, or vertical shaping.
 - No control-character glyph synthesis, and no complex-script shapers.
+- No `cmap` format-14 Unicode variation sequence (UVS) resolution; the base scalar is mapped alone
+  and the variation selector is hidden as default-ignorable.
 - No `GSUB` substitution execution, `GPOS` mark/cursive/contextual positioning, or non-zero Device
-  table adjustments.
+  table adjustments. `GDEF` class-3 mark zeroing clears `x_advance` without adjusting `x_offset`,
+  so spacing-width marks in fonts without `GPOS` mark positioning are not shifted back over the base
+  glyph.
 - No variable-font instancing (non-empty `coordinates` fail closed via
   `text.font.Face.with_coordinates`, and an in-bounds non-zero v1.1 `featureVariationsOffset` fails
   closed with `text.font.Error.Kind.UnsupportedVariation`, while out-of-bounds offsets or truncated
@@ -141,7 +150,7 @@ provide { text.shape.Shaper.Fixed(600, 1000) } {
 | `UnsupportedDirection(Direction)` | Direction is `RightToLeft` or `TopToBottom` |
 | `UnsupportedFeature(Tag)` | Active unsupported `GSUB`/`GPOS`, legacy `kern` table/mark, or AAT |
 | `LimitExceeded` | Any cap below, `text.len() > u32.MAX`, work budget, or `i32` overflow |
-| `Font(text.font.Error)` | Malformed layout table (`at` is table-relative) or unsupported variation |
+| `Font(text.font.Error)` | Malformed layout table (table-relative `at`) or unsupported variation |
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -152,7 +161,9 @@ provide { text.shape.Shaper.Fixed(600, 1000) } {
 
 Internal traversal caps also bound `ScriptList` (`1_024`), `LangSys` (`4_096`), `FeatureList`
 (`4_096`), `LangSys` feature indices (`4_096`), raw feature-to-lookup references (`16_384`), and
-per-plan/per-run work (`16_777_216` steps). Because `MAX_SHAPE_WORK` counts actual general-path
-probes, a huge printable-ASCII run with many disjoint non-ASCII guards can succeed on the flat
+per-plan/per-run work (`16_777_216` steps; legacy `kern` charges `Face.kern_subtable_count` per
+visible pair, and each skipped default ignorable charges 1 step). Because `MAX_SHAPE_WORK` counts
+actual general-path probes, a huge printable-ASCII run with many disjoint non-ASCII guards can
+succeed on the flat
 `AsciiTable` path while hitting `LimitExceeded` on the general path. Each `Engine` also retains up
 to 64 LRU-cached plans, evicting the least recently used entry instead of returning `LimitExceeded`.

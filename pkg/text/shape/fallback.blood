@@ -46,40 +46,56 @@ priv fn is_default_ignorable(scalar: u32) -> bool {
         || (scalar >= 0xE0000 && scalar <= 0xE0FFF)
 }
 
-/// Computes the fallback advance for an unmapped Unicode blank space scalar.
+@derive(Copy, Eq)
+priv enum SpaceFallback {
+    Space,
+    HalfSpace,
+    Em,
+    EmFraction(u32, u32),
+    GlyphOrSpace(u32),
+}
+
+/// Classifies an unmapped Unicode blank space scalar without probing `face`.
 ///
 /// Excludes `U+0020` itself, `U+1680` (Ogham space mark), and ASCII controls.
+priv fn classify_space_fallback(scalar: u32) -> Option<SpaceFallback> {
+    if scalar == 0x00A0 { return .Some(.Space) }
+    if scalar == 0x2000 || scalar == 0x2002 { return .Some(.EmFraction(1, 2)) }
+    if scalar == 0x2001 || scalar == 0x2003 || scalar == 0x3000 { return .Some(.Em) }
+    if scalar == 0x2004 { return .Some(.EmFraction(1, 3)) }
+    if scalar == 0x2005 { return .Some(.EmFraction(1, 4)) }
+    if scalar == 0x2006 { return .Some(.EmFraction(1, 6)) }
+    if scalar == 0x2007 { return .Some(.GlyphOrSpace(SCALAR_DIGIT_ZERO)) }
+    if scalar == 0x2008 { return .Some(.GlyphOrSpace(SCALAR_PERIOD)) }
+    if scalar == 0x2009 { return .Some(.EmFraction(1, 5)) }
+    if scalar == 0x200A { return .Some(.EmFraction(1, 16)) }
+    if scalar == 0x202F { return .Some(.HalfSpace) }
+    if scalar == 0x205F { return .Some(.EmFraction(4, 18)) }
+    .None
+}
+
+/// Computes the fallback advance for a classified Unicode blank space scalar.
 priv fn space_fallback_advance(
     face: text.font.Face,
-    scalar: u32,
+    kind: SpaceFallback,
     space_advance: u32,
-) -> Option<i32> {
-    let upem = face.metrics().units_per_em.to_u32()
-    if scalar == 0x00A0 { return .Some(space_advance.to_i32()) }
-    if scalar == 0x2000 || scalar == 0x2002 { return .Some(div_round_half_up(upem, 2)) }
-    if scalar == 0x2001 || scalar == 0x2003 || scalar == 0x3000 { return .Some(upem.to_i32()) }
-    if scalar == 0x2004 { return .Some(div_round_half_up(upem, 3)) }
-    if scalar == 0x2005 { return .Some(div_round_half_up(upem, 4)) }
-    if scalar == 0x2006 { return .Some(div_round_half_up(upem, 6)) }
-    if scalar == 0x2007 {
-        let advance = match mapped_glyph(face, SCALAR_DIGIT_ZERO) {
-            .Some(id) => face.advance_width(id).to_u32(),
-            .None => space_advance,
+) -> i32 {
+    match kind {
+        .Space => space_advance.to_i32(),
+        .HalfSpace => div_round_half_up(space_advance, 2),
+        .Em => face.metrics().units_per_em.to_i32(),
+        .EmFraction(numerator, denominator) => {
+            let upem = face.metrics().units_per_em.to_u32()
+            div_round_half_up(upem * numerator, denominator)
         }
-        return .Some(advance.to_i32())
-    }
-    if scalar == 0x2008 {
-        let advance = match mapped_glyph(face, SCALAR_PERIOD) {
-            .Some(id) => face.advance_width(id).to_u32(),
-            .None => space_advance,
+        .GlyphOrSpace(reference) => {
+            let advance = match mapped_glyph(face, reference) {
+                .Some(id) => face.advance_width(id).to_u32(),
+                .None => space_advance,
+            }
+            advance.to_i32()
         }
-        return .Some(advance.to_i32())
     }
-    if scalar == 0x2009 { return .Some(div_round_half_up(upem, 5)) }
-    if scalar == 0x200A { return .Some(div_round_half_up(upem, 16)) }
-    if scalar == 0x202F { return .Some(div_round_half_up(space_advance, 2)) }
-    if scalar == 0x205F { return .Some(div_round_half_up(upem * 4, 18)) }
-    .None
 }
 
 /// Maps `scalar` to its initial glyph and horizontal advance, applying unmapped Unicode space and
@@ -96,10 +112,10 @@ priv fn map_scalar_glyph(face: text.font.Face, scalar: u32) -> (text.font.GlyphI
             return (id, face.advance_width(id).to_i32())
         }
     } else if scalar >= 0x00A0 {
-        if mapped_glyph(face, SCALAR_SPACE) is .Some(space_id) {
-            let space_advance = face.advance_width(space_id).to_u32()
-            if space_fallback_advance(face, scalar, space_advance) is .Some(advance) {
-                return (space_id, advance)
+        if classify_space_fallback(scalar) is .Some(kind) {
+            if mapped_glyph(face, SCALAR_SPACE) is .Some(space_id) {
+                let space_advance = face.advance_width(space_id).to_u32()
+                return (space_id, space_fallback_advance(face, kind, space_advance))
             }
         }
     }

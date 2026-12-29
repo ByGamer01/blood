@@ -1020,6 +1020,15 @@ pub fn Face.kern_status(face: Face) -> Face.KernStatus {
     }
 }
 
+/// Returns the number of legacy `kern` subtable headers [[Face.kern_advance]] scans per call
+/// (`0..=64`), or `0` when no `kern` table is present or no subtable is usable.
+pub fn Face.kern_subtable_count(face: Face) -> u8 {
+    match face.data.kern {
+        .None => 0,
+        .Some(kt) => if kt.valid_mask == 0 { 0 } else { kt.subtable_count },
+    }
+}
+
 /// Returns the horizontal kerning adjustment in font design units for `left` and `right`, or `0`
 /// when either glyph is out of range.
 ///

@@ -1361,58 +1361,123 @@ priv fn check_ignored_classes(
     }
 }
 
+@inline
+priv fn next_visible_glyph(
+    glyphs: [Glyph],
+    from: u64,
+    slice: [u8],
+    start_offset: u64,
+    has_ignorable: bool,
+    mut work_left: u64,
+) -> u64 fails { Error } {
+    if !has_ignorable { return from }
+    let index = from
+    let count = glyphs.len()
+    while index < count {
+        let offset = glyphs[index].cluster.to_u64() - start_offset
+        let decoded = decode_scalar_at(slice, offset, start_offset)?
+        if !is_default_ignorable(decoded.scalar) { return index }
+        charge_work(mut work_left, 1)?
+        index += 1
+    }
+    count
+}
+
+@inline
+priv fn mark_unsafe_to_break(mut glyphs: Vec<Glyph>, from: u64, through: u64) {
+    for index in from..(through + 1) {
+        let updated = glyphs[index].flags.with(.UnsafeToBreak)
+        glyphs[index].flags = updated
+    }
+}
+
 priv fn apply_pair_lookup_in_place(
     mut glyphs: Vec<Glyph>,
     gpos: [u8],
     subtables: [PairSubtable],
     lookup: PairLookup,
+    slice: [u8],
+    start_offset: u64,
+    has_ignorable: bool,
     mut work_left: u64,
 ) fails { Error } {
     let count = glyphs.len()
-    let index: u64 = 0
-    while index + 1 < count {
+    let left = next_visible_glyph(
+        glyphs.view_of(), 0, slice, start_offset, has_ignorable, mut work_left,
+    )?
+    while left < count {
+        let right = next_visible_glyph(
+            glyphs.view_of(), left + 1, slice, start_offset, has_ignorable, mut work_left,
+        )?
+        if right >= count { break }
         let found = match_pair_lookup(
-            gpos, subtables, lookup, glyphs[index].id, glyphs[index + 1].id, mut work_left,
+            gpos, subtables, lookup, glyphs[left].id, glyphs[right].id, mut work_left,
         )?
         if found is .Some(matched) {
-            let first_glyph = offset_glyph(glyphs[index], matched.first)?
-            let second_glyph = offset_glyph(glyphs[index + 1], matched.second)?
+            let first_glyph = offset_glyph(glyphs[left], matched.first)?
+            let second_glyph = offset_glyph(glyphs[right], matched.second)?
+            glyphs[left] = first_glyph
+            glyphs[right] = second_glyph
             let skips_second = matched.step == 2
             let adjusted = value_record_nonzero(matched.first)
                 || value_record_nonzero(matched.second)
             if skips_second || adjusted {
-                second_glyph.flags = second_glyph.flags.with(.UnsafeToBreak)
+                mark_unsafe_to_break(mut glyphs, left + 1, right)
             }
-            glyphs[index] = first_glyph
-            glyphs[index + 1] = second_glyph
-            if skips_second && index + 2 < count {
-                let third_flags = glyphs[index + 2].flags.with(.UnsafeToBreak)
-                glyphs[index + 2].flags = third_flags
+            if skips_second {
+                let third = next_visible_glyph(
+                    glyphs.view_of(), right + 1, slice, start_offset, has_ignorable, mut work_left,
+                )?
+                if third < count {
+                    mark_unsafe_to_break(mut glyphs, right + 1, third)
+                }
+                left = third
+            } else {
+                left = right
             }
-            index += matched.step
         } else {
-            index += 1
+            left = right
         }
     }
 }
 
-priv fn apply_legacy_kern_in_place(mut glyphs: Vec<Glyph>, face: text.font.Face) fails { Error } {
+priv fn apply_legacy_kern_in_place(
+    mut glyphs: Vec<Glyph>,
+    face: text.font.Face,
+    subtable_count: u64,
+    slice: [u8],
+    start_offset: u64,
+    has_ignorable: bool,
+    mut work_left: u64,
+) fails { Error } {
     let count = glyphs.len()
-    let index: u64 = 0
-    while index + 1 < count {
-        let delta = face.kern_advance(glyphs[index].id, glyphs[index + 1].id)
+    if subtable_count == 0 || count < 2 { return }
+    if !has_ignorable {
+        charge_work(mut work_left, (count - 1) * subtable_count)?
+    }
+    let left = next_visible_glyph(
+        glyphs.view_of(), 0, slice, start_offset, has_ignorable, mut work_left,
+    )?
+    while left < count {
+        let right = next_visible_glyph(
+            glyphs.view_of(), left + 1, slice, start_offset, has_ignorable, mut work_left,
+        )?
+        if right >= count { break }
+        if has_ignorable {
+            charge_work(mut work_left, subtable_count)?
+        }
+        let delta = face.kern_advance(glyphs[left].id, glyphs[right].id)
         if delta != 0 {
             let (first, second) = split_legacy_kern(delta)
-            let left_advance = add_i32_checked(glyphs[index].x_advance, first)?
-            let right_offset = add_i32_checked(glyphs[index + 1].x_offset, second)?
-            let right_advance = add_i32_checked(glyphs[index + 1].x_advance, second)?
-            let updated_flags = glyphs[index + 1].flags.with(.UnsafeToBreak)
-            glyphs[index].x_advance = left_advance
-            glyphs[index + 1].x_offset = right_offset
-            glyphs[index + 1].x_advance = right_advance
-            glyphs[index + 1].flags = updated_flags
+            let left_advance = add_i32_checked(glyphs[left].x_advance, first)?
+            let right_offset = add_i32_checked(glyphs[right].x_offset, second)?
+            let right_advance = add_i32_checked(glyphs[right].x_advance, second)?
+            glyphs[left].x_advance = left_advance
+            glyphs[right].x_offset = right_offset
+            glyphs[right].x_advance = right_advance
+            mark_unsafe_to_break(mut glyphs, left + 1, right)
         }
-        index += 1
+        left = right
     }
 }
 
@@ -1475,10 +1540,18 @@ priv fn shape_general_into(
             else { fail font_error(.MissingTable, 0) }
         let subtables = plan.pair_subtables.view_of()
         for lookup in plan.pair_lookups {
-            apply_pair_lookup_in_place(mut out, gpos, subtables, lookup, mut work_left)?
+            apply_pair_lookup_in_place(
+                mut out, gpos, subtables, lookup, slice, start_offset, has_default_ignorable,
+                mut work_left,
+            )?
         }
     }
-    if plan.use_legacy_kern && out.len() >= 2 { apply_legacy_kern_in_place(mut out, face)? }
+    if plan.use_legacy_kern && out.len() >= 2 {
+        apply_legacy_kern_in_place(
+            mut out, face, face.kern_subtable_count().to_u64(), slice, start_offset,
+            has_default_ignorable, mut work_left,
+        )?
+    }
     zero_gdef_mark_advances_in_place(mut out, face, plan, mut work_left)?
     if has_default_ignorable {
         hide_default_ignorables_in_place(mut out, face, slice, start_offset)?

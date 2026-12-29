@@ -250,23 +250,28 @@ pub layer Shaper.Fixed(advance: i32, units_per_em: u16): Shaper {
 /// and byte length of `head`, `GSUB`, `GPOS`, `GDEF`, `kern`, `morx`, `mort`, `kerx`, and `trak`
 /// is also part of the cache key as defense in depth.
 pub struct Engine {
-    priv plans: Vec<CachedPlan>,
+    priv plans: Option<cache.Lru<PlanKey, CachedPlan>>,
     priv scratch_features: Vec<Feature>,
     priv scratch_glyphs: Vec<Glyph>,
-    priv clock: u64,
 }
 
 /// Creates an empty `Engine` without allocating on the heap.
 pub fn Engine.new() -> Engine {
-    Engine { plans: Vec.new(), scratch_features: Vec.new(), scratch_glyphs: Vec.new(), clock: 0 }
+    Engine { plans: .None, scratch_features: Vec.new(), scratch_glyphs: Vec.new() }
 }
 
 /// Drops all cached shaping plans and ASCII tables while retaining scratch capacities.
 pub fn Engine.clear(mut engine: Engine) {
-    engine.plans.clear()
+    let taken = std.mem.replace<Option<cache.Lru<PlanKey, CachedPlan>>>(mut engine.plans, .None)
+    match move taken {
+        .Some(lru) => {
+            lru.clear()
+            engine.plans = .Some(move lru)
+        }
+        .None => {}
+    }
     engine.scratch_features.clear()
     engine.scratch_glyphs.clear()
-    engine.clock = 0
 }
 
 /// Shapes `request` against `face` into `out`, leaving `out` untouched on any error.
@@ -298,15 +303,53 @@ priv struct ValidatedRun {
 @derive(Copy)
 priv struct DecodedScalar { priv scalar: u32, priv width: u64 }
 
-priv struct CachedPlan {
+priv struct PlanKey {
     priv face_id: text.font.FaceId,
     priv signature: u64,
     priv script: Script,
     priv language: Option<text.font.Tag>,
     priv features: Vec<Feature>,
+}
+
+impl std.Eq for PlanKey {
+    fn eq(a: Self, b: Self) -> bool {
+        a.face_id == b.face_id
+            && a.signature == b.signature
+            && a.script == b.script
+            && a.language == b.language
+            && std.slice.eq(a.features.view_of(), b.features.view_of())
+    }
+}
+
+impl std.Hash for PlanKey {
+    fn hash(key: Self) -> u64 {
+        let hasher = std.hash.Fnv64.new()
+        hash_u64_le(mut hasher, key.face_id.to_u32().to_u64())
+        hash_u64_le(mut hasher, key.signature)
+        hash_u64_le(mut hasher, key.script.to_tag().to_u32().to_u64())
+        match key.language {
+            .None => {
+                let absent: [u8; 1] = [0]
+                hasher.update(absent[0..1])
+            }
+            .Some(tag) => {
+                let present: [u8; 1] = [1]
+                hasher.update(present[0..1])
+                hash_u64_le(mut hasher, tag.to_u32().to_u64())
+            }
+        }
+        hash_u64_le(mut hasher, key.features.len())
+        for feature in key.features {
+            hash_u64_le(mut hasher, feature.tag.to_u32().to_u64())
+            hash_u64_le(mut hasher, feature.value.to_u64())
+        }
+        hasher.finish()
+    }
+}
+
+priv struct CachedPlan {
     priv plan: Plan,
     priv ascii: AsciiState,
-    priv last_used: u64,
 }
 
 priv struct PureState { priv store: text.font.Store, priv engine: Engine }
@@ -492,95 +535,92 @@ priv fn compute_face_signature(face: text.font.Face) -> u64 {
     hasher.finish()
 }
 
-priv fn next_cache_tick(mut engine: Engine) -> u64 {
-    if engine.clock == std.u64.MAX {
-        let count = engine.plans.len()
-        let ranks: [u64; 64] = [0; 64]
-        for index in 0..count {
-            let current = engine.plans[index].last_used
-            let rank: u64 = 0
-            for other in 0..count {
-                let candidate = engine.plans[other].last_used
-                if candidate < current || (candidate == current && other < index) {
-                    rank += 1
+priv fn ensure_plan_cache(
+    mut plans: Option<cache.Lru<PlanKey, CachedPlan>>,
+) fails { Error } {
+    if plans is .Some { return }
+    match try cache.Lru.new<PlanKey, CachedPlan>(MAX_CACHED_PLANS.to_u64()) {
+        .Ok(lru) => { plans = .Some(move lru) }
+        .Err(error) => match error {
+            .InvalidConfig => fail .LimitExceeded,
+        },
+    }
+}
+
+priv fn ensure_plan_in(
+    mut lru: cache.Lru<PlanKey, CachedPlan>,
+    face: text.font.Face,
+    key: PlanKey,
+) fails { Error } {
+    if lru.promote(key) { return }
+    let plan = build_plan(face, key.script, key.language, key.features.view_of())?
+    let stored: Vec<Feature> = Vec.with_capacity(key.features.len())
+    stored.append_copy(key.features)
+    let owned_key = PlanKey {
+        face_id: key.face_id,
+        signature: key.signature,
+        script: key.script,
+        language: key.language,
+        features: move stored,
+    }
+    let _ = lru.put(move owned_key, CachedPlan { plan: move plan, ascii: .Unbuilt })
+}
+
+priv fn shape_with_cache(
+    mut lru: cache.Lru<PlanKey, CachedPlan>,
+    mut scratch_glyphs: Vec<Glyph>,
+    face: text.font.Face,
+    key: PlanKey,
+    request: Request,
+    non_empty: NonEmptyRun,
+    scalar_count: u32,
+    units_per_em: u16,
+    mut out: Buffer,
+) fails { Error } {
+    ensure_plan_in(mut lru, face, key)?
+    let fraction_slash = match non_empty {
+        .PrintableAscii => {
+            let needs_build = match lru.peek_view(key) {
+                .Some(entry) => {
+                    if entry.ascii is .Unbuilt {
+                        true
+                    } else {
+                        if emit_ascii_if_ready(
+                            entry.ascii, request.text, request.start, request.end,
+                            units_per_em, mut out,
+                        ) {
+                            return
+                        }
+                        false
+                    }
+                }
+                .None => fail .LimitExceeded,
+            }
+            if needs_build {
+                let _ = lru.with_get_mut(key, |mut entry: CachedPlan| -> bool {
+                    let built = build_ascii_state(face, entry.plan)
+                    entry.ascii = move built
+                    true
+                })
+                let .Some(entry) = lru.peek_view(key) else { fail .LimitExceeded }
+                if emit_ascii_if_ready(
+                    entry.ascii, request.text, request.start, request.end, units_per_em, mut out,
+                ) {
+                    return
                 }
             }
-            ranks[index] = rank
+            FractionSlash.Absent
         }
-        for index in 0..count {
-            engine.plans[index].last_used = ranks[index]
-        }
-        engine.clock = count
+        .General(slash) => slash,
     }
-    engine.clock += 1
-    engine.clock
-}
-
-priv fn find_cached_plan(
-    plans: Vec<CachedPlan>,
-    face_id: text.font.FaceId,
-    signature: u64,
-    script: Script,
-    language: Option<text.font.Tag>,
-    features: [Feature],
-) -> Option<u64> {
-    for index in 0..plans.len() {
-        if plans[index].face_id == face_id
-            && plans[index].signature == signature
-            && plans[index].script == script
-            && plans[index].language == language
-            && std.slice.eq(plans[index].features.view_of(), features)
-        {
-            return .Some(index)
-        }
-    }
-    .None
-}
-
-priv fn least_recently_used_slot(plans: Vec<CachedPlan>) -> u64 {
-    let victim: u64 = 0
-    let oldest = plans[0].last_used
-    for index in 1..plans.len() {
-        if plans[index].last_used < oldest {
-            oldest = plans[index].last_used
-            victim = index
-        }
-    }
-    victim
-}
-
-priv fn ensure_plan(
-    mut engine: Engine,
-    face: text.font.Face,
-    face_id: text.font.FaceId,
-    signature: u64,
-    script: Script,
-    language: Option<text.font.Tag>,
-) -> u64 fails { Error } {
-    let tick = next_cache_tick(mut engine)
-    let hit = find_cached_plan(
-        engine.plans, face_id, signature, script, language, engine.scratch_features.view_of(),
-    )
-    if hit is .Some(slot) {
-        engine.plans[slot].last_used = tick
-        return slot
-    }
-    let plan = build_plan(face, script, language, engine.scratch_features.view_of())?
-    let stored: Vec<Feature> = Vec.with_capacity(engine.scratch_features.len())
-    stored.append_copy(engine.scratch_features)
-    let entry = CachedPlan {
-        face_id, signature, script, language,
-        features: move stored, plan: move plan, ascii: .Unbuilt, last_used: tick,
-    }
-    if engine.plans.len() < MAX_CACHED_PLANS.to_u64() {
-        let slot = engine.plans.len()
-        engine.plans.push(move entry)
-        slot
-    } else {
-        let victim = least_recently_used_slot(engine.plans)
-        engine.plans[victim] = move entry
-        victim
-    }
+    let .Some(entry) = lru.peek_view(key) else { fail .LimitExceeded }
+    shape_general_into(
+        face, entry.plan, request.text, request.start, request.end,
+        scalar_count, fraction_slash, mut scratch_glyphs,
+    )?
+    out.glyphs.clear()
+    out.glyphs.append_copy(scratch_glyphs)
+    out.units_per_em = .Some(units_per_em)
 }
 
 priv fn engine_shape_into(
@@ -599,39 +639,32 @@ priv fn engine_shape_into(
     }
     canonicalize_features_into(request.features, mut engine.scratch_features)
     let signature = compute_face_signature(face)
-    let slot = ensure_plan(mut engine, face, request.face, signature, run.script, request.language)?
-    let fraction_slash = match non_empty {
-        .PrintableAscii => {
-            if engine.plans[slot].ascii is .Unbuilt {
-                let built = build_ascii_state(face, engine.plans[slot].plan)
-                engine.plans[slot].ascii = move built
-            }
-            if emit_ascii_if_ready(
-                engine.plans[slot].ascii, request.text, request.start, request.end,
-                units_per_em, mut out,
-            ) {
-                return
-            }
-            FractionSlash.Absent
-        }
-        .General(slash) => slash,
+    ensure_plan_cache(mut engine.plans)?
+    let features = std.mem.replace<Vec<Feature>>(mut engine.scratch_features, Vec.new())
+    let key = PlanKey {
+        face_id: request.face,
+        signature,
+        script: run.script,
+        language: request.language,
+        features: move features,
+    }
+    let .Some(lru) = std.mem.replace<Option<cache.Lru<PlanKey, CachedPlan>>>(
+        mut engine.plans, .None,
+    ) else {
+        engine.scratch_features = move key.features
+        fail .LimitExceeded
     }
     let scratch = std.mem.replace<Vec<Glyph>>(mut engine.scratch_glyphs, Vec.new())
-    let outcome = try shape_general_into(
-        face, engine.plans[slot].plan, request.text, request.start, request.end,
-        run.scalar_count, fraction_slash, mut scratch,
+    let outcome = try shape_with_cache(
+        mut lru, mut scratch, face, key, request, non_empty, run.scalar_count, units_per_em,
+        mut out,
     )
+    engine.plans = .Some(move lru)
+    engine.scratch_glyphs = move scratch
+    engine.scratch_features = move key.features
     match outcome {
-        .Ok => {
-            out.glyphs.clear()
-            out.glyphs.append_copy(scratch)
-            out.units_per_em = .Some(units_per_em)
-            engine.scratch_glyphs = move scratch
-        }
-        .Err(error) => {
-            engine.scratch_glyphs = move scratch
-            fail error
-        }
+        .Ok => {}
+        .Err(error) => fail error,
     }
 }
 

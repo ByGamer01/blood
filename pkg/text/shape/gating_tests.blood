@@ -182,7 +182,7 @@ test "fails closed on unsupported active legacy kern tables" {
         assert shape_error(mut engine, face, request, mut sentinel)
             == .Some(.UnsupportedFeature(kern_tag))
         assert sentinel_intact(sentinel)
-        assert engine.plans.is_empty()
+        assert cached_plan_count(engine) == 0
 
         let out = Buffer.new()
         let disabled = plain_request(face_id, av, no_coordinates, kern_off[0..1])
@@ -310,7 +310,7 @@ test "fails closed on legacy kern when GDEF classifies a glyph as a mark" {
     assert out.glyphs[1].x_offset == -40
     assert out.glyphs[1].x_advance == 560
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
-    assert ascii_summary(engine.plans[0].ascii) == .ReadyWithKern
+    assert cached_ascii_summary(engine, face, face_id, no_features) == .Some(.ReadyWithKern)
 
     let a_acute_v_raw: [u8; 4] = [0x41, 0xCC, 0x81, 0x56]
     let mark_request = plain_request(face_id, a_acute_v_raw[0..4], no_coordinates, no_features)
@@ -343,7 +343,7 @@ test "fails closed on legacy kern when GDEF classifies a glyph as a mark" {
         plain_request(face_id, av, no_coordinates, no_features),
         mut out,
     )?
-    assert ascii_summary(engine.plans[0].ascii) == .Ineligible
+    assert cached_ascii_summary(engine, ascii_mark_face, face_id, no_features) == .Some(.Ineligible)
     assert out.glyphs[0].x_advance == 560
     assert out.glyphs[1].x_offset == -40
     assert out.glyphs[1].x_advance == 560
@@ -564,7 +564,7 @@ test "gates GSUB features by coverage and lets later overrides win" {
 
     engine.shape_into(face, plain_request(face_id, avatar, no_coordinates, no_features), mut out)?
     assert out.len() == avatar.len()
-    assert ascii_summary(engine.plans[0].ascii) == .Ineligible
+    assert cached_ascii_summary(engine, face, face_id, no_features) == .Some(.Ineligible)
 
     let office_request = plain_request(face_id, office, no_coordinates, no_features)
     assert shape_error(mut engine, face, office_request, mut sentinel)
@@ -578,7 +578,7 @@ test "gates GSUB features by coverage and lets later overrides win" {
         mut out,
     )?
     assert out.len() == 6
-    assert ascii_summary(engine.plans[1].ascii) == .ReadyEmptyKern
+    assert cached_ascii_summary(engine, face, face_id, liga_off[0..1]) == .Some(.ReadyEmptyKern)
 
     let off_then_on: [Feature; 2] = [Feature { tag: liga_tag, value: 0 }, Feature { tag: liga_tag }]
     let enabled_request = plain_request(face_id, office, no_coordinates, off_then_on[0..2])
@@ -919,7 +919,7 @@ test "allows zero Device offsets and rejects non-zero offsets on matched pairs" 
     let zero_face = text.font.Face.from_bytes(zero_bytes.view_of())?
     engine.shape_into(zero_face, av_request, mut out)?
     assert out.glyphs[0].x_advance == 570
-    assert ascii_summary(engine.plans[0].ascii) == .Ineligible
+    assert cached_ascii_summary(engine, zero_face, face_id, no_features) == .Some(.Ineligible)
 
     let nonzero_device = build_pair_pos_format1(
         build_coverage_format1(a_only[0..1]),

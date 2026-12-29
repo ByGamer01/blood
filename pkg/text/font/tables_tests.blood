@@ -745,6 +745,7 @@ test "Face.kern_status reports Absent and Supported for handled horizontal kern 
     let absent_raw = build_kern_status_font(.None)
     let absent = Face.from_bytes(absent_raw.view_of())?
     assert absent.kern_status() == .Absent
+    assert absent.kern_subtable_count() == 0
     assert absent.kern_advance(GlyphId.from_u16(1), GlyphId.from_u16(2)) == 0
 
     let zero_tables = Vec.new<u8>()
@@ -753,6 +754,7 @@ test "Face.kern_status reports Absent and Supported for handled horizontal kern 
     let zero_raw = build_kern_status_font(.Some(move zero_tables))
     let zero_face = Face.from_bytes(zero_raw.view_of())?
     assert zero_face.kern_status() == .Supported
+    assert zero_face.kern_subtable_count() == 0
     assert zero_face.kern_advance(GlyphId.from_u16(1), GlyphId.from_u16(2)) == 0
 
     let empty_sub = Vec.new<u8>()
@@ -762,11 +764,13 @@ test "Face.kern_status reports Absent and Supported for handled horizontal kern 
     let empty_raw = build_kern_status_font(.Some(move empty_sub))
     let empty_face = Face.from_bytes(empty_raw.view_of())?
     assert empty_face.kern_status() == .Supported
+    assert empty_face.kern_subtable_count() == 0
     assert empty_face.kern_advance(GlyphId.from_u16(1), GlyphId.from_u16(2)) == 0
 
     let vertical_raw = build_kern_status_font(.Some(make_kern_v0_one(0, 0x0000, [(1, 2, -40)])))
     let vertical_face = Face.from_bytes(vertical_raw.view_of())?
     assert vertical_face.kern_status() == .Supported
+    assert vertical_face.kern_subtable_count() == 0
     assert vertical_face.kern_advance(GlyphId.from_u16(1), GlyphId.from_u16(2)) == 0
 
     let combined = Vec.new<u8>()
@@ -778,6 +782,7 @@ test "Face.kern_status reports Absent and Supported for handled horizontal kern 
     let combined_raw = build_kern_status_font(.Some(move combined))
     let combined_face = Face.from_bytes(combined_raw.view_of())?
     assert combined_face.kern_status() == .Supported
+    assert combined_face.kern_subtable_count() == 3
     assert combined_face.kern_advance(GlyphId.from_u16(1), GlyphId.from_u16(2)) == -25
 
     // Exactly 64 subtables stays within the scan limit.
@@ -790,6 +795,7 @@ test "Face.kern_status reports Absent and Supported for handled horizontal kern 
     let at_limit_raw = build_kern_status_font(.Some(move at_limit))
     let at_limit_face = Face.from_bytes(at_limit_raw.view_of())?
     assert at_limit_face.kern_status() == .Supported
+    assert at_limit_face.kern_subtable_count() == 0
 }
 
 test "Face.kern_status reports Unsupported for skipped, malformed, or excess kern tables" {

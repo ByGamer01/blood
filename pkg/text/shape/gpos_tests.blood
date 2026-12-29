@@ -183,7 +183,7 @@ test "skips the second glyph and marks UnsafeToBreak in PairPos format 1" {
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
     assert out.glyphs[2].x_advance == 600
     assert out.glyphs[2].flags.contains(.UnsafeToBreak)
-    assert ascii_summary(engine.plans[0].ascii) == .Ineligible
+    assert cached_ascii_summary(engine, nonzero_face, face_id, no_features) == .Some(.Ineligible)
 
     // All-zero AV=(0, 0) with valueFormat2 != 0 still skips VA and marks indices 1 and 2 only.
     let zero_subtable = build_pair_pos_format1(
@@ -605,7 +605,7 @@ test "marks UnsafeToBreak on zero-value PairPos format 2 skip" {
     engine.shape_into(face, plain_request(face_id, va, no_coordinates, no_features), mut out)?
     assert out.glyphs[0].x_advance == 540
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
-    assert ascii_summary(engine.plans[0].ascii) == .Ineligible
+    assert cached_ascii_summary(engine, face, face_id, no_features) == .Some(.Ineligible)
 
     let av: [u8] = "AV"
     engine.shape_into(face, plain_request(face_id, av, no_coordinates, no_features), mut out)?

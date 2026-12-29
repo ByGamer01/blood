@@ -870,7 +870,7 @@ test "shares one cached plan for Script.Latin and tagged Latn" {
     }
     engine.shape_into(face, tagged_request, mut second_out)?
     assert std.slice.eq(first_out.glyphs.view_of(), second_out.glyphs.view_of())
-    assert engine.plans.len() == 1
+    assert cached_plan_count(engine) == 1
     assert first_out.glyphs[0].x_advance == TEST_ADVANCE_DEFAULT.to_i32()
     assert first_out.glyphs[1].x_advance == TEST_ADVANCE_NARROW.to_i32()
 }
