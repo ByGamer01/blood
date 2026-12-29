@@ -135,9 +135,10 @@ priv fn body_publish(
     def_hash: blood.Hash,
     move kind: BodyMemberKind,
     move facts_sig: BodyFactsSig,
+    move spliced: Vec<blood_core.DefId> = [],
 ) -> Vec<blood_core.Output> {
     let loan = blood_core.packed(facts_sig)
-    let unit = AccessUnit.Solved(BodyMemberSealed { lin, def_hash, kind, facts_sig })
+    let unit = AccessUnit.Solved(BodyMemberSealed { lin, def_hash, kind, facts_sig, spliced })
     body_publish_access(move loan, move unit)
 }
 
@@ -226,6 +227,7 @@ priv fn splice_graph(move g: blood.cfg.Cfg) -> Option<blood.cfg.Cfg> {
 priv struct SpliceInputs {
     priv bodies: Vec<blood.cfg.ExpandCfgBody>
     priv witnesses: Vec<blood.ingest.Lineage>
+    priv ids: Vec<blood_core.DefId>
 }
 
 priv fn splice_bodies<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsView, own: blood_core.DefId, move queue: Vec<blood_core.DefId>) -> SpliceInputs fails { blood_core.ReadFault } {
@@ -233,6 +235,7 @@ priv fn splice_bodies<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsV
     let _ = seen.insert(own)
     let bodies: Vec<blood.cfg.ExpandCfgBody> = []
     let witnesses: Vec<blood.ingest.Lineage> = []
+    let ids: Vec<blood_core.DefId> = []
     let waiting: Option<blood_core.ReadFault> = .None
     let cursor: u64 = 0
     while cursor < queue.len() {
@@ -263,6 +266,7 @@ priv fn splice_bodies<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsV
             if waiting is .None { slots.push(row) }
         }
         if waiting is .None {
+            ids.push(id)
             if witness_impls.len() != 0 { witnesses.append_move(move witness_impls) }
             let spliced_ops: Vec<Option<blood.cfg.Cfg>> = Vec.with_capacity(ops.len())
             for op in move ops { spliced_ops.push(splice_graph(move op)) }
@@ -273,7 +277,8 @@ priv fn splice_bodies<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsV
         }
     }
     if waiting is .Some(fault) { fail fault }
-    SpliceInputs { bodies, witnesses }
+    if ids.len() > 1 { ids = close_sort_ids(ids) }
+    SpliceInputs { bodies, witnesses, ids }
 }
 
 priv fn splice_callee_name<R: blood_core.Reads + FrontReads>(mut ctx: R, env: blood.Sigs, def_hash: blood.Hash) -> str fails { blood_core.ReadFault } {
@@ -295,7 +300,7 @@ priv fn splice_named_text<R: blood_core.Reads + FrontReads>(mut ctx: R, env: blo
 
 /// The shared expander remaps every spliced slot into the caller. Keep its
 /// new slots for loan discovery, ownership and any later specialization.
-priv fn splice_into<R: blood_core.Reads + FrontReads>(mut ctx: R, mut g: blood.cfg.Cfg, mut env: blood.Sigs, own: blood.Hash, kind: blood.DefKind, move bodies: Vec<blood.cfg.ExpandCfgBody>) -> Option<ConductFault> fails { blood_core.ReadFault } {
+priv fn splice_into<R: blood_core.Reads + FrontReads>(mut ctx: R, mut g: blood.cfg.Cfg, mut env: blood.Sigs, own: blood.Hash, kind: blood.DefKind, move bodies: Vec<blood.cfg.ExpandCfgBody>, mut did_splice: bool) -> Option<ConductFault> fails { blood_core.ReadFault } {
     if g.closures.rows.len() == 0 { return .None }
     let result = try { blood.cfg.expand_cfg(g, env, own, kind, move bodies)? } catch {
         blood.cfg.ExpandCfgStop.Needs { text, site, callee } => {
@@ -309,6 +314,7 @@ priv fn splice_into<R: blood_core.Reads + FrontReads>(mut ctx: R, mut g: blood.c
     if result is .Some(x) {
         env = x.env
         g = x.cfg
+        did_splice = true
     }
     .None
 }
@@ -332,6 +338,7 @@ struct AccessWork {
     called: Vec<bool>
     slot_lineages: Vec<Option<blood.ingest.Lineage>>
     slot_hashes: Vec<blood.Hash>
+    spliced: Vec<blood_core.DefId> = []
     def_hash: blood.Hash
     shape: BodyShape
 }
@@ -515,10 +522,10 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let spliced: SpliceInputs = try { splice_bodies(mut ctx, mut v, id, move queue)? } catch {
         fault => {
             record_need(mut ctx, mut waiting, fault)?
-            SpliceInputs { bodies: [], witnesses: [] }
+            SpliceInputs { bodies: [], witnesses: [], ids: [] }
         }
     }
-    let SpliceInputs { bodies, witnesses: spliced_witnesses } = move spliced
+    let SpliceInputs { bodies, witnesses: spliced_witnesses, ids: spliced_ids } = move spliced
     let layout_access: Vec<blood_core.DefId> = []
     try { body_layouts(mut ctx, mut v, own_row, cfg, ops, bodies, mut layout_access)? } catch {
         fault => record_need(mut ctx, mut waiting, fault)?
@@ -545,6 +552,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     body_slot_hashes(mut env, slot_hashes)
     // A block typed for splicing reaches ownership only through expansion, even when no
     // receiver's body was found: expansion then names why.
+    let did_splice = false
     if bodies.len() != 0 || body_has_inline_block(cfg, ops) {
         let input = front_load_closure_with(mut ctx, product)?
         let def = blood.ingest.hydrate_slot_def(input.form, input.targets) ?? fail blood_core.ReadFault.Inconsistent
@@ -554,7 +562,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         }
         if cfg.closures.rows.len() != 0 {
             let cfg_bodies = if last_op is .Some { bodies.clone() } else { std.mem.replace<Vec<blood.cfg.ExpandCfgBody>>(mut bodies, []) }
-            if splice_into(mut ctx, mut cfg, mut env, def_hash, def.kind, move cfg_bodies)? is .Some(fault) {
+            if splice_into(mut ctx, mut cfg, mut env, def_hash, def.kind, move cfg_bodies, mut did_splice)? is .Some(fault) {
                 return body_refuse(mut ctx, id, fault)?
             }
         }
@@ -562,7 +570,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             for i in 0..(last + 1) {
                 if ops[i].closures.rows.len() == 0 { continue }
                 let op_bodies = if i < last { bodies.clone() } else { std.mem.replace<Vec<blood.cfg.ExpandCfgBody>>(mut bodies, []) }
-                if splice_into(mut ctx, mut ops[i], mut env, def_hash, def.kind, move op_bodies)? is .Some(fault) {
+                if splice_into(mut ctx, mut ops[i], mut env, def_hash, def.kind, move op_bodies, mut did_splice)? is .Some(fault) {
                     return body_refuse(mut ctx, id, fault)?
                 }
             }
@@ -574,6 +582,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             slot_hashes.push(env.defs[row])
         }
     }
+    if !did_splice { spliced_ids.clear() }
     // A layer a bundle supplies publishes its summary under a slot of its own, which its evidence
     // path resolves to (`blood.own.impl_evidence_slot`): give each such row one, so its loan is asked.
     if body_impl_target_slots(cfg, ops, mut env) is .Some(fault) {
@@ -859,7 +868,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         return body_publish(
             lin, def_hash,
             .ImplOps { ops: packed_ops, slot_lineages, written_ops: impl_written_ops },
-            move facts,
+            move facts, move spliced_ids,
         )
     }
     if check_caps && provides.len() != 0 {
@@ -879,7 +888,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         if timed { FrontReads.note_access(mut ctx, ap, 0) }
         // Only solve after the entire ring is present. A temporary
         // escape under a partial loan ceiling is not a diagnostic.
-        work.push(AccessWork { check, called, slot_lineages, slot_hashes, def_hash, shape })
+        work.push(AccessWork { check, called, slot_lineages, slot_hashes, spliced: move spliced_ids, def_hash, shape })
         return []
     }
     // The checker borrows the singleton input. Move its original graph
@@ -900,7 +909,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 let pt = blood.link.PlanUnitTiming {}
                 let fin = body_finish(
                     id, def_hash, move cfg, move slot_lineages, move slot_hashes,
-                    shape, move checked, row.env, timed, mut pt,
+                    move spliced_ids, shape, move checked, row.env, timed, mut pt,
                 )
                 if timed {
                     body_fold_plan_timing(mut ap, pt)
@@ -924,7 +933,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                     if !check_caps { return body_publish_summary(move deferred) }
                     return body_publish(
                         lin, def_hash, .Deferred { cfg, slot_lineages, has_contract_bounds },
-                        move deferred,
+                        move deferred, move spliced_ids,
                     )
                 }
             }
@@ -951,6 +960,7 @@ priv fn body_finish(
     move cfg: blood.cfg.Cfg,
     move slot_lineages: Vec<Option<blood.ingest.Lineage>>,
     move slot_hashes: Vec<blood.Hash>,
+    move spliced: Vec<blood_core.DefId>,
     shape: BodyShape,
     move checked: blood.own.CheckedBody,
     plan_env: blood.Sigs,
@@ -966,13 +976,18 @@ priv fn body_finish(
     if is_template {
         let facts_sig = BodyFactsSig { sig: Option.Some { value: checked.facts.sig } }
         return .Ok(body_publish(
-            lin, def_hash, .Template { cfg, slot_lineages, has_contract_bounds }, move facts_sig,
+            lin, def_hash, .Template { cfg, slot_lineages, has_contract_bounds },
+            move facts_sig, move spliced,
         ))
     }
     // plan_unit translates layouts, even for an identity function. An erased
     // row is *not* a zero-field layout. Keep the checked CFG and loan proof;
-    // plan only when Instance has loaded the real declarations.
+    // plan only when Instance has loaded the real declarations. `v.applications`
+    // is populated only when `queue.len() == 0`, so `spliced` is always empty here.
     if plan_env.shells.len() != 0 {
+        if spliced.len() != 0 {
+            return .Err(.Unsupported { stage: .Lower, gap: blood.Unsupported { site: root, feature: .Construct { what: .Malformed } } })
+        }
         let loan = blood_core.packed(BodyFactsSig { sig: Option.Some { value: checked.facts.sig } })
         let unit = AccessUnit.Value(ValueBody { lin, def_hash, cfg, slot_lineages, slot_hashes })
         return .Ok(body_publish_access(move loan, move unit))
@@ -985,7 +1000,8 @@ priv fn body_finish(
             timing = pt
             let facts_sig = BodyFactsSig { sig: Option.Some { value: checked.facts.sig } }
             .Ok(body_publish(
-                lin, def_hash, .Concrete { cfg: kept, slot_lineages, unit }, move facts_sig,
+                lin, def_hash, .Concrete { cfg: kept, slot_lineages, unit },
+                move facts_sig, move spliced,
             ))
         }
         .Err(error) => .Err(error)

@@ -490,6 +490,7 @@ priv fn body_needs_caps(env: blood.Sigs, row: u32, needs: Vec<blood.SlotPath>, t
 @derive(Copy)
 priv enum PackageGrant {
     Unbounded
+    VouchedStd
     External(u32)
 }
 
@@ -505,11 +506,14 @@ priv struct OwnerGrant {
     /// The declaration a primary derive stub is attached to, when `id` is generated.
     priv target: Option<blood_core.DefId> = .None
     /// Distinct package names (`DefName.pkg`) other than `package` visited along `id`'s
-    /// `deriver_step` chain, in walk order.
+    /// `deriver_step` chain, plus external packages from the executable `@deriver`'s cone.
     priv chain_pkgs: Vec<str> = []
     /// Every `(DefId, DefName)` visited along `id`'s `deriver_step` chain in walk order, from the
     /// root trait through the executable `@deriver` (length 1 for a `.NoDeriver` root trait).
     priv chain_hops: Vec<(blood_core.DefId, blood_core.DefName)> = []
+    /// Sorted, deduplicated non-vouched-`std` packages from the executable `@deriver`'s
+    /// `(.Behavior, .Effects)` provenance (empty for `.NoDeriver` or a vouched-`std` leaf).
+    priv cone_pkgs: Vec<str> = []
 }
 
 priv enum CallerGrant {
@@ -534,7 +538,13 @@ priv fn body_package_grant<R: blood_core.Reads + FrontReads>(
 ) -> PackageGrant fails { blood_core.ReadFault } {
     if package_cache.get_cloned_str(package) is .Some(cached) { return cached }
     let grant: PackageGrant = match FrontReads.pkg_meta(mut ctx, package)? {
-        .Some(meta) => if meta.is_external { .External(entry_root_ceiling(.Some(meta))) } else { .Unbounded }
+        .Some(meta) => if meta.is_external {
+            .External(entry_root_ceiling(.Some(meta)))
+        } else if is_vouched_std_meta(package, .Some(meta)) {
+            .VouchedStd
+        } else {
+            .Unbounded
+        }
         .None => .Unbounded
     }
     package_cache.insert(package.clone(), grant)
@@ -569,10 +579,11 @@ priv fn body_primary_derive_edges<R: blood_core.Reads>(
     (trait_id, target)
 }
 
-/// Intersects `granted` with the external package ceiling of `trait_id` and every declaration along
-/// its `deriver_step` chain through the executable `@deriver` function, including when `trait_id`
-/// or an intermediate trait lives in a local or vouched package. Fails closed on cycles,
-/// non-`Trait` roots, non-executable forwarded targets, unbound references, or missing bindings.
+/// Intersects `granted` with the external package ceiling of `trait_id`, every declaration along
+/// its `deriver_step` chain through the executable `@deriver` function, and every external package
+/// in that `@deriver`'s `(.Behavior, .Effects)` execution cone (skipped only for a vouched-`std`
+/// leaf, whose `std.front` seed omits `.Effects`). Fails closed on cycles, non-`Trait` roots,
+/// non-executable forwarded targets, unbound references, missing bindings, or missing provenance.
 priv fn body_intersect_derive_trait_grant<R: blood_core.Reads + FrontReads>(
     mut ctx: R,
     own_pkg: str,
@@ -581,24 +592,42 @@ priv fn body_intersect_derive_trait_grant<R: blood_core.Reads + FrontReads>(
     mut package_cache: Map<str, PackageGrant>,
     mut chain_pkgs: Vec<str>,
     mut chain_hops: Vec<(blood_core.DefId, blood_core.DefName)>,
+    mut cone_pkgs: Vec<str>,
 ) -> Option<u32> fails { blood_core.ReadFault } {
     let seen = Set.new<blood_core.DefId>()
+    let any_vouched_std = false
     loop (current: blood_core.DefId = trait_id, combined: Option<u32> = granted, hop: DeriverHop = .RootTrait) {
         if !seen.insert(current) { fail blood_core.ReadFault.Inconsistent }
         let (hop_name, hop_grant) = body_binding_package_grant(mut ctx, current, mut package_cache)?
+        if hop_grant is .VouchedStd { any_vouched_std = true }
         if hop_name.pkg != own_pkg && !chain_pkgs.contains(hop_name.pkg) {
             chain_pkgs.push(hop_name.pkg.clone())
         }
         chain_hops.push((current, move hop_name))
         let next_combined = match hop_grant {
             .External(ceiling) => body_intersect_grant(combined, ceiling)
-            .Unbounded => combined
+            .Unbounded | .VouchedStd => combined
         }
         let current_def = reflect_read(mut ctx, current)?.def
         match deriver_step(current_def)? {
             .Forward(next) => continue(next, next_combined, .Forwarded)
             .Executable => match hop {
-                .Forwarded => break next_combined
+                .Forwarded => {
+                    if hop_grant is .VouchedStd { break next_combined }
+                    let prov_id = if any_vouched_std { current } else { trait_id }
+                    let prov = expand_provenance_required(mut ctx, prov_id)?
+                    let acc = next_combined
+                    for pkg in prov.pkgs {
+                        if !cone_pkgs.contains(pkg) { cone_pkgs.push(pkg.clone()) }
+                        if body_package_grant(mut ctx, pkg, mut package_cache)? is .External(ceiling) {
+                            acc = body_intersect_grant(acc, ceiling)
+                            if pkg != own_pkg && !chain_pkgs.contains(pkg) {
+                                chain_pkgs.push(pkg.clone())
+                            }
+                        }
+                    }
+                    break acc
+                }
                 .RootTrait => fail blood_core.ReadFault.Inconsistent
             }
             .NoDeriver => match hop {
@@ -613,8 +642,9 @@ priv fn body_intersect_derive_trait_grant<R: blood_core.Reads + FrontReads>(
 /// Single owner for external capability-grant attribution. Returns `id`'s binding package
 /// (`DefName.pkg`, the `pkg_meta_key` key, never `PkgMeta.name`) and the intersection of every
 /// external package ceiling bounding `id`: its own package when external, plus every external
-/// package along the owning derive trait's `deriver_step` chain through the executable `@deriver`
-/// function when `id` is generated. `front_run_sig` records `derived_primary` on every companion
+/// package along the owning derive trait's `deriver_step` chain and inside the executable
+/// `@deriver`'s execution cone when `id` is generated. `front_run_sig` records `derived_primary`
+/// on every companion
 /// item, `DerivePlan.Define` output, and primary derived `impl`, so handwritten `impl`s carry no
 /// entry and keep only their own package's ceiling. Absent `pkg_meta` adds no ceiling (manifestless
 /// or unit-test sessions, matching `body_provide_dep_ffi_allowed` and
@@ -643,19 +673,21 @@ priv fn body_owner_grant_for<R: blood_core.Reads + FrontReads>(
     let package = move name.pkg
     let granted: Option<u32> = match body_package_grant(mut ctx, package, mut package_cache)? {
         .External(ceiling) => .Some(ceiling)
-        .Unbounded => .None
+        .Unbounded | .VouchedStd => .None
     }
     let target: Option<blood_core.DefId> = .None
     let chain_pkgs: Vec<str> = []
     let chain_hops: Vec<(blood_core.DefId, blood_core.DefName)> = []
+    let cone_pkgs: Vec<str> = []
     if primary is .Some(primary_id) {
         let (trait_id, owner) = body_primary_derive_edges(mut ctx, primary_id)?
         target = owner
         granted = body_intersect_derive_trait_grant(
-            mut ctx, package, trait_id, granted, mut package_cache, mut chain_pkgs, mut chain_hops,
+            mut ctx, package, trait_id, granted, mut package_cache,
+            mut chain_pkgs, mut chain_hops, mut cone_pkgs,
         )?
     }
-    OwnerGrant { package, granted, target, chain_pkgs, chain_hops }
+    OwnerGrant { package, granted, target, chain_pkgs, chain_hops, cone_pkgs }
 }
 
 /// Whether every package in `pending` is reachable from `base.test_deps` minus `base.deps` along
@@ -801,9 +833,9 @@ priv fn body_caller_skips_owner<R: blood_core.Reads + FrontReads>(
 /// even when `host_reach` also contains bits such as internal `Ffi`), whereas `needs` alone cannot
 /// decide a call when the caller supplies a stand-in layer (such as `std.sys.Process.Test`) without
 /// holding the grant, or when `asked == 0`. Functions in `std_cap_host_reach_boundary` publish
-/// `host_reach == 0` and do not hit this check. Non-`Fn` callee slots, deferred generic helpers
-/// (`callees[s] == None`), and local `@deriver` functions that transitively call external helpers
-/// remain outside this check. `SigValue.Call` defaults and layer steps share `body_owner_grant`,
+/// `host_reach == 0` and do not hit this check. Non-`Fn` callee slots and deferred generic helpers
+/// (`callees[s] == None`) remain outside this check. `SigValue.Call` defaults and layer steps share
+/// `body_owner_grant`,
 /// `body_std_reach_violation`, and `body_std_reach_refusal` through
 /// `body_demand_value_call_loans` and `body_check_value_call_reach`.
 priv fn body_check_std_reach<R: blood_core.Reads + FrontReads>(

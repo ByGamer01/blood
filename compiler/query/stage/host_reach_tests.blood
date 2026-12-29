@@ -5793,6 +5793,7 @@ test "host_reach: nominal derived_primary survives layout and shared-row tiers a
     chain_recorder.outputs.insert(output_key(member_product(trait_id, .Emit), .Behavior), .Some(.Ready(valid_trait)))
     chain_recorder.outputs.insert(output_key(member_product(deriver_id, .Emit), .Behavior), .Some(.Ready(forward_trait)))
     chain_recorder.outputs.insert(output_key(member_product(leaf_id, .Emit), .Behavior), .Some(.Ready(leaf_fn)))
+    chain_recorder.outputs.insert(output_key(member_product(trait_id, .Behavior), .Effects), .Some(.Ready(blood_core.packed(DeriverProvenance { pkgs: ["ext"] }))))
     let chain_cache = Map.new<str, PackageGrant>()
     let chain_grant = body_owner_grant(mut chain_recorder, owner_id, primaries, mut chain_cache)?
     assert chain_grant.granted == .Some(0u32)

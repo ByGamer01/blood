@@ -1,0 +1,793 @@
+namespace blood.query;
+
+/// Shared minimal `std.meta`-shaped builder placed inside vouched `std` (`std.meta_test`) so
+/// local and `mid` derivers only touch `ext` through the exact edge each test exercises.
+priv fn dhr_std_meta() -> str {
+    let base = writer_plan_schema()
+    """
+namespace std.meta_test
+${base}
+pub fn emit_fs_fn(sc: Sch, move name: str) -> Plan {
+    let b = number()
+    let fs = dep(sc, 0u64)
+    let body = op(mut b, fs, move "read")
+    let services = need(mut b, fs)
+    function(mut b, move name, body, move services)
+    finish(move b)
+}
+pub fn emit_call_fn(sc: Sch, move name: str) -> Plan {
+    let b = number()
+    let body = invoke(mut b, dep(sc, 0u64))
+    function(mut b, move name, body, pure())
+    finish(move b)
+}
+pub fn emit_provide_fs_fn(sc: Sch, move name: str) -> Plan {
+    let b = number()
+    let fs = dep(sc, 0u64)
+    let layer = dep(sc, 1u64)
+    let read_e = op(mut b, fs, move "read")
+    let body = install(mut b, layer, read_e)
+    let services = need(mut b, fs)
+    function(mut b, move name, body, move services)
+    finish(move b)
+}
+pub fn emit_lit_fn(move name: str, val: u64) -> Plan {
+    let b = number()
+    let body = expr(mut b, move ENode.Lit { lit: Lit.U64 { value: val } })
+    function(mut b, move name, body, pure())
+    finish(move b)
+}
+pub fn emit_lit_const(move name: str, val: u64) -> Plan {
+    let b = number()
+    let body = expr(mut b, move ENode.Lit { lit: Lit.U64 { value: val } })
+    std.test_probe.bpush(mut b.items, Item.Const { name, ty: TId { id: 0u64 }, value: EId { id: body.id } })
+    finish(move b)
+}
+pub fn emit_empty_impl() -> Plan {
+    Plan.Emit {
+        types: V<u8> { items: std.test_probe.bnew() },
+        pats: V<u8> { items: std.test_probe.bnew() },
+        exprs: V<ENode> { items: std.test_probe.bnew() },
+        fns: V<IFn> { items: std.test_probe.bnew() },
+    }
+}
+pub fn emit_method_lit(move name: str, val: u64) -> Plan {
+    let es: buf<ENode> = std.test_probe.bnew()
+    std.test_probe.bpush(mut es, ENode.Lit { lit: Lit.U64 { value: val } })
+    let fs: buf<IFn> = std.test_probe.bnew()
+    std.test_probe.bpush(mut fs, IFn { name, overflow: Ovf.Default, body: EId { id: 0u64 }, always_inline: false })
+    Plan.Emit {
+        types: V<u8> { items: std.test_probe.bnew() },
+        pats: V<u8> { items: std.test_probe.bnew() },
+        exprs: V<ENode> { items: es },
+        fns: V<IFn> { items: fs },
+    }
+}
+pub trait StdPick { fn pick(x: Self) -> u64 }
+pub fn apply_pick<T: StdPick>(x: T) -> u64 { StdPick.pick(x) }
+"""
+}
+
+priv fn dhr_catalog_id(tag: str, want: str) -> blood_core.DefId
+    needs { std.sys.Fs }
+    fails { blood.store_v2.DiskFault, std.sys.IoError, std.NotFound } {
+    let owner = blood.store_v2.recover_tip("/hr-store-${tag}")?
+    for entry in owner.admit_catalog()? {
+        if blood.ingest.vis_label(display_name(entry.name)) == want { return entry.id }
+    }
+    fail std.NotFound {}
+}
+
+priv fn dhr_catalog_impl(tag: str, trait_sub: str, self_sub: str) -> (blood_core.DefId, str)
+    needs { std.sys.Fs }
+    fails { blood.store_v2.DiskFault, std.sys.IoError, std.NotFound } {
+    let owner = blood.store_v2.recover_tip("/hr-store-${tag}")?
+    for entry in owner.admit_catalog()? {
+        if entry.name.pkg != "app" { continue }
+        let lbl = blood.ingest.vis_label(display_name(entry.name))
+        if lbl.contains(trait_sub) && lbl.contains(self_sub) { return (entry.id, move lbl) }
+    }
+    fail std.NotFound {}
+}
+
+priv fn dhr_read_facet(mut cs: QuerySession, product: blood_core.Product, facet: blood_core.Facet, what: str) -> Vec<u8>
+    needs { std.sys.Fs, std.r#test.Asserts }
+    fails { QueryFault, std.NotFound } {
+    let .Some(bytes) = cs.output(product, facet)? else {
+        std.r#test.assert_msg(false, "missing facet: ${what}")
+        fail std.NotFound {}
+    }
+    bytes
+}
+
+priv fn dhr_read_prov(mut cs: QuerySession, id: blood_core.DefId, what: str) -> DeriverProvenance
+    needs { std.sys.Fs, std.r#test.Asserts }
+    fails { QueryFault, blood_core.ReadFault, std.NotFound } {
+    let raw = dhr_read_facet(mut cs, member_product(id, .Behavior), .Effects, what)?
+    decode_answer<DeriverProvenance>(raw.view_of())?
+}
+
+priv const DHR_FS_DENY: str = "needs `std.sys.Fs` (`.Fs`), which its external package was not granted"
+
+test "deriver cone: direct, transitive, generic, default-arg, fn-ptr, and mid->ext helpers clamp ceiling" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let fs = blood.Cap.Fs.bit()
+            let ffi = blood.Cap.Ffi.bit()
+            let external = """
+pub fn tag() -> u64 { 1u64 }
+pub fn gen_id<T>(move x: T) -> T { x }
+pub struct Tok {}
+impl std.meta_test.StdPick for Tok { fn pick(x: Tok) -> u64 { let _ = x; 3u64 } }
+"""
+            let mid = """
+namespace mid
+pub fn drv_mid(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.tag()
+    std.meta_test.emit_fs_fn(sc, move "M_out")
+}
+@deriver(mid.drv_mid, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait MidFs {}
+"""
+            let app = """
+pub fn drv_clean(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    std.meta_test.emit_provide_fs_fn(sc, move "C_out")
+}
+@deriver(drv_clean, uses: [std.sys.Fs, std.sys.SystemFs], outputs: ["fn {T}_out"])
+pub trait CleanFs {}
+@derive(CleanFs)
+pub struct C {}
+
+pub fn drv_clean_reach(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    std.meta_test.emit_call_fn(sc, move "CR_out")
+}
+@deriver(drv_clean_reach, uses: [std.sys.leaky_no_need], outputs: ["fn {T}_out"])
+pub trait CleanReach {}
+@derive(CleanReach)
+pub struct CR {}
+
+pub fn drv_direct(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.tag()
+    std.meta_test.emit_fs_fn(sc, move "D_out")
+}
+@deriver(drv_direct, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait DirectFs {}
+@derive(DirectFs)
+pub struct D {}
+
+pub fn drv_reach(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.tag()
+    std.meta_test.emit_call_fn(sc, move "R_out")
+}
+@deriver(drv_reach, uses: [std.sys.leaky_no_need], outputs: ["fn {T}_out"])
+pub trait DirectReach {}
+@derive(DirectReach)
+pub struct R {}
+
+pub fn drv_bridge(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.tag()
+    std.meta_test.emit_provide_fs_fn(sc, move "B_out")
+}
+@deriver(drv_bridge, uses: [std.sys.Fs, std.sys.SystemFs], outputs: ["fn {T}_out"])
+pub trait DirectBridge {}
+@derive(DirectBridge)
+pub struct B {}
+
+pub fn drv_pure(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = sc
+    std.meta_test.emit_lit_fn(move "P_out", ext.tag())
+}
+@deriver(drv_pure, outputs: ["fn {T}_out"])
+pub trait DirectPure {}
+@derive(DirectPure)
+pub struct P {}
+
+fn hop() -> u64 { ext.tag() }
+pub fn drv_trans(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = hop()
+    std.meta_test.emit_fs_fn(sc, move "T_out")
+}
+@deriver(drv_trans, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait TransFs {}
+@derive(TransFs)
+pub struct T {}
+
+pub fn drv_gen(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.gen_id<u64>(7u64)
+    std.meta_test.emit_fs_fn(sc, move "G_out")
+}
+@deriver(drv_gen, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait GenFs {}
+@derive(GenFs)
+pub struct G {}
+
+pub fn drv_impl(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = std.meta_test.apply_pick(ext.Tok {})
+    std.meta_test.emit_fs_fn(sc, move "I_out")
+}
+@deriver(drv_impl, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait ImplFs {}
+@derive(ImplFs)
+pub struct I {}
+
+fn with_default(x: u64 = ext.tag()) -> u64 { x }
+pub fn drv_defarg(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = with_default()
+    std.meta_test.emit_fs_fn(sc, move "A_out")
+}
+@deriver(drv_defarg, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait DefArgFs {}
+@derive(DefArgFs)
+pub struct A {}
+
+fn call_cb(f: || -> u64) -> u64 { f() }
+pub fn drv_closure(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = call_cb(|| -> u64 { ext.tag() })
+    std.meta_test.emit_fs_fn(sc, move "K_out")
+}
+@deriver(drv_closure, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait ClosureFs {}
+@derive(ClosureFs)
+pub struct K {}
+
+@derive(mid.MidFs)
+pub struct M {}
+"""
+            let base = WriterFixture {
+                standard: dhr_std_meta(),
+                external,
+                mid,
+                mid_caps: fs,
+                mid_edge: .Prod,
+                mid_deps: ["ext"],
+                app,
+                caps: fs | ffi,
+            }
+            // Control: local deriver touching only vouched std stays unbounded.
+            let ctrl = writer_check("dhr-ctrl", 0u32, WriterFixture {
+                roots: ["app.C_out", "app.CR_out", "app.P_out"], ..base.clone()
+            })?
+            default_call_expect_clean(ctrl, "local-only and pure-output derivers")
+            let clean_tid = dhr_catalog_id("dhr-ctrl", "app.CleanFs")?
+            assert dhr_read_prov(mut ctrl, clean_tid, "CleanFs.Effects")?.pkgs == ["app"]
+            ctrl.close()
+
+            // Every helper-call edge clamps to ext's empty ceiling (incl. mid Fs -> ext 0).
+            let denied = writer_check("dhr-calls-deny", 0u32, WriterFixture {
+                roots: ["app.D_out", "app.R_out", "app.T_out", "app.G_out", "app.I_out", "app.A_out", "app.K_out", "app.M_out"],
+                ..base.clone()
+            })?
+            for name in ["D_out", "T_out", "G_out", "I_out", "A_out", "K_out", "M_out"] {
+                writer_refusal(denied, name, DHR_FS_DENY)?
+            }
+            writer_refusal(denied, "R_out", "`std.sys.leaky_no_need` uses the machine itself")?
+            denied.close()
+
+            // Granting Fs to ext permits delegated Fs needs; host-bridge provide stays refused.
+            let granted = writer_check("dhr-calls-grant", fs, WriterFixture {
+                roots: ["app.D_out", "app.M_out"], ..base.clone()
+            })?
+            default_call_expect_clean(granted, "ext granted Fs")
+            let direct_tid = dhr_catalog_id("dhr-calls-grant", "app.DirectFs")?
+            assert dhr_read_prov(mut granted, direct_tid, "DirectFs.Effects")?.pkgs == ["app", "ext"]
+            let mid_tid = dhr_catalog_id("dhr-calls-grant", "mid.MidFs")?
+            assert dhr_read_prov(mut granted, mid_tid, "MidFs.Effects")?.pkgs == ["ext", "mid"]
+            granted.close()
+
+            let bridge = writer_check("dhr-calls-bridge", fs, WriterFixture {
+                roots: ["app.B_out"], ..base.clone()
+            })?
+            assert hr_has_external_bridge_refusal(bridge, "B_out", "std.sys.SystemFs", "std.sys.Fs")?
+            bridge.close()
+
+            // Warm workspace -> fetched transition revokes both needs and bridge provide.
+            let warm_fix = WriterFixture { roots: ["app.B_out"], ..base }
+            let ws = writer_check("dhr-warm", 0u32, WriterFixture { writer: .Workspace, ..warm_fix.clone() })?
+            default_call_expect_clean(ws, "workspace helper")
+            ws.close()
+            let fetched = writer_check("dhr-warm", 0u32, warm_fix)?
+            defer fetched.close()
+            writer_refusal(fetched, "B_out", DHR_FS_DENY)?
+        }
+    }
+}
+
+test "deriver cone: @inline spliced helpers (direct, nested, and SCC) stay in provenance" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let fs = blood.Cap.Fs.bit()
+            let external = """
+@inline
+pub fn with_val(f: |u64| -> u64) -> u64 { f(5u64) }
+"""
+            let app = """
+pub fn drv_inline(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let acc = 0u64
+    let _ = ext.with_val(|x: u64| -> u64 { acc = acc + x; acc })
+    let _ = acc
+    std.meta_test.emit_fs_fn(sc, move "Inl_out")
+}
+@deriver(drv_inline, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait InlFs {}
+@derive(InlFs)
+pub struct Inl {}
+
+@inline
+fn wrap_inline(f: |u64| -> u64) -> u64 {
+    ext.with_val(|x: u64| -> u64 { f(x) })
+}
+pub fn drv_nested(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let acc = 0u64
+    let _ = wrap_inline(|x: u64| -> u64 { acc = acc + x; acc })
+    let _ = acc
+    std.meta_test.emit_fs_fn(sc, move "Nest_out")
+}
+@deriver(drv_nested, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait NestFs {}
+@derive(NestFs)
+pub struct Nest {}
+
+fn scc_a(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { scc_b(n - 1u64) }
+}
+fn scc_b(n: u64) -> u64 {
+    let acc = 0u64
+    let _ = ext.with_val(|x: u64| -> u64 { acc = acc + x; acc })
+    if n == 0u64 { acc } else { scc_a(n - 1u64) }
+}
+pub fn drv_scc(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = scc_a(1u64)
+    std.meta_test.emit_fs_fn(sc, move "Scc_out")
+}
+@deriver(drv_scc, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait SccFs {}
+@derive(SccFs)
+pub struct Scc {}
+"""
+            let fixture = WriterFixture {
+                standard: dhr_std_meta(),
+                external,
+                app,
+                caps: fs,
+                roots: ["app.Inl_out", "app.Nest_out", "app.Scc_out"],
+            }
+            let denied = writer_check("dhr-inline-deny", 0u32, fixture)?
+            for name in ["Inl_out", "Nest_out", "Scc_out"] {
+                writer_refusal(denied, name, DHR_FS_DENY)?
+            }
+            denied.close()
+
+            let ok = writer_check("dhr-inline-ok", fs, fixture)?
+            default_call_expect_clean(ok, "spliced helper granted Fs")
+            // Confirm `ext.with_val` was spliced out of `.Calls` into `InstanceBody.spliced`.
+            let drv_id = dhr_catalog_id("dhr-inline-ok", "app.drv_inline")?
+            let with_id = dhr_catalog_id("dhr-inline-ok", "ext.with_val")?
+            let inst_p = DevKey { id: drv_id }.instance()
+            let body = decode_instance_body(dhr_read_facet(mut ok, inst_p, .CheckedUnit, "drv_inline.CheckedUnit")?.view_of())?
+            let calls = decode_answer<Vec<UnitCall>>(dhr_read_facet(mut ok, inst_p, .Calls, "drv_inline.Calls")?.view_of())?
+            assert body.spliced.contains(with_id)
+            for c in calls { assert c.key.id != with_id }
+            ok.close()
+        }
+    }
+}
+
+test "deriver cone: direct, indirect, chained, spliced, and generic-std consts stay in provenance" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let fs = blood.Cap.Fs.bit()
+            let external = """
+pub const LIT: u64 = 9u64
+pub fn make_val() -> u64 { 11u64 }
+@inline
+pub fn with_const(f: |u64| -> u64) -> u64 { f(13u64) }
+pub struct CTok {}
+impl std.meta_test.StdPick for CTok { fn pick(x: CTok) -> u64 { let _ = x; 17u64 } }
+"""
+            let mid = """
+namespace mid
+pub const MID_C: u64 = ext.make_val()
+"""
+            let app = """
+const APP_CALL: u64 = ext.make_val()
+const APP_C2: u64 = ext.LIT
+const APP_C1: u64 = APP_C2
+fn const_inl_init() -> u64 {
+    let acc = 0u64
+    let _ = ext.with_const(|x: u64| -> u64 { acc = acc + x; acc })
+    acc
+}
+const APP_INL: u64 = const_inl_init()
+const APP_STD_GEN: u64 = std.meta_test.apply_pick(ext.CTok {})
+
+pub fn drv_lit(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.LIT
+    std.meta_test.emit_fs_fn(sc, move "CL_out")
+}
+@deriver(drv_lit, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait CLFs {}
+@derive(CLFs)
+pub struct CL {}
+
+pub fn drv_call(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = APP_CALL
+    std.meta_test.emit_fs_fn(sc, move "CC_out")
+}
+@deriver(drv_call, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait CCFs {}
+@derive(CCFs)
+pub struct CC {}
+
+pub fn drv_chain(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = APP_C1
+    std.meta_test.emit_fs_fn(sc, move "CH_out")
+}
+@deriver(drv_chain, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait CHFs {}
+@derive(CHFs)
+pub struct CH {}
+
+pub fn drv_cinl(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = APP_INL
+    std.meta_test.emit_fs_fn(sc, move "CI_out")
+}
+@deriver(drv_cinl, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait CIFs {}
+@derive(CIFs)
+pub struct CI {}
+
+pub fn drv_cstd(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = APP_STD_GEN
+    std.meta_test.emit_fs_fn(sc, move "CS_out")
+}
+@deriver(drv_cstd, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait CSFs {}
+@derive(CSFs)
+pub struct CS {}
+
+pub fn drv_cmid(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = mid.MID_C
+    std.meta_test.emit_fs_fn(sc, move "CM_out")
+}
+@deriver(drv_cmid, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait CMFs {}
+@derive(CMFs)
+pub struct CM {}
+"""
+            let fixture = WriterFixture {
+                standard: dhr_std_meta(),
+                external,
+                mid,
+                mid_caps: fs,
+                mid_edge: .Prod,
+                mid_deps: ["ext"],
+                app,
+                caps: fs,
+                roots: ["app.CL_out", "app.CC_out", "app.CH_out", "app.CI_out", "app.CS_out", "app.CM_out"],
+            }
+            let denied = writer_check("dhr-const-deny", 0u32, fixture)?
+            for name in ["CL_out", "CC_out", "CH_out", "CI_out", "CS_out", "CM_out"] {
+                writer_refusal(denied, name, DHR_FS_DENY)?
+            }
+            denied.close()
+
+            let ok = writer_check("dhr-const-ok", fs, fixture)?
+            defer ok.close()
+            default_call_expect_clean(ok, "const helpers granted Fs")
+        }
+    }
+}
+
+test "deriver cone: generated local helpers, generated consts, and inherited defaults clamp ceiling" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let fs = blood.Cap.Fs.bit()
+            let external = """
+pub fn tag() -> u64 { 2u64 }
+@inline
+pub fn with_def(f: |u64| -> u64) -> u64 { f(4u64) }
+pub fn gen_helper(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = sc
+    std.meta_test.emit_lit_fn(move "Seed_help", 21u64)
+}
+@deriver(gen_helper, outputs: ["fn {T}_help"])
+pub trait GenHelper {}
+pub fn gen_const(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = sc
+    std.meta_test.emit_lit_const(move "SeedC_VAL", 23u64)
+}
+@deriver(gen_const, outputs: ["const {T}_VAL"])
+pub trait GenConst {}
+pub trait DefTrait {
+    fn pick(x: Self) -> u64 { let _ = x; 29u64 }
+}
+pub service DefSvc {
+    fn ping() -> u64 { 31u64 }
+}
+"""
+            let mid = """
+namespace mid
+pub fn derive_empty(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = sc
+    std.meta_test.emit_empty_impl()
+}
+@deriver(mid.derive_empty)
+pub trait MidDef {
+    fn pick(x: Self) -> u64 {
+        let _ = x
+        let acc = 0u64
+        let _ = ext.with_def(|v: u64| -> u64 { acc = acc + v; acc })
+        acc
+    }
+}
+"""
+            let app = """
+@derive(ext.GenHelper)
+pub struct Seed {}
+pub fn drv_gen_fn(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = Seed_help()
+    std.meta_test.emit_fs_fn(sc, move "GF_out")
+}
+@deriver(drv_gen_fn, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait GFFs {}
+@derive(GFFs)
+pub struct GF {}
+
+@derive(ext.GenConst)
+pub struct SeedC {}
+pub fn drv_gen_const(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = SeedC_VAL
+    std.meta_test.emit_fs_fn(sc, move "GC_out")
+}
+@deriver(drv_gen_const, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait GCFs {}
+@derive(GCFs)
+pub struct GC {}
+
+pub fn gen_local(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = sc
+    let _ = ext.tag()
+    std.meta_test.emit_lit_fn(move "Seed2_help", 25u64)
+}
+@deriver(gen_local, outputs: ["fn {T}_help"])
+pub trait GenLocal {}
+@derive(GenLocal)
+pub struct Seed2 {}
+pub fn drv_gen_two_hop(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = Seed2_help()
+    std.meta_test.emit_fs_fn(sc, move "G2_out")
+}
+@deriver(drv_gen_two_hop, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait G2Fs {}
+@derive(G2Fs)
+pub struct G2 {}
+
+pub struct LocalT {}
+impl ext.DefTrait for LocalT {}
+pub fn drv_trait_def(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.DefTrait.pick(LocalT {})
+    std.meta_test.emit_fs_fn(sc, move "TD_out")
+}
+@deriver(drv_trait_def, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait TDFs {}
+@derive(TDFs)
+pub struct TD {}
+
+pub layer LocalSvc: ext.DefSvc {}
+pub fn drv_svc_def(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = provide { LocalSvc } { ext.DefSvc.ping() }
+    std.meta_test.emit_fs_fn(sc, move "SD_out")
+}
+@deriver(drv_svc_def, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait SDFs {}
+@derive(SDFs)
+pub struct SD {}
+
+@derive(mid.MidDef)
+pub struct LocalD {}
+pub fn drv_derived_def(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = mid.MidDef.pick(LocalD {})
+    std.meta_test.emit_fs_fn(sc, move "DD_out")
+}
+@deriver(drv_derived_def, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait DDFs {}
+@derive(DDFs)
+pub struct DD {}
+"""
+            let fixture = WriterFixture {
+                standard: dhr_std_meta(),
+                external,
+                mid,
+                mid_caps: fs,
+                mid_edge: .Prod,
+                mid_deps: ["ext"],
+                app,
+                caps: fs,
+                roots: ["app.GF_out", "app.GC_out", "app.G2_out", "app.TD_out", "app.SD_out", "app.DD_out"],
+            }
+            let denied = writer_check("dhr-gen-def-deny", 0u32, fixture)?
+            for name in ["GF_out", "GC_out", "G2_out", "TD_out", "SD_out", "DD_out"] {
+                writer_refusal(denied, name, DHR_FS_DENY)?
+            }
+            denied.close()
+
+            let ok = writer_check("dhr-gen-def-ok", fs, fixture)?
+            defer ok.close()
+            default_call_expect_clean(ok, "generated and inherited-default helpers granted Fs")
+        }
+    }
+}
+
+test "deriver cone: same-home priv fn trait ops reject foreign cone packages and test_caps tracks external helpers" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let fs = blood.Cap.Fs.bit()
+            // 1. same_home_derive_trait: mid-only (+ vouched std) allowed; mid -> ext refused.
+            let mid_sealed = """
+namespace mid
+pub fn derive_ok(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = sc
+    std.meta_test.emit_method_lit(move "secret", 1u64)
+}
+@deriver(mid.derive_ok)
+pub trait SealedOk { priv fn secret(x: Self) -> u64 }
+pub fn derive_bad(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = sc
+    std.meta_test.emit_method_lit(move "secret", ext.tag())
+}
+@deriver(mid.derive_bad)
+pub trait SealedBad { priv fn secret(x: Self) -> u64 }
+"""
+            let sealed_fix = WriterFixture {
+                standard: dhr_std_meta(),
+                external: "pub fn tag() -> u64 { 2u64 }\n",
+                mid: mid_sealed,
+                mid_edge: .Prod,
+                mid_deps: ["ext"],
+                app: "@derive(mid.SealedOk)\npub struct OkItem {}\n@derive(mid.SealedBad)\npub struct BadItem {}\n",
+                roots: ["app.OkItem"],
+            }
+            let seed = writer_check("dhr-sealed", 0u32, sealed_fix)?
+            seed.close()
+            let (_, ok_lbl) = dhr_catalog_impl("dhr-sealed", "SealedOk", "OkItem")?
+            let (bad_impl, bad_lbl) = dhr_catalog_impl("dhr-sealed", "SealedBad", "BadItem")?
+            let checked = writer_check("dhr-sealed", 0u32, WriterFixture {
+                roots: [ok_lbl, bad_lbl], phase: .Check, ..sealed_fix
+            })?
+            let fmt = di_fmt_issues(checked.result.issues)
+            std.r#test.assert_msg(checked.result.issues.len() == 1u64, "sealed issues: ${fmt}")
+            std.r#test.assert_msg(checked.result.issues[0].member == bad_impl, "sealed member: ${fmt}")
+            std.r#test.assert_msg(fmt.contains("sealed_field_write"), "sealed code: ${fmt}")
+            checked.close()
+
+            // 2. writer_test_needs_caps: test_deps mid calling only std keeps test_caps; calling
+            //    ext in base.deps loses test_caps; calling ext only via mid.deps keeps test_caps
+            //    (and still clamps to ext's own caps).
+            let mid_test = """
+namespace mid
+pub fn drv_t_only(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    std.meta_test.emit_fs_fn(sc, move "TO_out")
+}
+@deriver(mid.drv_t_only, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait TestOnlyFs {}
+pub fn drv_t_ext(sc: std.meta_test.Sch) -> std.meta_test.Plan {
+    let _ = ext.tag()
+    std.meta_test.emit_fs_fn(sc, move "TE_out")
+}
+@deriver(mid.drv_t_ext, uses: [std.sys.Fs], outputs: ["fn {T}_out"])
+pub trait TestExtFs {}
+"""
+            let app_test = """
+@derive(mid.TestOnlyFs)
+pub struct TO {}
+@derive(mid.TestExtFs)
+pub struct TE {}
+"""
+            let prod_ext = writer_check("dhr-tc-prod", fs, WriterFixture {
+                standard: dhr_std_meta(),
+                external: "pub fn tag() -> u64 { 1u64 }\n",
+                mid: mid_test.clone(),
+                mid_caps: fs,
+                mid_edge: .TestOnly,
+                mid_deps: ["ext"],
+                dep_edge: .Prod,
+                app_test: app_test.clone(),
+                caps: 0u32,
+                test_caps: fs,
+                roots: ["app.TO_out", "app.TE_out"],
+            })?
+            assert prod_ext.result.issues.len() == 1u64
+            writer_refusal(prod_ext, "TE_out", DHR_FS_DENY)?
+            prod_ext.close()
+
+            let trans_fix = WriterFixture {
+                standard: dhr_std_meta(),
+                external: "pub fn tag() -> u64 { 1u64 }\n",
+                mid: mid_test,
+                mid_caps: fs,
+                mid_edge: .TestOnly,
+                mid_deps: ["ext"],
+                dep_edge: .Unlisted,
+                app_test,
+                caps: 0u32,
+                test_caps: fs,
+                roots: ["app.TE_out"],
+            }
+            let trans_ok = writer_check("dhr-tc-trans-ok", fs, trans_fix)?
+            default_call_expect_clean(trans_ok, "transitive test-only helper granted Fs")
+            trans_ok.close()
+
+            let trans_deny = writer_check("dhr-tc-trans-deny", 0u32, trans_fix)?
+            defer trans_deny.close()
+            writer_refusal(trans_deny, "TE_out", DHR_FS_DENY)?
+        }
+    }
+}
+
+test "deriver cone: missing provenance fails closed, vouched std skips .Effects, and predecoded restore keeps spliced" {
+    let (fence, probe) = spine_probe()
+    let owner_id = blood_core.DefId { hi: 974u64, lo: 1u64 }
+    let primary_id = blood_core.DefId { hi: 974u64, lo: 2u64 }
+    let trait_id = blood_core.DefId { hi: 974u64, lo: 3u64 }
+    let leaf_id = blood_core.DefId { hi: 974u64, lo: 4u64 }
+    let primaries = Map.new<blood_core.DefId, blood_core.DefId>()
+    primaries.insert(owner_id, primary_id)
+    let valid_primary = default_call_reflection_bytes("app.Box_impl", default_call_impl_stub_def(sig_identity(trait_id), .Some("Box")))?
+    let valid_trait = default_call_reflection_bytes("app.T", default_call_trait_def(.Some(sig_identity(leaf_id))))?
+    let leaf_fn = default_call_reflection_bytes("app.drv", default_call_fn_def())?
+
+    // Missing (.Behavior, .Effects) on a non-vouched-std leaf fails closed with Inconsistent.
+    let missing = default_call_reflection_recorder(fence.head, owner_id, primary_id, valid_primary.clone())
+    default_call_bind_input(mut missing, trait_id, "app", "app", "T")
+    default_call_bind_input(mut missing, leaf_id, "app", "app", "drv")
+    missing.outputs.insert(output_key(member_product(trait_id, .Emit), .Behavior), .Some(.Ready(valid_trait.clone())))
+    missing.outputs.insert(output_key(member_product(leaf_id, .Emit), .Behavior), .Some(.Ready(leaf_fn.clone())))
+    missing.outputs.insert(output_key(member_product(trait_id, .Behavior), .Effects), .None)
+    assert default_call_owner_grant_inconsistent(mut missing, owner_id, primaries)
+
+    // Vouched std leaf (trust: .Std, !is_external, deps: []) skips reading (.Behavior, .Effects).
+    let std_rec = default_call_reflection_recorder(fence.head, owner_id, primary_id, valid_primary)
+    let std_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), name: "std", root: "std", entry: "",
+        trust: .Std, allow_ffi: true, is_root: false, is_external: false,
+    }
+    std_rec.pinned.insert(pkg_meta_key("std"), blood_core.packed(std_meta))
+    default_call_bind_input(mut std_rec, trait_id, "std", "std", "T")
+    default_call_bind_input(mut std_rec, leaf_id, "std", "std", "drv")
+    std_rec.outputs.insert(output_key(member_product(trait_id, .Emit), .Behavior), .Some(.Ready(valid_trait)))
+    std_rec.outputs.insert(output_key(member_product(leaf_id, .Emit), .Behavior), .Some(.Ready(leaf_fn)))
+    let std_cache = Map.new<str, PackageGrant>()
+    let std_grant = body_owner_grant(mut std_rec, owner_id, primaries, mut std_cache)?
+    assert std_grant.granted is .None && std_grant.cone_pkgs.len() == 0u64
+
+    // close_restore_predecoded preserves InstanceBody.spliced on budget overflow.
+    let pid0 = blood_core.DefId { hi: 974u64, lo: 10u64 }
+    let pid1 = blood_core.DefId { hi: 974u64, lo: 11u64 }
+    let sid = blood_core.DefId { hi: 974u64, lo: 12u64 }
+    let pk0 = DevKey { id: pid0 }
+    let ph0 = close_identity(pid0)
+    let rec = WaveRecorder { at: fence.head, product: probe.product }
+    spine_signature(mut rec, pid0, [])
+    let nm0 = blood.store_v2.named("app", "demo", "pre_root")
+    rec.inputs.insert(blood.store_v2.member(pid0, .Binding), blood.store_v2.InputValue { bytes: .Some(blood_core.packed(nm0)), stability: .Sealed })
+    let pbody = InstanceBody {
+        id: ph0,
+        unit: blood.Unit { hash: ph0, strings: [], types: [], refs: [], body: [], type_args: [] },
+        refs: [], nominals: [], origin: .Plain, spliced: [sid],
+    }
+    let pre = ClosePredecoded { slots: [.Some(PredecodedUnit { body: pbody, calls: [UnitCall.root(pid1)] })] }
+    pre.index.insert(pk0, 0u32)
+    let hit_over = try {
+        let _ = close_walk_with_predecoded_budget(mut rec, [pid0], [], CloseTarget { triple: "aarch64-apple-darwin" }, .None, .None, .None, mut pre, 1)?
+        false
+    } catch {
+        blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
+        blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
+        blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
+        InstLimit.Budget { .. } => true
+        InstLimit.ProviderCycle => false
+    }
+    assert hit_over
+    let .Some(restored) = pre.slots[0] else { assert false; return }
+    assert restored.body.spliced == [sid]
+}

@@ -59,6 +59,8 @@ pub struct BodyMemberSealed {
     def_hash: blood.Hash
     kind: BodyMemberKind
     facts_sig: BodyFactsSig
+    /// Sorted, deduplicated receiver definitions supplied to `expand_cfg` when splicing ran.
+    spliced: Vec<blood_core.DefId> = []
 }
 
 /// A plain concrete body is read by its unit alone, so its receipt keeps only the cfg's hash;
