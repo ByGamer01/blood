@@ -5,7 +5,7 @@
 /// candidate is matched against its pre-edit checked callee (failing closed on unchecked,
 /// in-`quote`, ambiguous, unresolved, unanchored, or retired-overlay targets). After
 /// `verify_staged_plan`, surviving edits whose destination is live or locally moved are re-checked
-/// in a spliced `prepare_rewrite_read_profiled` overlay so `compiler/check` validates dispatch, arity,
+/// in a spliced `prepare_rewrite_read_profiled` overlay so `compiler/check` checks dispatch, arity,
 /// types, and ownership; external `.Move` destinations (absent or unedited in this snapshot) keep
 /// only a conservative unused-leaf and reserved-member guard.
 namespace blood.drive

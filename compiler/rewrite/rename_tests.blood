@@ -10,7 +10,7 @@ test "settle_dot_calls validates verdict length and ownership and preserves unse
     let src = "namespace app\npub fn f(b: Box) -> u64 { b.old() }\n"
     let unit = test_unit("src/app.blood")
     let session = Migration.Session {}
-    let fp = plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
+    let fp = plan.scan_file(src, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     assert fp.dot_calls.len() == 1
     assert fp.blocked.len() == 1
 
@@ -29,7 +29,7 @@ test "settle_dot_calls validates verdict length and ownership and preserves unse
         "Migration { rules: [.Rename { from: \"app.Box.other\", to: \"app.Box.o2\" }, .Rename { from: \"app.Box.old\", to: \"app.Box.fresh\" }] }",
         names, Map.new(),
     )?
-    let fp2 = two_plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
+    let fp2 = two_plan.scan_file(src, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     let bad_rule = try plan.settle_dot_calls(mut fp2, .Selected, [.OtherTarget])
     assert bad_rule is .Err(Error { kind: .Resolve, .. })
 
@@ -38,7 +38,7 @@ test "settle_dot_calls validates verdict length and ownership and preserves unse
         "Migration { rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.alt\" }] }",
         names, Map.new(),
     )?
-    let fp_alt = alt_plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
+    let fp_alt = alt_plan.scan_file(src, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     let bad_alt = try plan.settle_dot_calls(mut fp_alt, .Selected, [.OtherTarget])
     assert bad_alt is .Err(Error { kind: .Resolve, .. })
 
@@ -63,7 +63,9 @@ test "settle_dot_calls handles chained calls, raw identifiers, paired owners, an
     // Chained `b.old().old()` shares `call_lo` (start of `b`); keeping only the outer call must
     // still retain its fallback note while rewriting the inner call.
     let chain_src = "namespace app\npub fn f(b: Box) { let _ = b.old().old() }\n"
-    let cfp = ext_plan.scan_file(chain_src, unit, mut session) { surf => project_names(names, surf) }?
+    let gated_fp = ext_plan.scan_file(chain_src, unit, mut session, { _, _ => false }) { surf => project_names(names, surf) }?
+    assert gated_fp.dot_calls.len() == 0 && gated_fp.notes.len() == 0
+    let cfp = ext_plan.scan_file(chain_src, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     assert cfp.dot_calls.len() == 2
     let first_is_inner = cfp.dot_calls[0].call_hi < cfp.dot_calls[1].call_hi
     let verdicts: Vec<Migration.DotVerdict> = if first_is_inner {
@@ -78,7 +80,7 @@ test "settle_dot_calls handles chained calls, raw identifiers, paired owners, an
     assert apply_span_edits(chain_src, cfp.edits.clone())? == "namespace app\npub fn f(b: Box) { let _ = b.fresh().old() }\n"
 
     // `ObserveOnly` suppresses external dot-call edits and retained note counts.
-    let obs_fp = ext_plan.scan_file(chain_src, test_unit("src/other.blood", .ObserveOnly), mut session) { surf => project_names(names, surf) }?
+    let obs_fp = ext_plan.scan_file(chain_src, test_unit("src/other.blood", .ObserveOnly), mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     let obs_ret = ext_plan.settle_dot_calls(mut obs_fp, .ObserveOnly, [.Rewrite, .Keep { reason: .None }])?
     assert obs_ret == 0u64
     assert obs_fp.edits.len() == 0
@@ -90,7 +92,7 @@ test "settle_dot_calls handles chained calls, raw identifiers, paired owners, an
         names, Map.new(),
     )?
     let raw_src = "namespace app\npub fn g(b: Box) { let _ = b.r#type(); let _ = b.old() }\n"
-    let rfp = raw_plan.scan_file(raw_src, unit, mut session) { surf => project_names(names, surf) }?
+    let rfp = raw_plan.scan_file(raw_src, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     assert rfp.dot_calls.len() == 2
     assert raw_plan.settle_dot_calls(mut rfp, .Selected, [.Rewrite, .Rewrite])? == 0u64
     let (rpost, rremap) = post_names_fixture(names, raw_plan)
@@ -105,26 +107,22 @@ test "settle_dot_calls handles chained calls, raw identifiers, paired owners, an
         names, Map.new(),
     )?
     let cap_src = "namespace app\npub fn h(b: Box) { let _ = b.old().fresh() }\n"
-    let cap_fp = loc_plan.scan_file(cap_src, unit, mut session) { surf => project_names(names, surf) }?
+    let cap_fp = loc_plan.scan_file(cap_src, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     assert cap_fp.dot_calls.len() == 1
     assert loc_plan.settle_dot_calls(mut cap_fp, .Selected, [.Rewrite])? == 0u64
     let (cpost, cremap) = post_names_fixture(names, loc_plan)
     loc_plan.verify_file(cap_src, unit, mut cap_fp, cremap, mut session) { surf => project_names(cpost, surf) }?
     assert cap_fp.blocked.any { b => b.message.contains("would add a companion candidate") }
 
-    // Paired owner + member `.Move` drops the companion `StrandedOwner` finding once rewritten.
+    // Paired owner + member `.Move` emits only the member dot call (no redundant `StrandedOwner`).
     let pair_plan = make_plan_fixture(
         "Migration { rules: [.Rename { from: \"app.Box\", to: \"app.Crate\" }, .Rename { from: \"app.Box.old\", to: \"app.Crate.fresh\" }] }",
         names, Map.new(),
     )?
     let pair_src = "namespace app\npub fn p(b: Box) { let _ = b.old() }\n"
-    let pfp = pair_plan.scan_file(pair_src, unit, mut session) { surf => project_names(names, surf) }?
-    assert pfp.dot_calls.len() == 2
-    let pv: Vec<Migration.DotVerdict> = [
-        if dc.role is .StrandedOwner { Migration.DotVerdict.Keep { reason: .None } } else { Migration.DotVerdict.Rewrite }
-        for dc in pfp.dot_calls
-    ]
-    assert pair_plan.settle_dot_calls(mut pfp, .Selected, pv.view_of())? == 0u64
+    let pfp = pair_plan.scan_file(pair_src, unit, mut session, { _, _ => false }) { surf => project_names(names, surf) }?
+    assert pfp.dot_calls.len() == 1 && pfp.dot_calls[0].role is .Move
+    assert pair_plan.settle_dot_calls(mut pfp, .Selected, [.Rewrite])? == 0u64
     let (ppost, premap) = post_names_fixture(names, pair_plan)
     pair_plan.verify_file(pair_src, unit, mut pfp, premap, mut session) { surf => project_names(ppost, surf) }?
     assert pfp.blocked.len() == 0
@@ -141,7 +139,7 @@ test "settle_dot_calls keeps unpaired cross-owner and leading-dot calls fail-clo
         names, Map.new(),
     )?
     let csrc = "namespace app\npub fn f(b: Box) { let _ = b.old() }\n"
-    let cfp = cross.scan_file(csrc, unit, mut session) { surf => project_names(names, surf) }?
+    let cfp = cross.scan_file(csrc, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     assert cfp.dot_calls.len() == 1
     assert cfp.dot_calls[0].role is .Move { new_member: .None, .. }
     assert cross.settle_dot_calls(mut cfp, .Selected, [.Rewrite])? == 0u64
@@ -153,14 +151,14 @@ test "settle_dot_calls keeps unpaired cross-owner and leading-dot calls fail-clo
         names, Map.new(),
     )?
     let lsrc = "namespace app\npub fn g() -> Box { .old() }\n"
-    let lfp = same.scan_file(lsrc, unit, mut session) { surf => project_names(names, surf) }?
+    let lfp = same.scan_file(lsrc, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     assert lfp.dot_calls.len() == 1
     assert same.settle_dot_calls(mut lfp, .Selected, [.Rewrite])? == 0u64
     assert lfp.edits.len() == 0
     assert lfp.blocked.any { b => b.message.contains("could not isolate a receiver member token") }
 
     // `drop_dot_edits` updates canonical candidate state so `verify_file` never resurrects it.
-    let dfp = same.scan_file(csrc, unit, mut session) { surf => project_names(names, surf) }?
+    let dfp = same.scan_file(csrc, unit, mut session, { _, _ => true }) { surf => project_names(names, surf) }?
     assert same.settle_dot_calls(mut dfp, .Selected, [.Rewrite])? == 0u64
     assert dfp.edits.len() == 1
     let sp = (dfp.edits[0].lo, dfp.edits[0].hi)

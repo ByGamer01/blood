@@ -259,12 +259,15 @@ test "rewrite .Rename overlay catches chained-merge rebind, wrong arity, and ref
         let db = "${tmp.path}/db"
         let migs = "${tmp.path}/migs"
         let disk = blood.drive_core.system_disk()
-        b2b_put(ws, "package.blood", "Package {\n    name: \"app\"\n    toolchain: \"9.9.1\"\n}\n")
+        // `--to` skips a rule's own declaring package, so callers live in dependent member `other`.
+        b2b_put(ws, "workspace.blood", "Workspace {\n    members: [\"app\", \"other\"]\n    toolchain: \"9.9.1\"\n}\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "other/package.blood", "Package { name: \"other\", deps: [Dep { name: \"app\" }] }\n")
 
         // Chained merge where `Box.fresh` returns `Bag` and `Bag` defines both `fresh` and `old`:
         // neither `b.fresh().fresh()` (calls `Bag.fresh`) nor `b.fresh().old()` (calls `Bag.old`)
         // may be emitted, and `--to` must hold the pin.
-        b2b_put(ws, "src/lib.blood", """
+        b2b_put(ws, "app/lib.blood", """
             namespace app
             @derive(Copy)
             pub struct Box { pub n: u64 }
@@ -274,11 +277,10 @@ test "rewrite .Rename overlay catches chained-merge rebind, wrong arity, and ref
             pub fn Box.fresh(b: Box) -> Bag { Bag { n: b.n } }
             pub fn Bag.fresh(g: Bag) -> Box { Box { n: g.n } }
             pub fn Bag.old(g: Bag) -> Box { Box { n: g.n } }
-            pub fn chain(b: Box) -> Box { b.old().old() }
             pub fn Box.one(b: Box) -> u64 { b.n }
             pub fn Box.two(b: Box, extra: u64) -> u64 { b.n + extra }
-            pub fn wrong_arity(b: Box) -> u64 { b.one() }
             """)
+        b2b_put(ws, "other/lib.blood", "namespace other\npub fn chain(b: app.Box) -> app.Box { b.old().old() }\npub fn wrong_arity(b: app.Box) -> u64 { b.one() }\n")
         b2b_put(migs, "to-9.9.2.blood", """
             Migration {
                 to: "9.9.2"
@@ -297,9 +299,9 @@ test "rewrite .Rename overlay catches chained-merge rebind, wrong arity, and ref
         assert chained.text.contains("toolchain pin left at 9.9.1")
 
         // A `.Merge` that changes return type, inferred arg type, or `fails` row is dropped so
-        // outer companion, trait-impl, generic-companion, non-dot generic, builtin, and closure calls
+        // outer companion, trait-impl, generic-companion, generic, builtin, and closure calls
         // cannot silently shift; a same-nominal-return `.Merge` still rewrites.
-        b2b_put(ws, "src/lib.blood", """
+        b2b_put(ws, "app/lib.blood", """
             namespace app
             @derive(Copy)
             pub struct Box { pub n: u64 }
@@ -331,16 +333,19 @@ test "rewrite .Rename overlay catches chained-merge rebind, wrong arity, and ref
             pub struct ErrB {}
             pub fn Box.fall_old(b: Box) -> u64 fails { ErrA } { b.n }
             pub fn Box.fall_new(b: Box) -> u64 fails { ErrB } { b.n }
-            pub fn outer_same(b: Box) -> u64 { b.old().old() }
-            pub fn outer_diff(b: Box) -> u64 { b.old().name() }
-            pub fn outer_trait(b: Box) -> u64 { b.old().label() }
-            pub fn outer_helper(b: Box) -> u64 { b.wrap(b.old()) }
-            pub fn outer_generic(b: Box) -> u64 { render(b.old()) }
-            pub fn outer_clone(b: Box) -> u64 { b.old().clone().n }
-            pub fn outer_closure(b: Box) -> u64 { run_fn(|| b.old().label()) }
-            pub fn outer_arg(b: Box) -> u64 { b.take_old(.A) }
-            pub fn outer_fail(b: Box) -> u64 { try { b.fall_old()? } catch { _ => 0u64 } }
-            pub fn outer_ok(b: Box) -> u64 { b.same_old().label() + run_fn(|| b.same_old().label()) }
+            """)
+        b2b_put(ws, "other/lib.blood", """
+            namespace other
+            pub fn outer_same(b: app.Box) -> u64 { b.old().old() }
+            pub fn outer_diff(b: app.Box) -> u64 { b.old().name() }
+            pub fn outer_trait(b: app.Box) -> u64 { b.old().label() }
+            pub fn outer_helper(b: app.Box) -> u64 { b.wrap(b.old()) }
+            pub fn outer_generic(b: app.Box) -> u64 { app.render(b.old()) }
+            pub fn outer_clone(b: app.Box) -> u64 { b.old().clone().n }
+            pub fn outer_closure(b: app.Box) -> u64 { app.run_fn(|| b.old().label()) }
+            pub fn outer_arg(b: app.Box) -> u64 { b.take_old(.A) }
+            pub fn outer_fail(b: app.Box) -> u64 { try { b.fall_old()? } catch { _ => 0u64 } }
+            pub fn outer_ok(b: app.Box) -> u64 { b.same_old().label() + app.run_fn(|| b.same_old().label()) }
             """)
         b2b_put(migs, "to-9.9.2.blood", """
             Migration {
@@ -358,7 +363,7 @@ test "rewrite .Rename overlay catches chained-merge rebind, wrong arity, and ref
         assert !untouched.text.contains("b.fresh()")
         assert !untouched.text.contains("b.take_new(")
         assert !untouched.text.contains("b.fall_new()")
-        assert untouched.text.contains("b.same_new().label() + run_fn(|| b.same_new().label())")
+        assert untouched.text.contains("b.same_new().label() + app.run_fn(|| b.same_new().label())")
         assert untouched.text.contains("post-rename call `.fresh(...)` would change checked call interface")
         assert untouched.text.contains("post-rename call `.take_new(...)` would change checked call interface")
         assert untouched.text.contains("post-rename call `.fall_new(...)` would change checked call interface")
@@ -426,17 +431,12 @@ test "rewrite --to holds toolchain pin on retained .Rename dot-call notes and bu
         let ws = "${tmp.path}/ws"
         let db = "${tmp.path}/db"
         let migs = "${tmp.path}/migs"
-        b2b_put(ws, "package.blood", "Package {\n    name: \"app\"\n    toolchain: \"9.9.1\"\n}\n")
+        b2b_put(ws, "workspace.blood", "Workspace {\n    members: [\"app\", \"other\"]\n    toolchain: \"9.9.1\"\n}\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "other/package.blood", "Package { name: \"other\", deps: [Dep { name: \"app\" }] }\n")
         // `.Merge` into existing `Box.fresh` is non-blocking (emits a note when skipped).
-        b2b_put(ws, "src/lib.blood", """
-            namespace app
-            @derive(Copy)
-            pub struct Box { pub n: u64 }
-            pub fn Box.old(b: Box) -> u64 { b.n }
-            pub fn Box.fresh(b: Box) -> u64 { b.n }
-            pub fn ok_call(b: Box) -> u64 { b.old() }
-            pub fn bad_call(b: Box) -> u64 { let _: str = 1u64; b.old() }
-            """)
+        b2b_put(ws, "app/lib.blood", "namespace app\n@derive(Copy)\npub struct Box { pub n: u64 }\npub fn Box.old(b: Box) -> u64 { b.n }\npub fn Box.fresh(b: Box) -> u64 { b.n }\n")
+        b2b_put(ws, "other/lib.blood", "namespace other\npub fn ok_call(b: app.Box) -> u64 { b.old() }\npub fn bad_call(b: app.Box) -> u64 { let _: str = 1u64; b.old() }\n")
         b2b_put(migs, "to-9.9.2.blood", "Migration { to: \"9.9.2\", rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.fresh\" }] }\n")
         let disk = blood.drive_core.system_disk()
 
@@ -447,14 +447,7 @@ test "rewrite --to holds toolchain pin on retained .Rename dot-call notes and bu
         assert held.text.contains("unresolved or skipped receiver dot call")
 
         // Once the unchecked caller is fixed, all dot calls rewrite and the pin bumps.
-        b2b_put(ws, "src/lib.blood", """
-            namespace app
-            @derive(Copy)
-            pub struct Box { pub n: u64 }
-            pub fn Box.old(b: Box) -> u64 { b.n }
-            pub fn Box.fresh(b: Box) -> u64 { b.n }
-            pub fn ok_call(b: Box) -> u64 { b.old() }
-            """)
+        b2b_put(ws, "other/lib.blood", "namespace other\npub fn ok_call(b: app.Box) -> u64 { b.old() }\n")
         let bumped = run_rename_to(mut disk, ws, db, migs)
         assert bumped.code == 0
         assert bumped.text.contains("b.fresh()")
@@ -479,7 +472,7 @@ test "dot-call classifier fails closed on quote, ambiguous, retired, distinct-id
     let src = "namespace app\npub fn f(b: Box) { let _ = b.old() }\n"
     let unit = blood.rewrite.Migration.Unit { path: "src/a.blood", batch: "", trust: .Some(.User), scope: .Selected }
     let sess = blood.rewrite.Migration.Session {}
-    let fp = plan.scan_file(src, unit, mut sess) { surf => (names.clone(), Vec.filled(surf.items.len(), .None)) }?
+    let fp = plan.scan_file(src, unit, mut sess, { _, _ => true }) { surf => (names.clone(), Vec.filled(surf.items.len(), .None)) }?
     assert fp.dot_calls.len() == 1
     let dc = fp.dot_calls[0].clone()
     let key = CallSiteKey { path: "src/a.blood", lo: dc.call_lo, hi: dc.call_hi, member: "old" }
@@ -527,7 +520,7 @@ test "dot-call classifier fails closed on quote, ambiguous, retired, distinct-id
             .None => .None
         }
     }?
-    let fp_clone = clone_plan.scan_file(src, unit, mut sess) { surf => (names.clone(), Vec.filled(surf.items.len(), .None)) }?
+    let fp_clone = clone_plan.scan_file(src, unit, mut sess, { _, _ => true }) { surf => (names.clone(), Vec.filled(surf.items.len(), .None)) }?
     assert classify_call(index, outcomes, ext_moves, "src/a.blood", fp_clone.dot_calls[0]) is .Keep { reason: .Some(r) } && r.contains("reserved built-in")
 
     // `merge_site_outcome` collapses conflicting resolutions to `.Ambiguous` and keeps `.InQuote`.
