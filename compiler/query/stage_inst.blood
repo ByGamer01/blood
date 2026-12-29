@@ -962,8 +962,8 @@ struct InstanceBody {
     spec: Option<blood.Hash> = .None
     inst_digest: Option<blood.Hash> = .None
     pub cond_rt_bits: Option<u64> = .None
-    /// Receiver definitions supplied to `expand_cfg` when this body (or its declaring trait for an
-    /// inherited derived default) was spliced in `Access`.
+    /// Sorted, deduplicated spliced receivers and `Check`-time folded owners for this body (or the
+    /// selected op of an `ImplOps` or inherited derived default).
     spliced: Vec<blood_core.DefId> = []
 }
 

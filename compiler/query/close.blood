@@ -139,7 +139,7 @@ struct CloseCone {
     used_pre: Vec<(u64, DevKey, Option<blood.Hash>, Vec<UnitCall>, Vec<blood_core.DefId>)> = []
     // 1-hop target-dead callees emitted as ABI-preserving trap stubs (never in `LinkInputs.units`).
     stubs: Vec<UnitCall> = []
-    // Walked unit keys and spliced receiver ids, populated only under `CloseProvenance.Record`.
+    // Walked unit keys and spliced/folded owner ids, populated only under `CloseProvenance.Record`.
     unit_keys: Vec<DevKey> = []
     spliced: Vec<blood_core.DefId> = []
 }
@@ -681,8 +681,8 @@ fn close_walk_from<R: blood_core.Reads + FrontReads>(
     close_walk_with_extra(mut ctx, members, [], target, baking, state, names, .Unfiltered)?
 }
 
-/// Unfiltered close walk for `stage_deriver` that also retains walked unit keys and `@inline`
-/// spliced receiver ids for `DeriverProvenance` without charging ordinary links or bakes.
+/// Unfiltered close walk for `stage_deriver` that also retains walked unit keys and
+/// spliced/folded owner ids for `DeriverProvenance` without charging ordinary links or bakes.
 priv fn close_walk_deriver<R: blood_core.Reads + FrontReads>(
     mut ctx: R,
     id: blood_core.DefId,

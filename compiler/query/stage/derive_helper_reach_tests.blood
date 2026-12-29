@@ -65,6 +65,8 @@ pub fn emit_method_lit(move name: str, val: u64) -> Plan {
 }
 pub trait StdPick { fn pick(x: Self) -> u64 }
 pub fn apply_pick<T: StdPick>(x: T) -> u64 { StdPick.pick(x) }
+pub fn zero() -> u64 { 0u64 }
+pub service StepSvc { fn noop() -> u64 }
 """
 }
 
@@ -280,12 +282,14 @@ test "deriver cone: @inline spliced helpers stay per-op and in provenance (direc
             let external = """
 @inline
 pub fn with_val(f: |u64| -> u64) -> u64 { f(5u64) }
+pub struct Tpl { pub n: u64 = 41u64 }
 """
             let dirty_cases: Vec<DhrFsCase> = [
                 DhrFsCase { tag: "Inl", body: "let acc = 0u64\n    let _ = ext.with_val(|x: u64| -> u64 { acc = acc + x; acc })\n    let _ = acc" },
                 DhrFsCase { tag: "Nest", body: "let acc = 0u64\n    let _ = wrap_inline(|x: u64| -> u64 { acc = acc + x; acc })\n    let _ = acc" },
                 DhrFsCase { tag: "Scc", body: "let _ = scc_a(1u64)" },
                 DhrFsCase { tag: "SibDirty", body: "let _ = LocalOps.dirty(Holder {})" },
+                DhrFsCase { tag: "SibFold", body: "let _ = LocalOps.fold_op(Holder {})" },
             ]
             let clean_cases: Vec<DhrFsCase> = [
                 DhrFsCase { tag: "SibPlain", body: "let _ = LocalOps.plain(Holder {})" },
@@ -312,6 +316,7 @@ pub trait LocalOps {
     fn plain(x: Self) -> u64
     fn clean_cb(x: Self) -> u64
     fn dirty(x: Self) -> u64
+    fn fold_op(x: Self) -> u64
 }
 pub struct Holder {}
 impl LocalOps for Holder {
@@ -326,6 +331,7 @@ impl LocalOps for Holder {
         let _ = ext.with_val(|v: u64| -> u64 { acc = acc + v; acc })
         acc
     }
+    fn fold_op(x: Holder) -> u64 { let _ = x; ext.Tpl {}.n }
 }
 
 ${rendered_dirty}${rendered_clean}
@@ -368,25 +374,50 @@ test "deriver cone: Check-time folded defaults, const patterns, value-only helpe
             let external = """
 pub const LIT: u64 = 9u64
 pub struct Tpl { pub n: u64 = 41u64 }
+pub struct Pair { pub a: u64 = 1u64, pub b: u64 = 2u64 }
+pub struct Wrap<T> { pub v: T, pub tag: u64 = 9u64 }
+pub enum Choice { A { n: u64 = 41u64 } }
+pub layer StepLayer: std.meta_test.StepSvc {
+    let x: u64 = std.meta_test.zero()
+    fn noop() -> u64 { x }
+}
 """
             let mid = """
 namespace mid
+pub struct Deep { pub d: u64 = 7u64 }
 pub struct Outer { pub inner: ext.Tpl = ext.Tpl {} }
+pub struct OuterExp { pub inner: ext.Tpl = ext.Tpl { n: 5u64 } }
+pub struct OuterSame { pub inner: ext.Tpl = ext.Tpl { n: 41u64 } }
+pub struct OuterPart { pub p: ext.Pair = ext.Pair { a: 5u64 } }
+pub struct OuterEnumOmit { pub e: ext.Choice = ext.Choice.A {} }
+pub struct OuterEnumExp { pub e: ext.Choice = ext.Choice.A { n: 41u64 } }
 """
             let dirty_cases: Vec<DhrFsCase> = [
                 DhrFsCase { tag: "FD", body: "let _ = ext.Tpl {}.n" },
                 DhrFsCase { tag: "FN", body: "let _ = mid.Outer {}.inner.n" },
+                DhrFsCase { tag: "FN3", body: "let _ = WrapOmit {}.o.inner.n" },
+                DhrFsCase { tag: "FP", body: "let _ = mid.OuterPart {}.p.b" },
+                DhrFsCase { tag: "FEO", body: "let o = mid.OuterEnumOmit {}\n    let _ = match o.e { .A { n } => n }" },
                 DhrFsCase { tag: "CP", body: "let _ = match 9u64 { ext.LIT => 1u64, _ => 0u64 }" },
                 DhrFsCase { tag: "VB", body: "let _ = val_match(9u64, Opaque { n: 1u64 })" },
                 DhrFsCase { tag: "IF", body: "let acc = 0u64\n    let _ = fold_inline(|x: u64| -> u64 { acc = acc + x; acc })\n    let _ = acc" },
+                DhrFsCase { tag: "LS", body: "let _ = provide { ext.StepLayer } { 0u64 }" },
             ]
             let clean_cases: Vec<DhrFsCase> = [
                 DhrFsCase { tag: "FE", body: "let _ = ext.Tpl { n: 5u64 }.n" },
+                DhrFsCase { tag: "FNE", body: "let _ = mid.OuterExp {}.inner.n" },
+                DhrFsCase { tag: "FNS", body: "let _ = mid.OuterSame {}.inner.n" },
+                DhrFsCase { tag: "FEE", body: "let o = mid.OuterEnumExp {}\n    let _ = match o.e { .A { n } => n }" },
+                DhrFsCase { tag: "FW1", body: "let _ = WrapExp {}.o.inner.n" },
+                DhrFsCase { tag: "FW2", body: "let _ = AppWrap {}.w.v.d" },
             ]
             let rendered_dirty = dhr_render_fs_cases(dirty_cases.view_of())
             let rendered_clean = dhr_render_fs_cases(clean_cases.view_of())
             let app = """
 pub struct Opaque { pub n: u64 }
+pub struct WrapOmit { pub o: mid.Outer = mid.Outer {} }
+pub struct WrapExp { pub o: mid.OuterSame = mid.OuterSame {} }
+pub struct AppWrap { pub w: ext.Wrap<mid.Deep> = ext.Wrap { v: mid.Deep {}, tag: 9u64 } }
 fn val_match(x: u64, o: Opaque) -> u64 {
     let _ = o
     match x {
@@ -412,22 +443,25 @@ ${rendered_dirty}${rendered_clean}
                 app,
                 caps: fs,
             }
-            // Explicit field literal folds no default from `ext.Tpl`.
+            // Direct and nested explicit-field literals (including same-value and 3-level nesting
+            // where only `mid` omits a default) never attribute `ext`.
             let clean = writer_check("dhr-fold-clean", 0u32, WriterFixture {
                 roots: dhr_case_roots(clean_cases.view_of()), ..base.clone()
             })?
-            default_call_expect_clean(clean, "explicit struct field without folded default")
-            let fe_tid = dhr_catalog_id("dhr-fold-clean", "app.FEFs")?
-            assert dhr_read_prov(mut clean, fe_tid, "FEFs.Effects")?.pkgs == ["app"]
+            default_call_expect_clean(clean, "explicit struct/enum fields without folded ext default")
+            for c in clean_cases {
+                let tid = dhr_catalog_id("dhr-fold-clean", "app.${c.tag}Fs")?
+                let want: Vec<str> = if c.tag == "FE" { ["app"] } else { ["app", "mid"] }
+                assert dhr_read_prov(mut clean, tid, "${c.tag}Fs.Effects")?.pkgs == want
+            }
             clean.close()
 
-            let dirty_fix = WriterFixture { roots: dhr_case_roots(dirty_cases.view_of()), ..base }
+            let dirty_fix = WriterFixture { roots: dhr_case_roots(dirty_cases.view_of()), ..base.clone() }
             let denied = writer_check("dhr-fold-deny", 0u32, dirty_fix)?
             dhr_expect_fs_denied(denied, dirty_cases.view_of())?
             denied.close()
 
             let ok = writer_check("dhr-fold-ok", fs, dirty_fix)?
-            defer ok.close()
             default_call_expect_clean(ok, "folded external data granted Fs")
             // `value_applications` skips non-nominal const slots today, so `val_match` seals via
             // `AccessUnit.Solved`; `ValueBody.spliced` is exercised directly in the unit test below
@@ -444,6 +478,34 @@ ${rendered_dirty}${rendered_clean}
             let if_calls = decode_answer<Vec<UnitCall>>(dhr_read_facet(mut ok, if_p, .Calls, "drv_IF.Calls")?.view_of())?
             assert if_body.spliced.contains(fold_id) && if_body.spliced.contains(tpl_id)
             for c in if_calls { assert c.key.id != fold_id }
+            // Zero-arg layer `let` step calls only vouched `std`; `ext.StepLayer` is in `spliced`.
+            let ls_id = dhr_catalog_id("dhr-fold-ok", "app.drv_LS")?
+            let step_id = dhr_catalog_id("dhr-fold-ok", "ext.StepLayer")?
+            let ls_p = DevKey { id: ls_id }.instance()
+            let ls_body = decode_instance_body(dhr_read_facet(mut ok, ls_p, .CheckedUnit, "drv_LS.CheckedUnit")?.view_of())?
+            let ls_calls = decode_answer<Vec<UnitCall>>(dhr_read_facet(mut ok, ls_p, .Calls, "drv_LS.Calls")?.view_of())?
+            assert ls_body.spliced.contains(step_id)
+            for c in ls_calls { assert c.key.id != step_id }
+            ok.close()
+
+            // Warm edit: explicit same-value `41u64` -> omitted `{}` moves `Sig.hash` and revokes.
+            let flip_cases: Vec<DhrFsCase> = [DhrFsCase { tag: "FL", body: "let _ = mid.Flip {}.inner.n" }]
+            let flip_app = dhr_render_fs_cases(flip_cases.view_of())
+            let flip_roots = dhr_case_roots(flip_cases.view_of())
+            let w_exp = writer_check("dhr-fold-warm", 0u32, WriterFixture {
+                mid: "namespace mid\npub struct Flip { pub inner: ext.Tpl = ext.Tpl { n: 41u64 } }\n",
+                app: flip_app.clone(), roots: flip_roots.clone(), ..base.clone()
+            })?
+            default_call_expect_clean(w_exp, "warm explicit same-value nested default")
+            let fl_tid = dhr_catalog_id("dhr-fold-warm", "app.FLFs")?
+            assert dhr_read_prov(mut w_exp, fl_tid, "FLFs.Effects")?.pkgs == ["app", "mid"]
+            w_exp.close()
+            let w_omit = writer_check("dhr-fold-warm", 0u32, WriterFixture {
+                mid: "namespace mid\npub struct Flip { pub inner: ext.Tpl = ext.Tpl {} }\n",
+                app: flip_app, roots: flip_roots, ..base
+            })?
+            defer w_omit.close()
+            dhr_expect_fs_denied(w_omit, flip_cases.view_of())?
         }
     }
 }
