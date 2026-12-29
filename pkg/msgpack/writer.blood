@@ -289,6 +289,8 @@ priv fn Writer.write_str_bytes_long(mut w: Writer, raw: [u8]) fails { Error } {
     if n > MAX_WIRE_LEN {
         fail err_length_overflow(n)
     }
+    let header_len: u64 = if n <= 255u64 { 2u64 } else if n <= 65_535u64 { 3u64 } else { 5u64 }
+    w.out.reserve(header_len + n)
     if n <= 255u64 {
         push_tag_u8(mut w.out, FMT_STR8, n.to_u8())
     } else if n <= 65_535u64 {
@@ -392,6 +394,8 @@ pub fn Writer.write_bin(mut w: Writer, data: [u8]) fails { Error } {
     if n > MAX_WIRE_LEN {
         fail err_length_overflow(n)
     }
+    let header_len: u64 = if n <= 255u64 { 2u64 } else if n <= 65_535u64 { 3u64 } else { 5u64 }
+    w.out.reserve(header_len + n)
     if n <= 255u64 {
         push_tag_u8(mut w.out, FMT_BIN8, n.to_u8())
     } else if n <= 65_535u64 {
@@ -467,6 +471,11 @@ pub fn Writer.write_ext(mut w: Writer, kind: i8, data: [u8]) fails { Error } {
     if n > MAX_WIRE_LEN {
         fail err_length_overflow(n)
     }
+    let header_len: u64 = match n {
+        1u64 | 2u64 | 4u64 | 8u64 | 16u64 => 2u64,
+        _ => if n <= 255u64 { 3u64 } else if n <= 65_535u64 { 4u64 } else { 6u64 },
+    }
+    w.out.reserve(header_len + n)
     w.write_ext_header(kind, n.to_u32())
     if n > 0u64 {
         w.out.push_bytes(data)
