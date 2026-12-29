@@ -34,7 +34,10 @@ ABI: `@repr(C)` structs/unions, `@repr(C, uN|iN)` payload enums. Union fields sh
 
 ```blood
 @repr(C) @derive(abi.C, Copy)
-pub struct Quad { rect: simd<f32, 4>, color: u32 }
+pub struct Quad {
+    rect: simd<f32, 4>
+    color: u32
+}
 ```
 
 - `abi.C.c_decl(Option<Quad>.None)` -> C11; `abi.c_header("TYPES_H", [d1, d2])` joins.
