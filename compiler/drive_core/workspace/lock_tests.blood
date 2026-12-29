@@ -1229,3 +1229,29 @@ test "pkg_commit_sha_ok and package lock accept 40- and 64-hex commits" {
     }
     assert want.contains("40 or 64")
 }
+
+test "validate_locked_deps requires canonical official URL for DepSource.Blood" {
+    let pkg = PackageManifest {
+        name: "app",
+        deps: [DepSpec { name: "regex", source: DepSource.Blood }],
+    }
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let hash = "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let want_ref = "refs/tags/v${blood.BLOOD_VERSION}"
+    let ok_dep = LockedDep {
+        name: "regex",
+        url: blood.drive.PKG_OFFICIAL_REPO_URL,
+        ref: want_ref.clone(),
+        rev: sha.clone(),
+        commit: sha.clone(),
+        hash: hash.clone(),
+        path: "pkg/regex",
+    }
+    validate_locked_deps(pkg, PackageLock { deps: [ok_dep.clone()] })?
+    let bad_dep = LockedDep { url: "https://example.invalid/blood.git", ..ok_dep }
+    let refused = try { validate_locked_deps(pkg, PackageLock { deps: [bad_dep] })?; false } catch {
+        ManifestError.LockRefused { dep, what } => dep == "regex" && what.contains(blood.drive.PKG_OFFICIAL_REPO_URL)
+        _ => false
+    }
+    assert refused
+}

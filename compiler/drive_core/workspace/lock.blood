@@ -843,7 +843,11 @@ pub fn validate_locked_deps(pkg: PackageManifest, lock: PackageLock) -> () fails
                 DepSource.Blood => {
                     match d.source() {
                         LockedSource.Pinned => fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url" }
-                        LockedSource.Git { .. } => ()
+                        LockedSource.Git { url: locked_url } => {
+                            if !blood.drive.pkg_is_official_url(locked_url) {
+                                fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url (expected ${blood.drive.PKG_OFFICIAL_REPO_URL})" }
+                            }
+                        }
                     }
                     if d.path == "" || !pkg_git_path_confined(d.path) {
                         fail ManifestError.LockRefused { dep: d.name.clone(), what: "the path" }

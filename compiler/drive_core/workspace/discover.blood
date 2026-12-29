@@ -589,19 +589,6 @@ pub fn pkg_root_for(root: PackageManifest, test_only: bool) -> PackageManifest {
     PackageManifest { name: root.name.clone(), caps: root.caps.clone(), deps, grants }
 }
 
-priv fn pkg_validate_blood_urls(deps: Vec<DepSpec>, lock_deps: Vec<LockedDep>) needs { std.os.Libc } fails { ManifestError } {
-    for e in deps {
-        if !(e.source is DepSource.Blood) { continue }
-        let want_url = blood.drive.PKG_OFFICIAL_REPO_URL
-        for d in lock_deps {
-            if d.name != e.name { continue }
-            if !blood.drive.pkg_is_official_url(d.url) {
-                fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url (expected ${want_url})" }
-            }
-        }
-    }
-}
-
 /// Reject direct external dependencies (`.Blood` or `.Git`) whose locked subdirectory is an
 /// `internal` package of another repository. Transitive entries are allowed here and gated per
 /// edge in `pkg_check_cached_inner` so a fetched package may use its own sibling `internal` tree.
@@ -666,7 +653,6 @@ pub fn pkg_validate_lock(root: PackageManifest, lock: PackageLock) -> () needs {
     let root_own = pkg_caps_declared(".", root.caps)
     let prod_lock = PackageLock { deps: prod_deps.clone(), ..lock.clone() }
     validate_locked_deps(prod_root, prod_lock)?
-    pkg_validate_blood_urls(prod_root.deps, prod_lock.deps)?
     pkg_validate_direct_internal(prod_root.deps, prod_lock.deps)?
     validate_locked_callbacks(prod_root, prod_lock)?
     pkg_check_transitive_grant_ceiling(root.name, root_own, prod_root.deps, prod_lock.deps)?
@@ -692,7 +678,6 @@ pub fn pkg_validate_lock(root: PackageManifest, lock: PackageLock) -> () needs {
     let checked_test_root = PackageManifest { deps: filtered_test_deps, ..test_root }
     let test_lock = PackageLock { deps: test_deps, ..lock.clone() }
     validate_locked_deps(checked_test_root, test_lock)?
-    pkg_validate_blood_urls(test_root.deps, lock.deps)?
     pkg_validate_direct_internal(test_root.deps, lock.deps)?
     validate_locked_callbacks(checked_test_root, test_lock)?
     pkg_check_transitive_grant_ceiling(root.name, root_own, test_root.deps, test_lock.deps)?
