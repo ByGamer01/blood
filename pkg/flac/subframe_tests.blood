@@ -372,6 +372,40 @@ test "subframe rice2 partitions with escapes" {
     assert samples[4] == 1 && samples[5] == -2 && samples[6] == 0 && samples[7] == 3
 }
 
+test "subframe accepts empty partition 0 when porder > 0 and rejects count < order" {
+    for (method, p0) in [(0u64, 3u64), (1u64, 25u64)] {
+        let pb = 4 + method
+        let buf: [u8; 16] = [0; 16]
+        let pos = put_bit_fields(mut buf, [
+            (1, 0), (6, 10), (1, 0), (8, 1), (8, 2), (2, method), (4, 1),
+            (pb, p0), (pb, 0), (3, 1), (2, 1),
+        ])
+        let samples: [i64; 4] = [0; 4]
+        let bits = Bits { pos: 0u64 }
+        read_subframe(mut bits, buf, 8, mut samples)?
+        assert bits.pos == pos && samples == [1i64, 2, 4, 5]
+    }
+    for width in [0u64, 6u64] {
+        let buf: [u8; 16] = [0; 16]
+        let pos = put_bit_fields(mut buf, [
+            (1, 0), (6, 10), (1, 0), (8, 1), (8, 2), (2, 0), (4, 1),
+            (4, 15), (5, width), (4, 0), (3, 1), (2, 1),
+        ])
+        let samples: [i64; 4] = [0; 4]
+        let bits = Bits { pos: 0u64 }
+        read_subframe(mut bits, buf, 8, mut samples)?
+        assert bits.pos == pos && samples == [1i64, 2, 4, 5]
+    }
+    let small: [u8; 8] = [0; 8]
+    let _ = put_bit_fields(mut small, [(1, 0), (6, 10), (1, 0), (8, 1), (8, 2), (2, 0), (4, 2)])
+    let small_samples: [i64; 4] = [0; 4]
+    assert subframe_result(small, 8, mut small_samples) is .Err(.Malformed)
+    let p0_bits = Bits { pos: 0u64 }
+    let p0_samples: [i64; 2] = [0; 2]
+    let p0_res: Result<(), Error> = try residuals(mut p0_bits, [0u8; 4], 2, mut p0_samples)
+    assert p0_res is .Err(.Malformed)
+}
+
 test "subframe rejects invalid and truncated coding" {
     let bad_first: [u8; 1] = [0x80u8]
     let samples: [i64; 1] = [0; 1]

@@ -199,7 +199,8 @@ priv fn residuals(mut b: Bits, data: [u8], order: u64, mut samples: [i64]) fails
     let porder = read_bits(mut b, data, 4)?
     let partitions = 1u64 << porder
     let count = samples.len() >> porder
-    if count <= order || count * partitions != samples.len() { fail .Malformed }
+    // RFC 9639 section 9.2.7.1 allows an empty partition 0 when porder > 0 (count == order).
+    if count < order || samples.len() <= order || count * partitions != samples.len() { fail .Malformed }
     for part in 0..partitions {
         let start = if part == 0 { order } else { part * count }
         let end = (part + 1) * count
