@@ -1072,6 +1072,66 @@ pub fn struct_is_union(m: BirModule, def: u32) -> bool {
 
 priv const UNION_PLAIN_MAX_DEPTH: u32 = 32u32
 
+/// Shared recursion depth cap for union-containment and padding walks (matches
+/// [[UNION_PLAIN_MAX_DEPTH]]); walks fail closed past the cap.
+priv const UNION_WALK_DEPTH: u32 = UNION_PLAIN_MAX_DEPTH
+
+priv fn ty_may_have_padding_seen(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
+    if depth > UNION_WALK_DEPTH { return true }
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar | BirTypeNode.Simd
+        | BirTypeNode.Slice | BirTypeNode.View | BirTypeNode.Mut => false,
+        BirTypeNode.Buf | BirTypeNode.Str | BirTypeNode.Fn | BirTypeNode.Closure
+        | BirTypeNode.RuntimeCell => true,
+        BirTypeNode.Array { elem, len } => len != 0 && ty_may_have_padding_seen(m, mut memo, elem, depth + 1, mut seen, mut spill),
+        BirTypeNode.Tuple { items } => {
+            if items.len() == 0 { return true }
+            let no_align: Vec<u32> = Vec.new()
+            match plan_layout(m, mut memo, items, no_align, 0) {
+                Option.Some(plan) => { if plan.holes > 0 { return true } }
+                Option.None => { return true }
+            }
+            for it in items {
+                if ty_may_have_padding_seen(m, mut memo, it, depth + 1, mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Struct { def } => {
+            if spill_u32_has(seen, mut spill, def) { return false }
+            spill_u32_push(mut seen, mut spill, def)
+            let Option.Some(row) = memo_struct_row(memo, def) else { return true }
+            let s = m.structs[row.to_u64()]
+            if s.fields.len() == 0 { return true }
+            let Option.Some(plan) = struct_plan(m, mut memo, def) else { return true }
+            if plan.holes > 0 { return true }
+            if s.repr is BirRepr.Union { return false }
+            for f in s.fields {
+                // Compact 32-bit C handle fields store dense 4-byte words with no internal padding.
+                if compact_c_words(m, memo, s.repr, f.ty) is .Some { continue }
+                if ty_may_have_padding_seen(m, mut memo, f.ty, depth + 1, mut seen, mut spill) { return true }
+            }
+            false
+        }
+        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
+            Option.Some(el) => match el.encoding {
+                EnumEncoding.Uninhabited => false,
+                EnumEncoding.Fieldless => el.total.size > el.tag_size,
+                EnumEncoding.Tagged | EnumEncoding.Niche => true,
+            },
+            Option.None => true,
+        },
+    }
+}
+
+/// Whether writing a value of `ty` into a `@repr(C, union)` may copy unwritten padding or
+/// inactive variant bytes (`undef`/`poison`) into the union's storage.
+pub fn ty_may_have_padding(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    ty_may_have_padding_seen(m, mut memo, ty, depth, mut seen, mut spill)
+}
+
 /// Whether a value of `ty` owns nothing and lends nothing, so a C `union` may overlay it: numbers,
 /// `bool`, vectors, and arrays, records and non-linear enums of them (a `Ptr<T>` or an opaque
 /// handle is one `u64`). A buffer, `str`, view, function, cell or linear value owns or lends

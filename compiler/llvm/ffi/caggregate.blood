@@ -383,14 +383,33 @@ pub fn c_ret_storage(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMe
     }
 }
 
+/// Whether [[c_agg_result]] must pre-zero `dptr` before invoking C or copying register bytes back:
+/// `sret` (`Memory`/`ByVal`) callees may leave padding or inactive bytes unwritten, and
+/// register returns with `skip > 0` or `c_agg_fit(a) < a.size` cover only part of `[0, size)`.
+priv fn c_agg_needs_prezero(a: CAgg) -> bool {
+    if a.size == 0 { return false }
+    match a.pass {
+        CPass.Memory | CPass.ByVal | CPass.ZeroSized => true
+        CPass.Hfa | CPass.Word | CPass.Scalar => false
+        CPass.Wide | CPass.Pair | CPass.Eightbytes => a.skip > 0 || c_agg_fit(a) < a.size
+    }
+}
+
 pub fn c_agg_result(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, def: u32, stk: str, callee: str) fails { BodyGap } {
     let a = c_aggregate(m,mut memo,c.target,def)?
     let dptr: str = reg_cell(fe, dst)
     let align = a.align
     let ret = a.ret
-    if memo_enum_row(memo.abi, def) is Option.Some && a.size < 16 {
-        let (slot_ty, slot_al): (str, u64) = reg_alloca_ty_align(m, mut memo, body_reg_ty(c, dst))
+    let dst_ty = body_reg_ty(c, dst)
+    let small_enum = memo_enum_row(memo.abi, def) is Option.Some && a.size < 16
+    let prezero = c_agg_needs_prezero(a)
+    if small_enum && (word_pair(m, mut memo.abi, dst_ty) is .Some || !prezero) {
+        // `WordPair` slots are `{ i64, i64 }` (no implicit padding, all 16 bytes); other `< 16` B
+        // enums with `!prezero` overwrite all `a.size` bytes below, so zero the slot's own type.
+        let (slot_ty, slot_al): (str, u64) = reg_alloca_ty_align(m, mut memo, dst_ty)
         push_ir_store(mut out, fe, slot_ty, "zeroinitializer", dptr, slot_al)
+    } else if prezero {
+        push_ir_memset_zero(mut out, fe, dptr, align, a.size)
     }
     let n = if c_in_memory(a) || a.pass is CPass.ZeroSized { 0 } else { fresh_tmp(mut fe) }
     match a.pass {
