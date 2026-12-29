@@ -321,3 +321,30 @@ pub fn c_slice_elem(m: BirModule, ty: u32) -> Option<u32> {
         _ => .None
     }
 }
+
+/// The element type of a single-field `buf<T>` C out-sink struct `def` (such as `std.Vec<T>`),
+/// matching `c_extern_sink_struct` in `blood.prove`: a non-linear, unaligned `Default`, `C`, or
+/// `Transparent` wrapper around `buf<T>`, excluding `std.Box<T>`.
+priv fn c_vec_sink_def_elem(m: BirModule, memo: AbiMemo, def: u32) -> Option<u32> {
+    let .Some(si) = memo_struct_row(memo, def) else { return .None }
+    let s = m.structs[si.to_u64()]
+    if s.linear { return .None }
+    let .Some(fty) = c_wrapper_field_ty(m, s) else { return .None }
+    let BirTypeNode.Buf { elem } = m.types[fty.to_u64()] else { return .None }
+    if is_std_box_struct(s.fields, s.field_ranges, m.types) { return .None }
+    if elem.to_u64() >= m.types.len() { return .None }
+    .Some(elem)
+}
+
+/// [[c_vec_sink_def_elem]] for a parameter type `ty`, peeling one `view`/`mut` wrapper (matching
+/// [[c_slice_elem]]).
+priv fn c_vec_sink_elem(m: BirModule, memo: AbiMemo, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let base = match m.types[ty.to_u64()] {
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => elem
+        _ => ty
+    }
+    if base.to_u64() >= m.types.len() { return .None }
+    let BirTypeNode.Struct { def } = m.types[base.to_u64()] else { return .None }
+    c_vec_sink_def_elem(m, memo, def)
+}
