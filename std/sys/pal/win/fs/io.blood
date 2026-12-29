@@ -483,7 +483,7 @@ priv fn win_stdio_io_once(
     }
     // Resolve the stdio disk cursor lock before entering the step-uncounted critical section so
     // synchronous disk transfers serialize with stdio `win_lseek` and positional fallback calls.
-    let disk_lock = if kind is .Disk { win_overlapped_disk_lock_addr() } else { 0 }
+    let disk_lock = if kind is .Disk { std.rt.win_stdio_disk_lock_addr() } else { 0 }
     let outcome = std.rt.win_file_io_locked(disk_lock, handle, dir, buf_addr, chunk, .None)
     if outcome is .Done(got) {
         return got.to_u64()
@@ -590,7 +590,7 @@ priv fn std.rt.win_positional_io_locked(
 /// raw-handle [[win_stdio_io_once]] callers), while non-stdio descriptors use their per-slot lock.
 priv fn win_file_cursor_lock_addr(pin: WinFdPin) -> u64 {
     if (pin.flags & std.os.WIN_FD_FLAG_STDIO) != 0 {
-        win_overlapped_disk_lock_addr()
+        std.rt.win_stdio_disk_lock_addr()
     } else {
         std.rt.win_slot_cursor_lock_addr(pin.slot_addr)
     }
@@ -1387,4 +1387,11 @@ namespace std.rt;
 @overflow(trap)
 priv fn win_slot_cursor_lock_addr(slot_addr: u64) -> u64 {
     wfd_cursor_lock_addr(slot_addr)
+}
+
+/// Returns the address of the process-wide 3-state `u32` futex serializing Windows disk-file stdio
+/// cursor updates (`RtRoot[ROOT_WIN_STDIO_DISK_LOCK]`), without allocating the signal table.
+@inline
+priv fn win_stdio_disk_lock_addr() -> u64 {
+    root_at(ROOT_WIN_STDIO_DISK_LOCK)
 }
