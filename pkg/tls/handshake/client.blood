@@ -317,9 +317,9 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
 /// another message is `UnsupportedExtension`, and one it does not know is skipped. Certificate
 /// (§4.4.2) has an empty context (`IllegalParameter`), at least one entry (`Decode`), at most
 /// `HS_MAX_CERTS` entries (`ChainTooLarge`), and no entry carries an extension, none having been
-/// asked for (`UnsupportedExtension`, rejected immediately). `verify_server_chain` judges the
-/// path against `cfg.roots`,
-/// `cfg.server_name` and `now`: its refusal is `Error.Cert`.
+/// asked for (`UnsupportedExtension`, rejected immediately). With `cfg.roots` and `now`,
+/// `verify_server_chain` checks `cfg.server_name` when `cfg.expected_uri_sans` is empty;
+/// otherwise `verify_server_chain_uri` checks those URIs instead. Either refusal is `Error.Cert`.
 ///
 /// `WaitCertificateVerify` (§4.4.3): the scheme is a `SigScheme` (`BadSignatureScheme` for any
 /// other code, PKCS#1 v1.5 included), one this client offered when `cfg.sig_schemes` is non-empty
