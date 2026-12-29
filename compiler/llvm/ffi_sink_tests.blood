@@ -389,21 +389,27 @@ test "FFI buf_grow rounds a block up to its std.rt class and scrubs freed blocks
     } } }
 }
 
-priv fn ffi_vec_sink_wrap(def: u32, buf_ty: u32, boxed: bool, linear: bool) -> BirStructDef {
+@derive(Copy)
+priv enum VecSinkWrap { Plain, Boxed, Linear }
+
+@derive(Copy)
+priv enum VecSinkErrno { None, Capture }
+
+priv fn ffi_vec_sink_wrap(def: u32, buf_ty: u32, kind: VecSinkWrap) -> BirStructDef {
     let s = BirStructDef {
         def, fields: [BirField { name: "items", ty: buf_ty, align: 0 }],
-        field_ranges: [Option.None], repr: BirRepr.Default, align: 0, linear,
+        field_ranges: [Option.None], repr: BirRepr.Default, align: 0, linear: kind is .Linear,
     }
-    if boxed { s.field_ranges = [Option.Some(STD_BOX_FIELD_RANGE)] }
+    if kind is .Boxed { s.field_ranges = [Option.Some(STD_BOX_FIELD_RANGE)] }
     s
 }
 
 /// BIR module with `Vec<T>` out-sinks for `u8` (15), `bool` (16), `Tag` (17), `Frame` (18),
-/// `RawU` (19), `UFrame` (20), `Box<bool>` (21), `LinVec<bool>` (22), `mut Vec<bool>` (23), and
-/// `Vec<[bool; 65536]>` (26).
+/// `RawU` (19), `UFrame` (20), `Box<bool>` (21), `LinVec<bool>` (22), `mut Vec<bool>` (23),
+/// `Vec<[bool; 65536]>` (26), and `Vec<WrapU>` (29, nested union with no tags).
 priv fn ffi_vec_sink_module() -> BirModule {
     let m = empty_module()
-    m.refs = [tlayout(i) for i: u64 in 0..14]
+    m.refs = [tlayout(i) for i: u64 in 0..16]
     m.types = [
         BirTypeNode.Unit,                              // 0
         BirTypeNode.Scalar { scalar: BirScalar.U8 },   // 1
@@ -432,6 +438,9 @@ priv fn ffi_vec_sink_module() -> BirModule {
         BirTypeNode.Array { elem: 2, len: 65536 },     // 24: [bool; 65536]
         BirTypeNode.Buf { elem: 24 },                  // 25
         BirTypeNode.Struct { def: 13 },                // 26: Vec<[bool; 65536]>
+        BirTypeNode.Struct { def: 14 },                // 27: WrapU { u: RawU }
+        BirTypeNode.Buf { elem: 27 },                  // 28
+        BirTypeNode.Struct { def: 15 },                // 29: Vec<WrapU>
     ]
     m.enums = [BirEnumDef {
         def: 1, group: [], repr: BirRepr.Tag { tag: BirScalar.U8 },
@@ -453,23 +462,31 @@ priv fn ffi_vec_sink_module() -> BirModule {
             def: 4, fields: fields([("u", 7u32), ("ok", 2u32)]),
             field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0,
         },
-        ffi_vec_sink_wrap(5, 9, false, false),
-        ffi_vec_sink_wrap(6, 10, false, false),
-        ffi_vec_sink_wrap(7, 11, false, false),
-        ffi_vec_sink_wrap(8, 12, false, false),
-        ffi_vec_sink_wrap(9, 13, false, false),
-        ffi_vec_sink_wrap(10, 14, false, false),
-        ffi_vec_sink_wrap(11, 10, true, false),
-        ffi_vec_sink_wrap(12, 10, false, true),
-        ffi_vec_sink_wrap(13, 25, false, false),
+        ffi_vec_sink_wrap(5, 9, .Plain),
+        ffi_vec_sink_wrap(6, 10, .Plain),
+        ffi_vec_sink_wrap(7, 11, .Plain),
+        ffi_vec_sink_wrap(8, 12, .Plain),
+        ffi_vec_sink_wrap(9, 13, .Plain),
+        ffi_vec_sink_wrap(10, 14, .Plain),
+        ffi_vec_sink_wrap(11, 10, .Boxed),
+        ffi_vec_sink_wrap(12, 10, .Linear),
+        ffi_vec_sink_wrap(13, 25, .Plain),
+        BirStructDef {
+            def: 14, fields: fields([("u", 7u32)]),
+            field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0,
+        },
+        ffi_vec_sink_wrap(15, 28, .Plain),
     ]
-    m.struct_order = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    m.struct_order = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     m
 }
 
 priv fn ffi_vec_sink_emit(
-    m: BirModule, target: LlvmTarget, slot_ty: u32, sym: str, writable: bool, with_errno: bool,
+    m: BirModule, target: LlvmTarget, slot_ty: u32, sym: str,
+    access: CEntryAccess, err_mode: VecSinkErrno,
 ) -> (str, bool, Vec<EmitRow>) fails { BodyGap } {
+    let writable = access is .Writable
+    let with_errno = err_mode is .Capture
     let f = sample_wire_or_empty().module.functions[0].function.clone()
     let conv: ParamConvention = if writable { .Inout } else { .Read }
     let sk: BirSlotKind = if writable { .ParamInout } else { .ParamBorrow }
@@ -505,8 +522,9 @@ priv fn ffi_vec_sink_emit(
 }
 
 priv fn ffi_vec_sink_native_ok(
-    m: BirModule, on: LlvmTarget, slot_ty: u32, writable: bool,
+    m: BirModule, on: LlvmTarget, slot_ty: u32, access: CEntryAccess,
 ) -> Result<(), NativeGap> {
+    let writable = access is .Writable
     let f = xt_fn(10, Option<str>.None, [], 0, [jslot(0, "v", slot_ty)], [0], [])
     let sites = NativeProgram { owner: "vsink" }
     let syms: Vec<AsmSymbol> = []
@@ -539,45 +557,47 @@ test "mut Vec out-sink validates element tags, freezes unions, and guards native
     assert c_vec_sink_elem(m, abi, 22) is .None
 
     let x64 = LlvmTarget.X86_64Linux
-    let (ir_u8, lp_u8, _) = ffi_vec_sink_emit(m, x64, 15, "c_u8", true, false)?
+    let (ir_u8, lp_u8, _) = ffi_vec_sink_emit(m, x64, 15, "c_u8", .Writable, .None)?
     assert !lp_u8 && !ir_u8.contains("cvh_") && !ir_u8.contains("__blood_trap_assertion_failed")
     assert !ir_u8.contains("freeze ")
 
-    let (ir_ro, lp_ro, _) = ffi_vec_sink_emit(m, x64, 16, "c_ro", false, false)?
+    let (ir_ro, lp_ro, _) = ffi_vec_sink_emit(m, x64, 16, "c_ro", .ReadOnly, .None)?
     assert !lp_ro && !ir_ro.contains("cvh_") && !ir_ro.contains("__blood_trap_assertion_failed")
 
-    let (ir_box, _, _) = ffi_vec_sink_emit(m, x64, 21, "c_box", true, false)?
-    let (ir_lin, _, _) = ffi_vec_sink_emit(m, x64, 22, "c_lin", true, false)?
+    let (ir_box, _, _) = ffi_vec_sink_emit(m, x64, 21, "c_box", .Writable, .None)?
+    let (ir_lin, _, _) = ffi_vec_sink_emit(m, x64, 22, "c_lin", .Writable, .None)?
     assert !ir_box.contains("cvh_") && !ir_lin.contains("cvh_")
 
-    let (ir_b, lp_b, _) = ffi_vec_sink_emit(m, x64, 16, "c_b", true, false)?
+    let (ir_b, lp_b, _) = ffi_vec_sink_emit(m, x64, 16, "c_b", .Writable, .None)?
     assert lp_b && ir_b.contains("load { ptr, i64, i64 }, ptr %s0, align 8")
-    assert !ir_b.contains("!range") && !ir_b.contains("freeze ")
+    assert !ir_b.contains("!range") && !ir_b.contains("freeze ") && !ir_b.contains("cvam_")
     assert ir_b.contains("_c, 281474976710656") && ir_b.contains("_l, 281474976710656")
     assert ir_b.contains("sub i64 18446744073709551615, %cvad_")
     assert ir_b.contains("icmp ugt i8 ") && ir_b.contains("@__blood_trap_assertion_failed")
 
     // On 64-bit, elem size 65536 caps len at floor(i64::MAX / 65536) + 1 = 140737488355328.
-    let (ir_big, _, _) = ffi_vec_sink_emit(m, x64, 26, "c_big", true, false)?
+    let (ir_big, _, _) = ffi_vec_sink_emit(m, x64, 26, "c_big", .Writable, .None)?
     assert ir_big.contains("_l, 140737488355328") && ir_big.contains(", 65536")
 
     // On wasm32 (B32), cap bytes at i32::MAX and address sum at u32::MAX.
     let w32 = LlvmTarget.Wasm32Unknown
-    let (ir_wf, lp_wf, _) = ffi_vec_sink_emit(m, w32, 18, "c_wf", true, false)?
+    let (ir_wf, lp_wf, _) = ffi_vec_sink_emit(m, w32, 18, "c_wf", .Writable, .None)?
     assert lp_wf && ir_wf.contains("_l, 1073741824") && ir_wf.contains("sub i64 4294967295, %cvad_")
-    let (ir_wu, lp_wu, _) = ffi_vec_sink_emit(m, w32, 19, "c_wu", true, false)?
+    let (ir_wu, lp_wu, _) = ffi_vec_sink_emit(m, w32, 19, "c_wu", .Writable, .None)?
     assert lp_wu && ir_wu.contains("_l, 536870912") && ir_wu.contains("cvfz_")
+    assert ir_wu.contains("and i64 %cvad_") && ir_wu.contains(", 3\n")
     assert ir_wu.contains("freeze <4 x i8> ") && !ir_wu.contains("cvs")
 
-    // Native backend falls back to LLVM for writable tagged Vec sinks only.
+    // Native backend falls back to LLVM for writable tagged or union-carrying Vec sinks.
     for on in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64Linux, LlvmTarget.Aarch64MacOs] {
-        for ty in [16u32, 17u32, 18u32, 20u32, 23u32] {
-            assert ffi_vec_sink_native_ok(m, on, ty, true) is .Err(.Call(.ValidatedCPointer))
+        for ty in [16u32, 17u32, 18u32, 19u32, 20u32, 23u32, 29u32] {
+            assert ffi_vec_sink_native_ok(m, on, ty, .Writable) is .Err(.Call(.ValidatedCPointer))
         }
-        for ty in [15u32, 19u32, 21u32, 22u32] {
-            assert ffi_vec_sink_native_ok(m, on, ty, true) is .Ok
+        for ty in [15u32, 21u32, 22u32] {
+            assert ffi_vec_sink_native_ok(m, on, ty, .Writable) is .Ok
         }
-        assert ffi_vec_sink_native_ok(m, on, 16u32, false) is .Ok
+        assert ffi_vec_sink_native_ok(m, on, 16u32, .ReadOnly) is .Ok
+        assert ffi_vec_sink_native_ok(m, on, 19u32, .ReadOnly) is .Ok
     }
 }
 
@@ -623,6 +643,8 @@ priv fn ffi_vec_sink_c_harness() -> str {
     h.push("  if (g_mode == 1) { v->data = (void *)(uintptr_t)RO_OK; v->len = 1; v->cap = 0; }\n")
     h.push("  else if (g_mode == 2) {\n")
     h.push("    v->data = (void *)(uintptr_t)RO_BAD; v->len = 1; v->cap = 0;\n")
+    h.push("  } else if (g_mode == 4 || g_mode == 5) {\n")
+    h.push("    v->data = (uint8_t *)v->data + 1; v->len = (g_mode == 4 ? 1 : 0);\n")
     h.push("  } else {\n")
     h.push("    uframe_t *d = (uframe_t *)v->data;\n")
     h.push("    d[0].u.b = 0x5a; d[0].ok = (uint8_t)(g_mode == 3 ? 7 : 1); v->len = 1;\n  }\n}\n")
@@ -650,6 +672,7 @@ priv fn ffi_vec_sink_c_harness() -> str {
     h.push("  if (!run_case(3, 0, 0) || !run_case(3, 1, 45)) return 4;\n")
     h.push("  if (!run_case(4, 0, 0) || !run_case(4, 1, 0)) return 5;\n")
     h.push("  if (!run_case(4, 2, 45) || !run_case(4, 3, 45)) return 6;\n")
+    h.push("  if (!run_case(4, 4, 45) || !run_case(4, 5, 0)) return 7;\n")
     h.push("  return 0;\n}\n")
     h
 }
@@ -658,11 +681,11 @@ test "Clang C11 round-trip traps invalid mut Vec out-sink tags and headers, keep
     if !std.os.linux() { return }
     let m = ffi_vec_sink_module()
     let x64 = LlvmTarget.X86_64Linux
-    let (b_vb, _, s_vb) = ffi_vec_sink_emit(m, x64, 16, "c_vb", true, false)?
-    let (b_vbe, _, s_vbe) = ffi_vec_sink_emit(m, x64, 16, "c_vbe", true, true)?
-    let (b_vt, _, s_vt) = ffi_vec_sink_emit(m, x64, 17, "c_vt", true, false)?
-    let (b_vf, _, s_vf) = ffi_vec_sink_emit(m, x64, 18, "c_vf", true, false)?
-    let (b_vu, _, s_vu) = ffi_vec_sink_emit(m, x64, 20, "c_vu", true, false)?
+    let (b_vb, _, s_vb) = ffi_vec_sink_emit(m, x64, 16, "c_vb", .Writable, .None)?
+    let (b_vbe, _, s_vbe) = ffi_vec_sink_emit(m, x64, 16, "c_vbe", .Writable, .Capture)?
+    let (b_vt, _, s_vt) = ffi_vec_sink_emit(m, x64, 17, "c_vt", .Writable, .None)?
+    let (b_vf, _, s_vf) = ffi_vec_sink_emit(m, x64, 18, "c_vf", .Writable, .None)?
+    let (b_vu, _, s_vu) = ffi_vec_sink_emit(m, x64, 20, "c_vu", .Writable, .None)?
 
     let ir = "source_filename = \"ffi_vec_sink_probe\"\n"
     ir.push("@.fn_07000000000000000000000000000000 = private constant i8 0\n")

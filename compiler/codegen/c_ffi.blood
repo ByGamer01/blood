@@ -322,18 +322,24 @@ pub fn c_slice_elem(m: BirModule, ty: u32) -> Option<u32> {
     }
 }
 
-/// The element type of a single-field `buf<T>` C out-sink struct `def` (such as `std.Vec<T>`),
-/// matching `c_extern_sink_struct` in `blood.prove`: a non-linear, unaligned `Default`, `C`, or
-/// `Transparent` wrapper around `buf<T>`, excluding `std.Box<T>`.
-priv fn c_vec_sink_def_elem(m: BirModule, memo: AbiMemo, def: u32) -> Option<u32> {
-    let .Some(si) = memo_struct_row(memo, def) else { return .None }
-    let s = m.structs[si.to_u64()]
+/// The element type of a resolved single-field `buf<T>` C out-sink struct (such as `std.Vec<T>`):
+/// a non-linear, unaligned `Default`, `C`, or `Transparent` wrapper around `buf<T>`, excluding
+/// `std.Box<T>` (which lowers with `align == 0` and `STD_BOX_FIELD_RANGE`). Shared by `verify_bir`
+/// (`c_extern_sink_struct`) and the LLVM/native emitters so they agree on wrapper shapes; callers
+/// keep element flatness and concrete-type checks.
+pub fn c_vec_sink_struct_elem(m: BirModule, s: BirStructDef) -> Option<u32> {
     if s.linear { return .None }
     let .Some(fty) = c_wrapper_field_ty(m, s) else { return .None }
     let BirTypeNode.Buf { elem } = m.types[fty.to_u64()] else { return .None }
     if is_std_box_struct(s.fields, s.field_ranges, m.types) { return .None }
     if elem.to_u64() >= m.types.len() { return .None }
     .Some(elem)
+}
+
+/// [[c_vec_sink_struct_elem]] for a struct definition id `def`.
+priv fn c_vec_sink_def_elem(m: BirModule, memo: AbiMemo, def: u32) -> Option<u32> {
+    let .Some(si) = memo_struct_row(memo, def) else { return .None }
+    c_vec_sink_struct_elem(m, m.structs[si.to_u64()])
 }
 
 /// [[c_vec_sink_def_elem]] for a parameter type `ty`, peeling one `view`/`mut` wrapper (matching

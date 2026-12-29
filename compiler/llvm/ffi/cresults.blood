@@ -33,13 +33,15 @@ pub fn c_slice_freeze_ir(mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, ptr
 
 /// Post-call check for a writable single-field `buf<elem>` out-sink (such as `mut std.Vec<T>`) at
 /// `ptr`. Loads the `{ ptr, i64, i64 }` handle without `!range`, traps `assertion_failed` on an
-/// out-of-bounds, null, or wrapping buffer header before any `mul nuw` / `inbounds` GEP, freezes
-/// union-carrying elements in place only when `cap != 0` (leaving static `.rodata` buffers
-/// untouched), and validates all `0..len` elements (covering both overwrites and appends).
+/// out-of-bounds, null, misaligned, or wrapping buffer header before any `mul nuw` / `inbounds`
+/// GEP, freezes union-carrying elements in place only when `cap != 0` (leaving static `.rodata`
+/// buffers untouched), and validates all `0..len` elements (covering overwrites and appends).
 priv fn c_foreign_vec_sink_out(
     mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, ptr: str, elem: u32,
 ) {
-    let es = type_size_align(m, mut memo, elem).size
+    let esa = type_size_align(m, mut memo, elem)
+    let es = esa.size
+    let eal = esa.align
     let need_freeze = es > 0 && ty_contains_union(m, memo, elem, 0)
     let need_tags = has_foreign_tags(m, mut memo, elem, 0)
     if !need_freeze && !need_tags { return }
@@ -77,7 +79,15 @@ priv fn c_foreign_vec_sink_out(
         out.push("  %cvwr_$n = icmp ugt i64 $bytes, %cvrm_$n\n")
         out.push("  %cvb2_$n = or i1 %cvb1_$n, %cvnb_$n\n")
         out.push("  %cvb3_$n = or i1 %cvb2_$n, %cvwr_$n\n")
-        "%cvb3_$n"
+        if eal > 1 && (eal & (eal - 1)) == 0 {
+            out.push("  %cvam_$n = and i64 %cvad_$n, ${eal - 1}\n")
+            out.push("  %cvab_$n = icmp ne i64 %cvam_$n, 0\n")
+            out.push("  %cvna_$n = and i1 %cvne_$n, %cvab_$n\n")
+            out.push("  %cvb4_$n = or i1 %cvb3_$n, %cvna_$n\n")
+            "%cvb4_$n"
+        } else {
+            "%cvb3_$n"
+        }
     } else {
         "%cvb1_$n"
     }
