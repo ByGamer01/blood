@@ -209,3 +209,94 @@ test "cl_parse_release normalizes and validates workflow run URLs" {
         assert r.workflow_url == ""
     }
 }
+
+test "cl_parse_release strips duplicate pre-alpha warning box and keeps other warnings" {
+    let md = "# Blood 0.0.26\n\nLead line.\n\n> [!WARNING]\n> Early pre-alpha; no backward compatibility before 1.0. Crypto and TLS (`std.crypto`, `pkg/tls`) are unaudited; do not use in production.\n\n> [!WARNING]\n> **Store rebuild:** run `blood load .` once after upgrading.\n\n## Highlights\n\n- Faster builds.\n"
+    let r = cl_parse_release("v0.0.26", md)
+    assert r.lead_html == "Lead line."
+    assert !r.body_html.contains("unaudited")
+    assert r.body_html.contains("cl-callout-warning")
+    assert r.body_html.contains("Store rebuild:")
+
+    let standalone = render_markdown("> [!WARNING]\n> Early pre-alpha; no backward compatibility before 1.0. Crypto is unaudited.\n")
+    assert standalone.contains("cl-callout-warning")
+    assert standalone.contains("unaudited")
+
+    let page = cl_render_page([r])
+    assert page.contains("New features, performance wins, fixes, and upgrade notes for each Blood release.")
+    assert !page.contains("Compiler releases, breaking changes, and SHA-256 checksums.")
+    assert page.contains("class=\"cl-warning\"")
+}
+
+test "cl_parse_release collapses legacy breaking sections and keeps explicit details inline" {
+    let legacy = "# Blood 0.0.26\n\nLead.\n\n## Breaking changes & notes\n\n- Renamed `foo`.\n\n## Highlights\n\n- Kept visible.\n"
+    let rl = cl_parse_release("v0.0.26", legacy)
+    assert rl.has_breaking
+    assert rl.body_html.contains("<details class=\"cl-details cl-breaking\" data-kind=\"breaking\">")
+    assert rl.body_html.contains("<summary><span>Breaking changes &amp; notes</span></summary>")
+    assert rl.body_html.contains("<h3>Highlights</h3>")
+
+    let structured = "# Blood 0.0.27\n\nLead.\n\n## Upgrading and breaking changes\n\nRun `blood update` and `blood rewrite --to 0.0.27 --apply`.\n\n<details>\n<summary>Full breaking list (2)</summary>\n\n- Removed `old_fn`.\n- Changed `Val`.\n</details>\n"
+    let rs = cl_parse_release("v0.0.27", structured)
+    assert rs.has_breaking
+    assert rs.body_html.contains("<h3 data-kind=\"breaking\">Upgrading and breaking changes</h3>")
+    assert !rs.body_html.contains("cl-breaking")
+    assert rs.body_html.contains("<details class=\"cl-details\">")
+    assert rs.body_html.contains("<summary><span>Full breaking list (2)</span></summary>")
+    assert rs.body_html.contains("<li>Removed <code>old_fn</code>.</li>")
+}
+
+test "render_markdown supports bare details/summary safely and escapes untrusted HTML" {
+    let md = "<details><summary>See `diff` <script>alert(1)</script></summary>\n\n```html\n</details>\n```\n\n- Item after fence.\n</details>\n\n<details open>\n<summary>Open block</summary>\n\n<details>\n<summary>Nested</summary>\n\nInner.\n</details>\n</details>\n\n<details ontoggle=\"alert(1)\">\n<summary>Bad</summary>\n</details>\n\n<details>\n<summary>Unclosed</summary>\n\nStill escaped.\n"
+    let html = render_markdown(md)
+    assert html.contains("<summary><span>See <code>diff</code> &lt;script&gt;alert(1)&lt;/script&gt;</span></summary>")
+    assert html.contains("<li>Item after fence.</li>")
+    assert html.contains("<details class=\"cl-details\" open>")
+    assert html.contains("<summary><span>Nested</span></summary>")
+    assert !html.contains("<details ontoggle")
+    assert html.contains("&lt;details ontoggle=&quot;alert(1)&quot;&gt;")
+    assert html.contains("&lt;summary&gt;Unclosed&lt;/summary&gt;")
+    assert !html.contains("<script>")
+}
+
+test "render_markdown renders allowlisted images via img and rejects unsafe sources" {
+    let ok = render_markdown("![Compile speed](/assets/v0.0.26-perf.svg \"Selected benchmarks (Linux x86-64)\")\n\n![Binary size](HTTPS://BLOOD-LANG.ORG/assets/size.png)\n\nInline ![badge](/assets/a/../ok.webp \"tip\") here.\n")
+    assert ok.contains("<figure class=\"cl-figure\"><img src=\"/assets/v0.0.26-perf.svg\" alt=\"Compile speed\" loading=\"lazy\" decoding=\"async\"><figcaption>Selected benchmarks (Linux x86-64)</figcaption></figure>")
+    assert ok.contains("<figure class=\"cl-figure\"><img src=\"https://blood-lang.org/assets/size.png\" alt=\"Binary size\" loading=\"lazy\" decoding=\"async\"></figure>")
+    assert ok.contains("<img class=\"cl-img\" src=\"/assets/ok.webp\" alt=\"badge\" title=\"tip\" loading=\"lazy\" decoding=\"async\">")
+    assert !ok.contains("<svg")
+
+    let xss = render_markdown("![a\" onerror=\"alert(1)](/assets/c.png \"<b>cap</b>\")")
+    assert xss.contains("alt=\"a&quot; onerror=&quot;alert(1)\"")
+    assert xss.contains("<figcaption>&lt;b&gt;cap&lt;/b&gt;</figcaption>")
+
+    let rejected = [
+        "",
+        "https://evil.example/chart.svg",
+        "https://blood-lang.org.evil.example/chart.svg",
+        "https://blood-lang.org:8443/chart.svg",
+        "https://user@blood-lang.org/chart.svg",
+        "https://blood-lang.org/chart.svg?x=1",
+        "https://blood-lang.org/chart.svg#frag",
+        "http://blood-lang.org/chart.svg",
+        "//blood-lang.org/chart.svg",
+        "/\\blood-lang.org/chart.svg",
+        "/assets/chart.svg?x=1",
+        "/assets/chart.svg#x",
+        "/assets/chart.html",
+        "/assets/.svg",
+        "/assets//chart.svg",
+        "assets/chart.svg",
+        "data:image/svg+xml,<svg/>",
+        "javascript:alert(1)",
+    ]
+    for raw in rejected {
+        assert cl_safe_img_src(raw) == ""
+    }
+
+    let dropped = render_markdown("![fallback <x>](https://evil.example/a.png)\n\nSee ![inline](javascript:alert(1)).")
+    assert !dropped.contains("<img")
+    assert !dropped.contains("evil.example")
+    assert dropped.contains("<p>fallback &lt;x&gt;</p>")
+    assert dropped.contains("See inline.")
+}
