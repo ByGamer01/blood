@@ -1031,7 +1031,7 @@ test "query-only batch completes on WAL reader while writer is held and waiter i
     }
 }
 
-priv fn acquire_sole_reader(pool: Pool) -> Conn needs { std.sys.Fs } fails { sql.Error } {
+priv fn acquire_sole_reader(pool: Pool) -> Conn needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     match move try_acquire_reader(pool)? {
         .Some(conn) => move conn,
         .None => fail .Internal,
@@ -1044,7 +1044,7 @@ test "mark_poisoned closes reader channel and wakes parked reader waiter promptl
     provide {
         std.sys.SystemFs,
         std.sys.SystemEnv,
-        std.sys.Clock.Fixed,
+        std.sys.Clock.Fixed, std.sys.Random.Fixed,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rdr-poison")?
@@ -1094,7 +1094,7 @@ test "scope cancellation with sole reader held fails Connection without using id
     provide {
         std.sys.SystemFs,
         std.sys.SystemEnv,
-        std.sys.Clock.Fixed,
+        std.sys.Clock.Fixed, std.sys.Random.Fixed,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rdr-cancel")?
@@ -1147,7 +1147,7 @@ test "scope cancellation with sole reader held fails Connection without using id
 @timeout(ms: 10_000)
 test "release_reader on closed reader channel decrements live reader count to zero" {
     if !supports_wal_readers() { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rdr-drop")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db_path = std.path.join(std.r#test.TempDir.path(dir), "drop.db")
@@ -1166,7 +1166,7 @@ test "release_reader on closed reader channel decrements live reader count to ze
 @timeout(ms: 10_000)
 test "pool_close drains idle WAL reader before active writer so -wal is retired" {
     if !supports_wal_readers() { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = std.r#test.TempDir.with_prefix("sql-sqlite-close-wal")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db_path = std.path.join(std.r#test.TempDir.path(dir), "close.db")

@@ -1032,7 +1032,7 @@ priv fn finish_non_tx<T>(move res: Result<T, sql.Error>, dangling: bool) -> T fa
     }
 }
 
-priv fn try_acquire_reader(pool: Pool) -> Option<Conn> needs { std.sys.Fs } fails { sql.Error } {
+priv fn try_acquire_reader(pool: Pool) -> Option<Conn> needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     if is_poisoned(pool) { fail .Transaction }
     if std.sync.Atomic.load(pool.live_readers, .Acquire) == 0 { return .None }
     match move std.sync.Channel.recv_timeout<Conn>(pool.readers, 0) {
