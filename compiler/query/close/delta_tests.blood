@@ -13,9 +13,7 @@ priv fn cdl_manifest_key(dir: str, mpath: str) -> str {
 }
 
 priv fn cdl_read_units_meta(dir: str, key: str, m: CloseManifest) -> Option<Vec<CloseUnitMeta>> needs { std.sys.Fs } {
-    let sum = 0u64
-    for b in 0..m.buckets.len() { sum += m.buckets[b].count.to_u64() }
-    close_read_unit_metas(dir, key, m.buckets.view_of(), sum, QUERY_UNPACK_LIMIT)
+    close_read_unit_metas(dir, key, m.buckets.view_of(), std.u64.MAX, QUERY_UNPACK_LIMIT)
 }
 
 priv fn cdl_write_units_meta(dir: str, key: str, mut m: CloseManifest, units: [CloseUnitMeta]) -> bool needs { std.sys.Fs } {
@@ -1030,8 +1028,8 @@ test "close delta: corrupt bucket and tail self-heal on full close and hit clean
     }
 }
 
-test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cells OOB, stale version, and dirty runtime" {
-    // 1. `finish_nom_has_cells` returns `.None` on OOB `ty` and `def` without panicking.
+test "close delta: malformed manifest, nominal_has_rec_cells OOB, stale version, dirty runtime" {
+    // 1. `nominal_has_rec_cells` returns `.None` on OOB `ty` and `def` without panicking.
     let zero_lid = blood.link.layout_id_content(blood.zero_hash())
     let oob_ty = blood.link.NominalLayout.Enum {
         id: zero_lid
@@ -1066,7 +1064,7 @@ test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cel
             let main_id = cdl_find_id(mut o1, "main")?
             let root = member_product(main_id, .Link)
             let req = cdl_lazy_image_req(main_id, .Link)
-            let cs1 = QuerySession.check(move o1, req.clone())?
+            let cs1 = QuerySession.check(move o1, req)?
             let _ = cs1.closed(root)?
             let ready1 = cs1.selected_link(root)?
             let mpath = cdl_list_prefix("/cache/close-cache", "m-")[0]
@@ -1076,7 +1074,7 @@ test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cel
             m_max.total_units = std.u64.MAX
             assert close_write_manifest_atomic(mpath, m_max)
             let saw = false
-            assert !cdl_try_delta(mut cs1, root, ready1.clone(), false, mut saw) && saw
+            assert !cdl_try_delta(mut cs1, root, ready1, false, mut saw) && saw
 
             std.sys.Fs.write_atomic(mpath, orig_bytes.view_of())?
             let mkey = cdl_manifest_key("/cache", mpath)
@@ -1087,7 +1085,7 @@ test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cel
             assert cdl_write_units_meta("/cache", mkey, mut m_dk, dk_units.view_of())
             assert close_write_manifest_atomic(mpath, m_dk)
             saw = false
-            assert !cdl_try_delta(mut cs1, root, ready1.clone(), false, mut saw) && saw
+            assert !cdl_try_delta(mut cs1, root, ready1, false, mut saw) && saw
 
             std.sys.Fs.write_atomic(mpath, orig_bytes.view_of())?
             let m_di = close_read_manifest(mpath) ?? fail NotFound {}
@@ -1096,7 +1094,7 @@ test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cel
             assert cdl_write_units_meta("/cache", mkey, mut m_di, di_units.view_of())
             assert close_write_manifest_atomic(mpath, m_di)
             saw = false
-            assert !cdl_try_delta(mut cs1, root, ready1.clone(), false, mut saw) && saw
+            assert !cdl_try_delta(mut cs1, root, ready1, false, mut saw) && saw
 
             // Reject a metadata chunk whose entry carries a mismatched bucket tag, an inflated
             // bucket count (even when `total_units` agrees), and a non-zero empty-bucket digest.
@@ -1137,7 +1135,7 @@ test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cel
             }
             assert close_write_manifest_atomic(mpath, m_oe)
             saw = false
-            assert !cdl_try_delta(mut cs1, root, ready1.clone(), false, mut saw) && saw
+            assert !cdl_try_delta(mut cs1, root, ready1, false, mut saw) && saw
 
             // Reject stale v1 manifests, then edit `helper` to require an unbound runtime hook (`Str`).
             std.sys.Fs.write_atomic(mpath, orig_bytes.view_of())?
@@ -1152,7 +1150,7 @@ test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cel
             cs1.close()
 
             let src2 = "pub fn main() -> u64 { helper() }\nfn helper() -> u64 { let s: str = \"hi\"; if s.len == 2u64 { 2u64 } else { 3u64 } }\n"
-            let cs2 = real_check(src2, req.clone())?
+            let cs2 = real_check(src2, req)?
             defer cs2.close()
             assert cs2.is_clean()
             let ready2 = cs2.selected_link(root)?
@@ -1637,14 +1635,40 @@ test "close delta: direct frame encode round-trip and parallel snapshot parity" 
     let comp_in: Vec<u8> = Vec.with_capacity(8192u64)
     for i in 0..8192u64 { comp_in.push((i % 13u64).to_u8()) }
     let .Some((cf, cd)) = close_frame_encode_with(.Tail, comp_in.view_of(), mut scratch) else { fail NotFound {} }
-    let comp_body = std.compress.zstd.compress(comp_in.view_of())
+    let ref_scratch = std.compress.zstd.CompressScratch.new()
+    let comp_body: Vec<u8> = []
+    let comp_options = std.compress.zstd.EncodeOptions {
+        window_log: std.compress.zstd.ONESHOT_WINDOW_LOG,
+        checksum: false,
+        content_size: .Some(comp_in.len()),
+    }
+    let _ = std.compress.zstd.compress_with_scratch_options_into(
+        comp_in.view_of(), comp_options, mut ref_scratch, mut comp_body,
+    )
+    let comp_hdr = std.compress.zstd.inspect_frame_header(comp_body.view_of())?
+    assert !comp_hdr.has_checksum && comp_hdr.content_size == .Some(comp_in.len())
     let (cf_want, cd_want) = cdl_ref_frame(.Tail, 1u8, comp_in.len(), comp_body.view_of())
     assert cf[0] == 1u8 && comp_body.len() < comp_in.len() && cf == cf_want && cd == cd_want
     assert cf.cap() <= 4096u64 || cf.cap() <= cf.len() * 2u64
     assert (close_frame_decode(.Tail, cf.view_of(), .Some(cd)) ?? fail NotFound {}) == comp_in
+    // Legacy checksummed zstd frames wrapped with a valid BLAKE3 trailer still decode cleanly.
+    let ck_body = std.compress.zstd.compress(comp_in.view_of())
+    let (ck_f, ck_d) = cdl_ref_frame(.Tail, 1u8, comp_in.len(), ck_body.view_of())
+    assert (close_frame_decode(.Tail, ck_f.view_of(), .Some(ck_d)) ?? fail NotFound {}) == comp_in
+    // Query-pack `compress_bytes` and `frame_into` also omit the inner XXH64 checksum.
+    let pack_body = compress_bytes(comp_in.view_of(), mut ref_scratch)
+    assert pack_body == comp_body
 
     let incomp = cdl_prng_bytes(2048u64)
-    assert std.compress.zstd.compress(incomp.view_of()).len() >= incomp.len()
+    let incomp_body: Vec<u8> = []
+    let incomp_options = std.compress.zstd.EncodeOptions {
+        window_log: std.compress.zstd.ONESHOT_WINDOW_LOG,
+        checksum: false,
+        content_size: .Some(incomp.len()),
+    }
+    assert std.compress.zstd.compress_with_scratch_options_into(
+        incomp.view_of(), incomp_options, mut ref_scratch, mut incomp_body,
+    ) >= incomp.len()
     let .Some((uc_f, uc_d)) = close_frame_encode_with(.Manifest, incomp.view_of(), mut scratch) else { fail NotFound {} }
     let (uc_want, ucd_want) = cdl_ref_frame(.Manifest, 0u8, incomp.len(), incomp.view_of())
     assert uc_f[0] == 0u8 && uc_f == uc_want && uc_d == ucd_want
@@ -2653,13 +2677,11 @@ test "close delta: split dep frames skip on exact_seal, fail closed on non-same-
             let n_raw_sum = 0u64
             let n_plain_sum = 0u64
             let n_max_one = 0u64
-            let n_units = 0u64
             let n_live = 0u64
             for b in 0..CLOSE_BUCKETS {
                 let bref = m0.buckets[b]
                 if bref.count == 0u32 { continue }
                 n_live += 1u64
-                n_units += bref.count.to_u64()
                 let raw = std.sys.Fs.read(close_meta_path("/cache", mkey, b, bref.meta_digest))?
                 let plen = close_frame_plain_len(raw.view_of()) ?? fail NotFound {}
                 n_raw_sum += raw.len()
@@ -2669,8 +2691,10 @@ test "close delta: split dep frames skip on exact_seal, fail closed on non-same-
             assert n_live >= 2u64
             let n_need = std.num.max<u64>(n_raw_sum, n_plain_sum)
             assert n_need - 1u64 >= n_max_one
-            assert close_read_unit_metas("/cache", mkey, m0.buckets.view_of(), n_units, n_need - 1u64) is .None
-            assert close_read_unit_metas("/cache", mkey, m0.buckets.view_of(), n_units, n_need) is .Some(_)
+            let all = std.u64.MAX
+            let bs = m0.buckets.view_of()
+            assert close_read_unit_metas("/cache", mkey, bs, all, n_need - 1u64) is .None
+            assert close_read_unit_metas("/cache", mkey, bs, all, n_need) is .Some(_)
 
             // Seal-only re-stamp (non-same-base, zero dirty units/contracts) writes only `m-`.
             let m_stale = m0.clone()
