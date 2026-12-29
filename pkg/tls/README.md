@@ -26,7 +26,9 @@ fail `BadSignature` rather than trapping, and in a server handshake fail `Rule.I
 `ServerIdentity.from_pem` loads a leaf-first chain (up to 8 certificates) and an unencrypted
 key: PKCS#8 (Ed25519, P-256/P-384, two-prime RSA), SEC1 (P-256/P-384), or PKCS#1 (two-prime RSA); encrypted keys are rejected. It
 checks links, CA/usage constraints, RSA CRT relations and key correspondence. `ServerKey` is a public type with private fields wrapped behind linear `WipeGuard` (cleared via `wipe`). RSA private material binds to the leaf's RSAE or PSS form; explicit id-RSASSA-PSS parameters pin the permitted signing hash.
-The client checks chain, trust store, time and SAN DNS/IP; common names never establish identity.
+The client checks the serverAuth path and matches DNS/IP SANs by default; nonempty
+`ClientConfig.expected_uri_sans` instead requires an exact, nonempty URI SAN match before
+client authentication, without changing DNS SNI. Common names never establish identity.
 
 `Cert.sans(der)` returns supported names in certificate order as `Cert.San` values: `Dns(str)`,
 `Uri(str)`, `Ip(std.sys.IpAddr)` or `Email(str)`. It skips other valid name forms and returns an
@@ -36,6 +38,8 @@ empty vector when the SAN extension is absent. Extraction does not verify identi
 the exact ASCII bytes of an absolute URI with a nonempty scheme-specific part. Invalid URIs and
 URIs longer than 65536 bytes fail with `CertWriteError.BadUri`. An issuer with extended key usage
 must permit clientAuth for this leaf or serverAuth for `cert_leaf_p256`.
+`cert_workload_leaf_p256` issues a server, client or dual-purpose leaf with a critical
+SAN containing a URI and optional DNS, IPv4 and IPv6 names.
 
 `ClientIdentity.from_pem` loads a leaf-first clientAuth chain and key. A server requests an
 optional or required client certificate with `ClientAuth`; `TlsServer.handshake_at` supplies the

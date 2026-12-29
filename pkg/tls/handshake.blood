@@ -820,10 +820,10 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
 priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
-    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity } = cfg
+    let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, expected_uri_sans } = cfg
     ClientHandshakeConfig {
         server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, groups,
-        client_identity,
+        client_identity, expected_uri_sans,
     }
 }
 
@@ -835,6 +835,7 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
         sig_schemes: cfg.sig_schemes.clone(),
         groups: cfg.groups.clone(),
         client_identity: match cfg.client_identity { .Some(identity) => .Some(identity.share()), .None => .None },
+        expected_uri_sans: cfg.expected_uri_sans.clone(),
     }
 }
 
@@ -852,13 +853,14 @@ priv fn hs_with_config(move cfg: ClientHandshakeConfig, seed: [u8; 32], now: std
 
 /// Releases a configuration without starting a handshake, including its client identity.
 pub fn ClientConfig.wipe(move config: ClientConfig) {
-    let ClientConfig { client_identity, .. } = config
+    let ClientConfig { client_identity, expected_uri_sans: _, .. } = config
     if move client_identity is .Some(identity) { identity.wipe() }
 }
 
 /// Builds a reusable client around an existing shared trust store and one origin's connection
 /// settings. The client consumes this handle as its own reference; other handles stay valid.
 /// `groups` has the same offer order and default as `ClientConfig.groups`.
+/// `expected_uri_sans` selects exact URI matching as in `ClientConfig.expected_uri_sans`.
 pub fn Client.from_shared(
     move server_name: ServerName,
     move roots: std.sync.Shared<TrustStore>,
@@ -866,8 +868,11 @@ pub fn Client.from_shared(
     move sig_schemes: Vec<SigScheme>,
     move groups: Vec<Group> = [],
     move client_identity: Option<ClientIdentity> = .None,
+    move expected_uri_sans: Vec<str> = [],
 ) -> Client {
-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, groups, client_identity } }
+    Client { cfg: ClientHandshakeConfig {
+        server_name, roots, alpn, sig_schemes, groups, client_identity, expected_uri_sans,
+    } }
 }
 
 /// Takes ownership of a reusable client configuration without cloning its trust store.

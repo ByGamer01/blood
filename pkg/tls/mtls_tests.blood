@@ -189,16 +189,42 @@ priv struct MtlsReady {
     s2c: std.bytes.Bytes
 }
 
-priv fn mtls_start(move cfg: ClientConfig, move listener: TlsServer, now: std.time.Timestamp) -> MtlsWaiting fails { Error } {
+@derive(Copy)
+priv enum MtlsEntry { Direct, Config, Shared }
+
+priv fn mtls_handshake(move cfg: ClientConfig, now: std.time.Timestamp, entry: MtlsEntry) -> TlsHandshake {
+    let client = match entry {
+        .Direct => return TlsHandshake.client(move cfg, [0x11; 32], now)
+        .Config => Client.from_config(move cfg)
+        .Shared => {
+            let ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, expected_uri_sans } = cfg
+            Client.from_shared(
+                move server_name, std.sync.Shared.new<TrustStore>(move roots), move alpn,
+                move sig_schemes, move groups, move client_identity, move expected_uri_sans,
+            )
+        }
+    }
+    defer client.close()
+    client.handshake([0x11; 32], now)
+}
+
+priv fn mtls_start(move cfg: ClientConfig, move listener: TlsServer, now: std.time.Timestamp, entry: MtlsEntry = .Direct) -> MtlsWaiting fails { Error } {
     defer listener.close()
     let c2s = std.bytes.Bytes.new()
     let s2c = std.bytes.Bytes.new()
-    let client = match TlsHandshake.client(move cfg, [0x11; 32], now).step(mut s2c, mut c2s)? {
+    let sni: Option<str> = match cfg.server_name {
+        .Dns { name } => .Some(name.clone())
+        .Ip4 | .Ip6 => .None
+    }
+    let client = match mtls_handshake(move cfg, now, entry).step(mut s2c, mut c2s)? {
         .NeedMore { hs } => hs
         .Established { session, .. } => {
             session.abort()
             fail Error.Protocol { rule: .UnexpectedMessage, at: .ClientHello }
         }
+    }
+    if sni is .Some(host) {
+        assert std.bytes.find(c2s.view_of(), 0, c2s.len(), host) < c2s.len()
     }
     let server = listener.handshake_at([0x22; 32], now)
     let first: Result<ServerProgress, Error> = try { .Ok(server.step(mut c2s, mut s2c)?) } catch { error => .Err(error) }
@@ -303,8 +329,8 @@ priv fn mtls_server_reject(move ready: MtlsReady) -> Error {
     }
 }
 
-priv fn mtls_exchange(move cfg: ClientConfig, move listener: TlsServer, mode: MtlsFlight, now: std.time.Timestamp) -> (ServerPeer, PeerInfo, Vec<u8>) fails { Error } {
-    let ready = mtls_finish_client(mtls_start(move cfg, move listener, now)?)?
+priv fn mtls_exchange(move cfg: ClientConfig, move listener: TlsServer, mode: MtlsFlight, now: std.time.Timestamp, entry: MtlsEntry = .Direct) -> (ServerPeer, PeerInfo, Vec<u8>) fails { Error } {
+    let ready = mtls_finish_client(mtls_start(move cfg, move listener, now, entry)?)?
     let MtlsReady { session, peer, server, c2s, s2c } = ready
     defer session.abort()
     if !(mode is .Separate) {
@@ -357,8 +383,8 @@ priv struct MtlsClientFailure {
     alert: u8
 }
 
-priv fn mtls_client_failure(move cfg: ClientConfig, move listener: TlsServer, now: std.time.Timestamp) -> MtlsClientFailure fails { Error } {
-    let waiting = mtls_start(move cfg, move listener, now)?
+priv fn mtls_client_failure(move cfg: ClientConfig, move listener: TlsServer, now: std.time.Timestamp, entry: MtlsEntry = .Direct) -> MtlsClientFailure fails { Error } {
+    let waiting = mtls_start(move cfg, move listener, now, entry)?
     let MtlsWaiting { client, server, c2s, s2c } = waiting
     let outcome: Result<Progress, Error> = try { .Ok(client.step(mut s2c, mut c2s)?) } catch { error => .Err(error) }
     let error = match outcome {
@@ -407,6 +433,72 @@ test "TLS 1.3 mTLS authenticates a generated SPIFFE client leaf" {
     assert server_peer.alpn == .Some(MTLS_ALPN)
     assert client_peer.alpn == .Some(MTLS_ALPN)
     assert client_peer.suite == server_peer.suite
+}
+
+priv const WORKLOAD_CLIENT: str = "spiffe://example.internal/ns/app/sa/client"
+
+priv fn mtls_workloads(move expected: Vec<str>, usage: LeafUsage = .ServerAndClient) -> (ClientConfig, TlsServer) fails { CertWriteError, CertRejected, ServerConfigError } {
+    let ca = cert_ca_p256(CertAuthority {
+        common_name: "Workload root", key: MTLS_CA_KEY, serial: mtls_serial(1), validity: MTLS_VALIDITY,
+    })?
+    let server = cert_workload_leaf_p256(WORKLOAD_URI, [], usage, MTLS_VALIDITY, ca.view_of(), MTLS_CA_KEY, MTLS_SERVER_KEY, mtls_serial(2))?
+    let client = cert_workload_leaf_p256(WORKLOAD_CLIENT, [], .ServerAndClient, MTLS_VALIDITY, ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(3))?
+    let roots = mtls_roots(ca.view_of())?
+    let auth = ClientAuth.Required { roots: mtls_roots(ca.view_of())? }
+    let server_key = p256_pkcs8_pem(MTLS_SERVER_KEY)?
+    defer std.crypto.Wipe.wipe_in_place(mut server_key)
+    let client_key = p256_pkcs8_pem(MTLS_CLIENT_KEY)?
+    defer std.crypto.Wipe.wipe_in_place(mut client_key)
+    let identity = if usage == .Client {
+        // Local server configuration rejects this EKU. Exercise the remote check as well.
+        let chain: Vec<Vec<u8>> = [server.clone(), ca.clone()]
+        assert (try cfg_validate_chain(chain)) is .Err(.BadChain { fault: .ExtendedKeyUsage, depth: 0 })
+        ServerIdentity { chain, key: ServerKey.from_pem(server_key.view_of())? }
+    } else {
+        ServerIdentity.from_pem(mtls_chain(server.view_of(), ca.view_of()).view_of(), server_key.view_of(), [])?
+    }
+    let config = ServerConfig { identities: [identity], fallback: .Some(0), client_auth: .Some(auth) }
+    let listener = if usage == .Client {
+        TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(srv_share_config(move config)) }
+    } else {
+        TlsServer.from_config(move config)?
+    }
+    errdefer listener.close()
+    let identity = ClientIdentity.from_pem(mtls_chain(client.view_of(), ca.view_of()).view_of(), client_key.view_of())?
+    let cfg = ClientConfig {
+        server_name: .Dns { name: "svc.example.internal" }, roots, expected_uri_sans: expected,
+        client_identity: .Some(identity),
+    }
+    (cfg, listener)
+}
+
+test "TLS 1.3 mTLS authenticates URI-only workloads with DNS SNI and a fallback identity" {
+    for entry in [MtlsEntry.Direct, .Config, .Shared] {
+        let (cfg, listener) = mtls_workloads([WORKLOAD_URI])?
+        let (peer, _, _) = mtls_exchange(move cfg, move listener, .Separate, MTLS_NOW, entry)?
+        let .Some(der) = peer.peer_cert_der() else { assert false }
+        assert Cert.parse(der)?.sans(der)? == [Cert.San.Uri(WORKLOAD_CLIENT)]
+    }
+}
+
+test "TLS 1.3 rejects a wrong workload URI or purpose before sending the client flight" {
+    for entry in [MtlsEntry.Direct, .Config, .Shared] {
+        let cases: Vec<(Vec<str>, LeafUsage, CertError)> = [
+            ([], .ServerAndClient, .NameMismatch),
+            ([WORKLOAD_CLIENT], .ServerAndClient, .NameMismatch),
+            (["spiffe://Example.internal/ns/app/sa/svc"], .ServerAndClient, .NameMismatch),
+            ([""], .ServerAndClient, .NameMismatch),
+            ([WORKLOAD_URI], .Client, .ExtendedKeyUsage),
+        ]
+        for (expected, usage, fault) in move cases {
+            let (cfg, listener) = mtls_workloads(move expected, usage)?
+            let failure = mtls_client_failure(move cfg, move listener, MTLS_NOW, entry)?
+            assert failure.error == .Cert { fault, depth: 0 }
+            // The helper decrypts the record after CCS. There is only room for that alert.
+            assert failure.alert == Alert.BadCertificate.code()
+            assert failure.output.len() == DUMMY_CCS.len() + 2 + RECORD_OVERHEAD
+        }
+    }
 }
 
 test "TLS 1.3 mTLS accepts coalesced Certificate CertificateVerify and Finished" {

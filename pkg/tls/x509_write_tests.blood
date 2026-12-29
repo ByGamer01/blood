@@ -37,6 +37,7 @@ priv struct XwtCaMods {
     priv empty_subject: bool = false
     priv signing_usage: bool = true
     priv eku: Option<X509Purpose> = .None
+    priv permitted_tag: Option<u8> = .None
     priv padding: u64 = 0
 }
 
@@ -67,6 +68,17 @@ priv fn xwt_custom_ca(mods: XwtCaMods) -> Vec<u8> fails { CertWriteError } {
             .ServerAuth => out.push_bytes(XW_EKU_SRV)
             .ClientAuth => out.push_bytes(XW_EKU_CLI)
         }
+    }
+    if mods.permitted_tag is .Some(tag) {
+        let ext = xw_push_ext_header(mut out, [0x55, 0x1d, 0x1e], true)
+        let seq = xw_open(mut out, DER_SEQUENCE)
+        let permitted = xw_open(mut out, X509_PERMITTED)
+        let subtree = xw_open(mut out, DER_SEQUENCE)
+        xw_push(mut out, tag, "example.internal")
+        xw_close(mut out, subtree)
+        xw_close(mut out, permitted)
+        xw_close(mut out, seq)
+        xw_push_ext_close(mut out, ext)
     }
     if mods.padding > 0 {
         let padding = Vec.filled(mods.padding, 0u8)
@@ -178,6 +190,115 @@ test "client issuance rejects invalid URI SANs and enforces the byte limit" {
     assert cert.sans(der.view_of())? == [Cert.San.Uri(uri.clone())]
     uri.push("a")
     assert (try client_leaf(root.view_of(), uri)) is .Err(.BadUri)
+}
+
+priv const WORKLOAD_URI: str = "spiffe://example.internal/ns/app/sa/svc"
+
+priv fn workload_leaf(root: [u8], hosts: [str], usage: LeafUsage, uri: str = WORKLOAD_URI) -> Vec<u8> fails { CertWriteError } {
+    cert_workload_leaf_p256(uri, hosts, usage, XWT_VALIDITY, root, XWT_CA_KEY, XWT_LEAF_KEY, XWT_LEAF_SERIAL)?
+}
+
+test "workload SANs preserve URI bytes and host order independently of TLS usage" {
+    let root = xwt_root()?
+    let roots = TrustStore.new()
+    roots.insert_der(root.view_of())?
+    let hosts: Vec<str> = ["Svc.Example.Internal.", "192.0.2.44", "[2001:db8::1]"]
+    let names: Vec<Cert.San> = [
+        .Uri(WORKLOAD_URI), .Dns("svc.example.internal"),
+        .Ip(std.sys.IpAddr.parse("192.0.2.44")?), .Ip(std.sys.IpAddr.parse("2001:db8::1")?),
+    ]
+    for usage in [LeafUsage.Server, .Client, .ServerAndClient] {
+        for count in [0u64, hosts.len()] {
+            let leaf = workload_leaf(root.view_of(), hosts.view_of()[0..count], usage)?
+            let src = leaf.view_of()
+            let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: src.len().to_u32() }]
+            let cert = Cert.parse(src)?
+            assert span_bytes(src, cert.subject).eq(XW_EMPTY_SEQ)
+            assert cert.sans(src)? == names.slice(0, count + 1)
+            let .Some(eku) = cert.eku else { assert false }
+            assert eku.server_auth == (usage != .Client)
+            assert eku.client_auth == (usage != .Server)
+            let client = try verify_client_chain(roots, src, spans, XWT_NOW)
+            if usage == .Server {
+                assert client is .Err(CertRejected { fault: .ExtendedKeyUsage, depth: 0 })
+            } else {
+                assert client is .Ok(_)
+            }
+            let expected: Vec<str> = ["", "spiffe://example.internal/ns/app/sa/other", WORKLOAD_URI]
+            let server = try verify_server_chain_uri(roots, src, spans, expected.view_of(), XWT_NOW)
+            if usage == .Client {
+                assert server is .Err(CertRejected { fault: .ExtendedKeyUsage, depth: 0 })
+            } else {
+                assert server is .Ok(_)
+            }
+            for host in hosts {
+                let name = ServerName.parse(host)?
+                let by_host = try verify_server_chain(roots, src, spans, name, XWT_NOW)
+                if usage == .Client {
+                    assert by_host is .Err(CertRejected { fault: .ExtendedKeyUsage, depth: 0 })
+                } else if count == 0 {
+                    assert by_host is .Err(CertRejected { fault: .NameMismatch, depth: 0 })
+                } else {
+                    assert by_host is .Ok(_)
+                }
+            }
+        }
+    }
+}
+
+test "server URI verification never falls back to DNS or skips path validation" {
+    let root = xwt_root()?
+    let roots = TrustStore.new()
+    roots.insert_der(root.view_of())?
+    let uri = "spiffe://example.internal/ns/app/sa/%73vc"
+    let leaf = workload_leaf(root.view_of(), ["svc.example.internal"], .Server, uri)?
+    let src = leaf.view_of()
+    let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: src.len().to_u32() }]
+    let empty = try verify_server_chain_uri(roots, src, spans, [], XWT_NOW)
+    assert empty is .Err(CertRejected { fault: .NameMismatch, depth: 0 })
+    let wrong = try verify_server_chain_uri(roots, src, spans, ["", WORKLOAD_URI, "svc.example.internal"], XWT_NOW)
+    assert wrong is .Err(CertRejected { fault: .NameMismatch, depth: 0 })
+    let exact: Vec<str> = [uri.clone()]
+    assert verify_server_chain_uri(roots, src, spans, exact.view_of(), XWT_NOW)?.chain_len == 1
+    let early = try verify_server_chain_uri(roots, src, spans, exact.view_of(), std.time.Timestamp { ns: 0 })
+    assert early is .Err(CertRejected { fault: .NotYetValid, depth: 0 })
+    let unknown = try verify_server_chain_uri(TrustStore.new(), src, spans, exact.view_of(), XWT_NOW)
+    assert unknown is .Err(CertRejected { fault: .UnknownIssuer, depth: 0 })
+    roots.insert_denied_der(src)
+    let denied = try verify_server_chain_uri(roots, src, spans, exact.view_of(), XWT_NOW)
+    assert denied is .Err(CertRejected { fault: .UnknownIssuer, depth: 0 })
+}
+
+test "URI verification respects DNS subtrees and fails closed on URI constraints" {
+    for tag in [X509_NAME_DNS, X509_NAME_URI] {
+        let root = xwt_custom_ca(XwtCaMods { permitted_tag: .Some(tag) })?
+        let roots = TrustStore.new()
+        roots.insert_der(root.view_of())?
+        let leaf = workload_leaf(root.view_of(), [], .Server)?
+        let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+        let result = try verify_server_chain_uri(roots, leaf.view_of(), spans, [WORKLOAD_URI], XWT_NOW)
+        if tag == X509_NAME_URI {
+            assert result is .Err(CertRejected { fault: .NameConstraints, depth: 0 })
+        } else {
+            assert result is .Ok(_)
+        }
+    }
+}
+
+test "workload issuance checks both issuer purposes and bounds encoded names" {
+    for purpose in [X509Purpose.ServerAuth, .ClientAuth] {
+        let root = xwt_custom_ca(XwtCaMods { eku: .Some(purpose) })?
+        let denied = try workload_leaf(root.view_of(), [], .ServerAndClient)
+        assert denied is .Err(.BadCa { fault: .ExtendedKeyUsage })
+    }
+    let root = xwt_root()?
+    assert (try workload_leaf(root.view_of(), [], .Server, "urn:a%2")) is .Err(.BadUri)
+    assert (try workload_leaf(root.view_of(), ["example.internal", "*.internal"], .Client)) is .Err(.BadHost)
+    // A four-byte URI header and three-byte DNS entry exactly fill the budget.
+    let uri = "urn:"
+    uri.push(std.text.repeat("a", HANDSHAKE_MAX_LEN - 11))
+    assert (try workload_leaf(root.view_of(), ["a"], .Server, uri)) is .Ok(_)
+    assert (try workload_leaf(root.view_of(), ["ab"], .Server, uri)) is .Err(.LongName)
 }
 
 test "issued IP leaves verify normalized literals and refuse wrong addresses" {

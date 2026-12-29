@@ -551,6 +551,7 @@ pub fn RecordKind.from_code(code: u8) -> Option<RecordKind> {
 }
 
 /// Who the client means to reach (RFC 9525 §3). Built by `ServerName.parse` (x509.blood).
+/// With URI SAN verification, this name is used only for SNI, not certificate matching.
 @derive(Eq, Show)
 pub enum ServerName {
     /// A DNS name in lowercase ASCII (A-labels), no trailing dot: sent as SNI (RFC 6066 §3) and
@@ -1099,6 +1100,11 @@ pub struct ClientConfig {
     pub groups: Vec<Group> = []
     /// Certificate and signing key offered when a server requests client authentication.
     pub client_identity: Option<ClientIdentity> = .None
+    /// Empty requires a DNS/IP SAN matching `server_name`. Otherwise the server leaf must
+    /// have a URI SAN byte-for-byte equal to a nonempty entry instead. DNS SNI still uses
+    /// `server_name`. Full serverAuth path validation and this match precede the client's
+    /// Certificate, CertificateVerify and Finished messages.
+    pub expected_uri_sans: Vec<str> = []
 }
 
 /// Each handshake shares the roots and any client signing key, and owns its other settings.
@@ -1109,6 +1115,7 @@ priv struct ClientHandshakeConfig {
     priv sig_schemes: Vec<SigScheme>
     priv groups: Vec<Group> = []
     priv client_identity: Option<ClientIdentity> = .None
+    priv expected_uri_sans: Vec<str> = []
 }
 
 /// A reusable client configuration. Each handshake shares its trust store instead of copying
