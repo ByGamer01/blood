@@ -2139,6 +2139,103 @@ test "try_box_new_shared_with_key uses a precomputed key, rejects stale and mism
     assert freed == 7u64 && hot_debug_slot_state(lin) == 0u64;
 }
 
+priv fn hot_free_tagged_u64(raw: u64, tag: (u64, u64)) -> u64 {
+    let align = std.mem.align_of<u64>()
+    let size = std.mem.size_of<u64>()
+    let off = hot_off_for(align)
+    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, tag)
+    assert ptr != 0u64
+    let val = std.rt.cell_load_at<u64>(ptr + off)
+    box_free_empty(raw, ptr, off)
+    val
+}
+
+/// Bitmask of keyed entry points that did not reject `key` (1: new_shared, 2: ticket, 4: lease).
+priv fn hot_key_accept_mask(key: BoxKey<u64>, h: u64, tag: (u64, u64)) -> u64 {
+    let mask = 0u64
+    match try_box_new_shared_with_key<u64>(55u64, key) {
+        .Ok(created) => {
+            let _ = hot_free_tagged_u64(created, tag)
+            mask = mask | 1u64
+        }
+        .Err(back) => assert back == 55u64,
+    }
+    match try_box_ticket<u64>(h, key) {
+        .Invalid => (),
+        .Busy => mask = mask | 2u64,
+        .Claimed(t) => {
+            let (l, v) = box_open(move t)
+            box_restore(move l, v)
+            mask = mask | 2u64
+        }
+    }
+    match try_box_lease<u64>(h, key) {
+        .Invalid => (),
+        .Busy => mask = mask | 4u64,
+        .Claimed((l, v)) => {
+            box_restore(move l, v)
+            mask = mask | 4u64
+        }
+    }
+    mask
+}
+
+test "keyed hot box entry points reject retained prior-domain and prior-ABI BoxKey values" {
+    assert std.mem.size_of<BoxKey<u64>>() == 48u64
+    let id_lo = hot_type_id_lo<u64>()
+    let id_hi = hot_type_id_hi<u64>()
+    let abi_lo = hot_state_abi_lo<u64>()
+    let abi_hi = hot_state_abi_hi<u64>()
+
+    let v1_cv = std.hash.derive_key_cv_short("blood.hot_box_tag.v1")
+    let v1_tag = std.hash.blake3_tag(v1_cv, id_lo, id_hi, abi_lo, abi_hi)
+    let v1_mask_lo = v1_cv[0].to_u64() | (v1_cv[1].to_u64() << 32u64)
+    let v1_mask_hi = v1_cv[2].to_u64() | (v1_cv[3].to_u64() << 32u64)
+    // Unmasked v1 BoxKey (same compiler/state_abi, e.g. retained across a std-only update).
+    let v1_unmasked = BoxKey<u64> {
+        tag_lo: v1_tag.0, tag_hi: v1_tag.1, id_lo, id_hi, abi_lo, abi_hi,
+    }
+    // Masked prior-domain BoxKey (covers future BOX_DOMAIN bumps on the same compiler).
+    let v1_masked = BoxKey<u64> {
+        tag_lo: v1_tag.0, tag_hi: v1_tag.1, id_lo, id_hi,
+        abi_lo: abi_lo ^ v1_mask_lo, abi_hi: abi_hi ^ v1_mask_hi,
+    }
+    // Prior structural ABI BoxKey (covers blood.hot_state_abi bumps with matching cached tag).
+    let prior_tag = hot_box_tag_from(id_lo, id_hi, abi_lo ^ 1u64, abi_hi)
+    let prior_abi = BoxKey<u64> {
+        tag_lo: prior_tag.0, tag_hi: prior_tag.1, id_lo, id_hi,
+        abi_lo: LEASE_KEY.abi_lo ^ 1u64, abi_hi: LEASE_KEY.abi_hi,
+    }
+
+    let .Ok(v1_h) = box_alloc_and_publish_tag<u64>(71u64, true, v1_tag) else {
+        assert false; return
+    }
+    let .Ok(prior_h) = box_alloc_and_publish_tag<u64>(72u64, true, prior_tag) else {
+        assert false; return
+    }
+    let cur_h = box_new_shared<u64>(73u64)
+
+    assert hot_key_accept_mask(v1_unmasked, v1_h, v1_tag) == 0u64
+    assert hot_key_accept_mask(v1_unmasked, cur_h, v1_tag) == 0u64
+    assert hot_key_accept_mask(v1_masked, v1_h, v1_tag) == 0u64
+    assert hot_key_accept_mask(v1_masked, cur_h, v1_tag) == 0u64
+    assert hot_key_accept_mask(prior_abi, prior_h, prior_tag) == 0u64
+    assert hot_key_accept_mask(prior_abi, cur_h, prior_tag) == 0u64
+
+    // Current keys also differ from unmasked ABI words so older v1 images reject them too.
+    assert LEASE_KEY.abi_lo != abi_lo && LEASE_KEY.abi_hi != abi_hi
+    let cur_mask_lo = BOX_KEY_0.to_u64() | (BOX_KEY_1.to_u64() << 32u64)
+    let cur_mask_hi = BOX_KEY_2.to_u64() | (BOX_KEY_3.to_u64() << 32u64)
+    assert LEASE_KEY.abi_lo == (abi_lo ^ cur_mask_lo)
+    assert LEASE_KEY.abi_hi == (abi_hi ^ cur_mask_hi)
+    let rt_key = box_key<u64>()
+    assert rt_key.abi_lo == LEASE_KEY.abi_lo && rt_key.abi_hi == LEASE_KEY.abi_hi
+
+    assert hot_free_tagged_u64(v1_h, v1_tag) == 71u64
+    assert hot_free_tagged_u64(prior_h, prior_tag) == 72u64
+    assert box_into_inner<u64>(cur_h) == 73u64
+}
+
 test "hot_slot_lease_idle and hot_slot_lease_status preserve invalid, busy, and taken semantics" {
     let align = std.mem.align_of<u64>()
     let size = std.mem.size_of<u64>()

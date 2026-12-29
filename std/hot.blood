@@ -120,6 +120,11 @@ priv const BOX_KEY_4: u32 = BOX_DOMAIN[4]
 priv const BOX_KEY_5: u32 = BOX_DOMAIN[5]
 priv const BOX_KEY_6: u32 = BOX_DOMAIN[6]
 priv const BOX_KEY_7: u32 = BOX_DOMAIN[7]
+/// 128-bit `BOX_DOMAIN` mask XORed into `BoxKey.abi_{lo,hi}` so a retained key from an older
+/// `BOX_DOMAIN` (including unmasked v1 keys built with the same compiler) fails `box_key_matches`
+/// without changing `BoxKey`'s 48-byte layout or adding hot-path instructions.
+priv const BOX_KEY_MASK_LO: u64 = BOX_KEY_0.to_u64() | (BOX_KEY_1.to_u64() << 32u64)
+priv const BOX_KEY_MASK_HI: u64 = BOX_KEY_2.to_u64() | (BOX_KEY_3.to_u64() << 32u64)
 
 @inline
 priv fn hot_box_tag_from(id_lo: u64, id_hi: u64, abi_lo: u64, abi_hi: u64) -> (u64, u64) {
@@ -220,7 +225,7 @@ pub fn try_box_new_shared<T: std.Portable + std.Storable + ?Discard>(move value:
 
 /// Non-trapping [[box_new_shared]] for a caller holding a precomputed [[BoxKey]]: uses the key's
 /// cached 128-bit box tag instead of recomputing BLAKE3 on every allocation, after checking the
-/// key's nominal type id and structural ABI still match `T` in this image (exactly as
+/// key's nominal type id, structural ABI, and box-tag domain still match `T` in this image (as
 /// [[try_box_ticket]] does). A stale key from a prior reload, a full slot table, or a refused cell
 /// allocation answers `.Err` with the unconsumed value instead of trapping.
 @inline @overflow(trap)
@@ -332,6 +337,7 @@ pub struct BoxKey<T> {
     priv tag_hi: u64,
     priv id_lo: u64,
     priv id_hi: u64,
+    // Stored XORed with BOX_KEY_MASK_{LO,HI} to bind the cached tag to BOX_DOMAIN.
     priv abi_lo: u64,
     priv abi_hi: u64,
 }
@@ -342,17 +348,25 @@ pub fn box_key<T: std.Storable + ?Discard>() -> BoxKey<T> {
     let abi_lo = hot_state_abi_lo<T>()
     let abi_hi = hot_state_abi_hi<T>()
     let (tag_lo, tag_hi) = hot_box_tag_from(id_lo, id_hi, abi_lo, abi_hi)
-    BoxKey<T> { tag_lo, tag_hi, id_lo, id_hi, abi_lo, abi_hi }
+    BoxKey<T> {
+        tag_lo,
+        tag_hi,
+        id_lo,
+        id_hi,
+        abi_lo: abi_lo ^ BOX_KEY_MASK_LO,
+        abi_hi: abi_hi ^ BOX_KEY_MASK_HI,
+    }
 }
 
 /// A key can survive reload inside a phantom-carrying struct (whose structural ABI does not hash
-/// `T`), so verify both nominal type id and structural ABI before trusting its cached tag.
+/// `T`) or come from a same-compiler image with a different `BOX_DOMAIN`, so verify nominal type
+/// id, structural ABI, and the `BOX_DOMAIN` mask before trusting its cached tag.
 @inline @overflow(wrap)
 priv fn box_key_matches<T: ?Discard>(key: BoxKey<T>) -> bool {
     ((key.id_lo ^ hot_type_id_lo<T>())
         | (key.id_hi ^ hot_type_id_hi<T>())
-        | (key.abi_lo ^ hot_state_abi_lo<T>())
-        | (key.abi_hi ^ hot_state_abi_hi<T>())) == 0u64
+        | (key.abi_lo ^ (hot_state_abi_lo<T>() ^ BOX_KEY_MASK_LO))
+        | (key.abi_hi ^ (hot_state_abi_hi<T>() ^ BOX_KEY_MASK_HI))) == 0u64
 }
 
 /// Exclusive claim of a populated slot before moving its payload out. Consumed
