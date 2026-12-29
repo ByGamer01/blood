@@ -566,9 +566,154 @@ priv fn zip_asset_with_extra(members: [TestMember], cd_extra: [u8], lfh_extra: [
             raw_mode
         }
         push_z32(mut out, typed_mode << 16u64)
+        push_z32(mut out, offsets[i])
+        out.push_bytes(member.path)
+        out.push_bytes(cd_extra)
+    }
+    let cd_size: u64 = out.len() - cd_start
+    push_z32(mut out, 0x0605_4b50u64)
+    push_z16(mut out, 0u64)
+    push_z16(mut out, 0u64)
+    push_z16(mut out, members.len())
+    push_z16(mut out, members.len())
+    push_z32(mut out, cd_size)
+    push_z32(mut out, cd_start)
+    push_z16(mut out, 0u64)
+    out
+}
 
-[lines 569-716 of 1222 cut (6 KB); full output saved to /Users/kit/.local/share/opencode/shell/c4b4c76a7fc8723a11a57ddaf33967bd744e9959/sh_2c308fd10007Dz1fhO6HnA3jCi.out]
+/// The central-directory offset a test zip records in its end-of-central-directory record.
+priv fn zip_cd_offset(raw: [u8]) -> u64 {
+    let eocd: u64 = raw.len - 22u64
+    let v: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        v |= raw[eocd + 16u64 + k].to_u64() << (k * 8u64)
+        k += 1u64
+    }
+    v
+}
 
+/// A gzipped tar written with validation off, so a test can store two names an extractor would
+/// collapse onto one path (`bgrep` then `./bgrep`).
+priv fn raw_tar_gz_pairs(pairs: [TestMember]) -> Vec<u8> fails { tar.Error } {
+    let writer: tar.Writer = tar.Writer.with_options(tar.Options.raw())
+    let plain: Vec<u8> = []
+    for pair in pairs {
+        let header: tar.Header = tar.Header.file(pair.path.clone(), pair.data.len())
+        writer.write_entry(header, pair.data.view_of(), mut plain)?
+    }
+    writer.finish(mut plain)?
+    std.compress.gzip.compress(plain.view_of())
+}
+
+priv fn push_z16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+}
+
+priv fn push_z32(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+test "a clean Windows zip release asset passes from its own central directory" {
+    let pe: Vec<u8> = pe_asset("KERNEL32.dll")
+    let members = with_docs([member("bgrep.exe", pe.view_of())], "bgrep finds things.\n")
+    let archive: Vec<u8> = zip_asset(members)
+    let report: AssetReport = bgrep_zip_report(archive.view_of())
+    assert report.passed
+    assert report.target == "windows-x86_64"
+    assert passed_tag(report, CheckTag.Manifest)
+    assert passed_tag(report, CheckTag.Pe)
+    assert passed_tag(report, CheckTag.Dll)
+
+    let mingw: Vec<u8> = pe_asset("libgcc_s_seh-1.dll")
+    let bad_members = with_docs([member("bgrep.exe", mingw.view_of())], "bgrep finds things.\n")
+    let bad_archive: Vec<u8> = zip_asset(bad_members)
+    assert_refused(bgrep_zip_report(bad_archive.view_of()), CheckTag.Dll)
+}
+
+test "a corrupted zip is refused instead of trusted" {
+    let pe: Vec<u8> = pe_asset("KERNEL32.dll")
+    let members: [TestMember; 2] = [member("bgrep.exe", pe.view_of()), readme("LICENSE", "MIT\n")]
+    let archive: Vec<u8> = zip_asset(members)
+    archive[30u64 + 9u64] = 0x00u8
+    assert_refused(bgrep_zip_report(archive.view_of()), CheckTag.Container)
+}
+
+/// The first failing line's detail under `tag`, or the empty string.
+priv fn failed_detail(report: AssetReport, tag: CheckTag) -> str {
+    for line in report.lines.view_of() {
+        if line.tag == tag && line.state == CheckState.Fail { return line.detail.clone() }
+    }
+    ""
+}
+
+/// A gzipped tar written with validation off, so a test can carry the hostile path or link a real
+/// archive could store even though `tar.Writer`'s defaults refuse it.
+priv fn raw_tar_gz_asset(path: str, link: bool) -> Vec<u8> fails { tar.Error } {
+    let writer: tar.Writer = tar.Writer.with_options(tar.Options.raw())
+    let plain: Vec<u8> = []
+    let header: tar.Header = if link {
+        tar.Header.symlink(path.clone(), "/etc/passwd")
+    } else {
+        tar.Header.file(path.clone(), 0u64)
+    }
+    writer.write_entry(header, [], mut plain)?
+    writer.finish(mut plain)?
+    std.compress.gzip.compress(plain.view_of())
+}
+
+test "a static ELF passes and one foreign DT_NEEDED among allowed ones is refused" {
+    let code: [u8; 2] = [0x90u8, 0xC3u8]
+    // Static: drop PT_DYNAMIC, so `needed` is empty and the empty list must be allowed.
+    let stat: Vec<u8> = elf_asset(false, "GLIBC_2.34", true, code)
+    put32(mut stat, 176u64, 0u64)
+    let stat_report: AssetReport = check_release_asset("bgrep", stat.view_of(), .None, .Some("linux-x86_64"), false, RELEASE_GLIBC_CEILING)
+    assert stat_report.passed
+    assert passed_tag(stat_report, CheckTag.Deps)
+
+    // libc.so.6 plus libzstd.so.1: the allowlist must judge EVERY entry, not stop at the first.
+    let mixed: Vec<u8> = elf_asset(false, "GLIBC_2.34", true, code)
+    put64(mut mixed, 0x1B0u64, 1u64)
+    put64(mut mixed, 0x1B8u64, 0x30u64)
+    put_text(mut mixed, 0x230u64, "libzstd.so.1\0")
+    let mixed_report: AssetReport = bgrep_report(mixed.view_of(), "linux-x86_64")
+    assert_refused_detail(mixed_report, CheckTag.Deps, "libzstd.so.1")
+
+    let none: [str; 0] = []
+    assert files_needed_allowed(none)
+    let both_ok: [str; 2] = ["libc.so.6", "libm.so.6"]
+    assert files_needed_allowed(both_ok)
+}
+
+test "backslash, NUL and ./C: archive paths are refused as escapes" {
+    let bs: str = "..\\..\\evil.dll"
+    assert escapes_root(bs)
+    let nul_bytes: [u8; 5] = ['a', 0u8, 'b', '.', 'c']
+    let nul_path: str = std.text.from_utf8_lossy(nul_bytes)
+    assert escapes_root(nul_path)
+    assert escapes_root("./C:/evil.dll")
+    assert escapes_root("a/../../b")
+    assert !escapes_root("bgrep.exe")
+    assert !escapes_root("./bgrep.exe")
+
+    let hostile: Vec<u8> = raw_tar_gz_asset(bs, false)?
+    assert_refused(bgrep_tar_report(hostile.view_of()), CheckTag.Manifest)
+}
+
+test "a tar symlink or hardlink is refused instead of silently skipped" {
+    let symlink_archive: Vec<u8> = raw_tar_gz_asset("bgrep", true)?
+    assert_refused(bgrep_tar_report(symlink_archive.view_of()), CheckTag.Container)
+
+    let writer: tar.Writer = tar.Writer.with_options(tar.Options.raw())
+    let plain: Vec<u8> = []
+    writer.write_entry(tar.Header.hardlink("bgrep", "other"), [], mut plain)?
+    writer.finish(mut plain)?
+    let hardlink_archive: Vec<u8> = std.compress.gzip.compress(plain.view_of())
     assert_refused(bgrep_tar_report(hardlink_archive.view_of()), CheckTag.Container)
 }
 
@@ -899,8 +1044,8 @@ test "PE Authenticode DER tags adjacent to a public repo URL do not false-positi
     let rec_out: Vec<u8> = win_cert_record(cert_der.view_of(), 0x0200u16, 0x0002u16, false, 0u8)
     assert release_binary_leak(pe_with_cert_table(rec_out.view_of()).view_of()) is .None
 
-    // Adjacent SET (0x31, ASCII '1'), long-form lengths (128 and 256), high tag [31],
-    // BMPString public URL (must not truncate to a shorter repo name), and [0] BMPString name.
+    // Adjacent SET (0x31, ASCII '1'), long-form lengths (128 and 256), explicit and implicit
+    // BMPString public URLs (including mixed-script prefixes/suffixes), and [0] BMPString name.
     let extra: Vec<u8> = []
     let pad128: Vec<u8> = []
     binfmt.push_zeros(mut pad128, 128u64)
@@ -908,13 +1053,25 @@ test "PE Authenticode DER tags adjacent to a public repo URL do not false-positi
     binfmt.push_zeros(mut pad256, 256u64)
     extra.push_bytes(der_tlv(0x04u8, pad128.view_of()).view_of())
     extra.push_bytes(der_tlv(0x04u8, pad256.view_of()).view_of())
-    extra.push_bytes([0x9Fu8, 0x1Fu8, 0x01u8, 0x00u8])
-    extra.push_bytes(der_tlv(0x1Eu8, encode_utf16(pub_url, true).view_of()).view_of())
+    let pub_be: Vec<u8> = encode_utf16(pub_url, true)
+    let mixed_be: Vec<u8> = [0x4Eu8, 0x2Du8]
+    mixed_be.push_bytes(pub_be.view_of())
+    mixed_be.push_bytes([0x4Eu8, 0x2Du8])
+    extra.push_bytes(der_tlv(0x1Eu8, pub_be.view_of()).view_of())
+    extra.push_bytes(der_tlv(0x1Eu8, mixed_be.view_of()).view_of())
+    extra.push_bytes(der_tlv(0x80u8, mixed_be.view_of()).view_of())
     extra.push_bytes(der_tlv(0x80u8, encode_utf16("Blood", true).view_of()).view_of())
     let rich: Vec<u8> = more_info_der(pub_url, 0x31u8, extra.view_of())
     let dual: Vec<u8> = rec_in.clone()
     dual.push_bytes(win_cert_record(rich.view_of(), 0x0200u16, 0x0002u16, true, 0u8).view_of())
     assert release_binary_leak(pe_with_cert_table(dual.view_of()).view_of()) is .None
+
+    // Implicit [0] BMPString public URL at the end of the SEQUENCE with 6 zero padding bytes
+    // (30 48 A0 46 80 44 <68B UTF-16BE> 00*6) must not regress to a truncated repo-name hit.
+    let imp_bmp: Vec<u8> = der_tlv(0x30u8, der_tlv(0xA0u8, der_tlv(0x80u8, pub_be.view_of()).view_of()).view_of())
+    let imp_rec: Vec<u8> = win_cert_record(imp_bmp.view_of(), 0x0200u16, 0x0002u16, true, 0u8)
+    assert imp_rec.len() == 8u64 + imp_bmp.len() + 6u64
+    assert release_binary_leak(pe_with_cert_table(imp_rec.view_of()).view_of()) is .None
 
     // PE32 (0x010B) and exact depth cap (64 constructed TLVs including outer).
     assert release_binary_leak(pe32_with_cert_table(rec_in.view_of()).view_of()) is .None
@@ -996,6 +1153,7 @@ test "PE Authenticode leak scan fails closed on malformed DER and invalid certif
         [0x04u8, 0x82u8, 0x00u8, 0x01u8, 0x00u8],
         [0x04u8, 0x85u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8],
         [0x04u8, 0xFFu8],
+        [0x9Fu8, 0x1Fu8, 0x01u8, 0x00u8],
         [0x9Fu8, 0x1Eu8, 0x00u8],
         [0x9Fu8, 0x80u8, 0x20u8, 0x00u8],
         [0x9Fu8, 0x90u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8, 0x00u8],
