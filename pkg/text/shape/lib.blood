@@ -597,7 +597,7 @@ priv fn shape_with_cache(
                 .None => fail .LimitExceeded,
             }
             if needs_build {
-                let _ = lru.with_get_mut(key, |mut entry: CachedPlan| -> bool {
+                let _ = lru.with_get_mut(key, { mut entry: CachedPlan =>
                     let built = build_ascii_state(face, entry.plan)
                     entry.ascii = move built
                     true

@@ -1020,12 +1020,14 @@ pub fn Face.kern_status(face: Face) -> Face.KernStatus {
     }
 }
 
-/// Returns the number of legacy `kern` subtable headers [[Face.kern_advance]] scans per call
-/// (`0..=64`), or `0` when no `kern` table is present or no subtable is usable.
-pub fn Face.kern_subtable_count(face: Face) -> u8 {
+/// Returns the number of `kern` subtables [[Face.kern_advance]] walks per in-range glyph pair
+/// (currently `1..=64`, including interleaved skipped subtables), or `0` when `kern` is absent or
+/// has no usable horizontal format-0 subtables. This is neither raw header `nTables` nor the
+/// valid-only subtable count.
+pub fn Face.kern_subtable_count(face: Face) -> u16 {
     match face.data.kern {
         .None => 0,
-        .Some(kt) => if kt.valid_mask == 0 { 0 } else { kt.subtable_count },
+        .Some(kt) => if kt.valid_mask == 0 { 0 } else { kt.subtable_count.to_u16() },
     }
 }
 

@@ -493,8 +493,7 @@ test "matches UCD 16.0.0 Default_Ignorable_Code_Point across all code points" {
         assert false
         return
     }
-    assert ranges.len() > 0
-    assert ranges.len() % 2 == 0
+    assert ranges.len() == 34
     let pair_index: u64 = 0
     while pair_index + 1 < ranges.len() {
         let lo = ranges.get(pair_index)

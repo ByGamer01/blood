@@ -4,8 +4,8 @@ Early pre-alpha OpenType text shaping in pure Blood: zero FFI, zero `unsafe`, `c
 only on `std`, `pkg/cache`, and `pkg/text/font`. Outputs exact font design units with UTF-8
 byte-offset clusters, fails closed whenever an active unsupported OpenType or AAT feature could
 affect a run, and leaves the output `Buffer` untouched on every error. Warmed `Engine.shape_into`
-runs with zero heap allocations,
-verified with `@budget(max_heap_allocs: 0)` in `ascii_tests.blood`.
+runs with zero heap allocations, verified with `@budget(max_heap_allocs: 0)` in
+`ascii_tests.blood`.
 
 ## Usage
 
@@ -164,6 +164,6 @@ Internal traversal caps also bound `ScriptList` (`1_024`), `LangSys` (`4_096`), 
 per-plan/per-run work (`16_777_216` steps; legacy `kern` charges `Face.kern_subtable_count` per
 visible pair, and each skipped default ignorable charges 1 step). Because `MAX_SHAPE_WORK` counts
 actual general-path probes, a huge printable-ASCII run with many disjoint non-ASCII guards can
-succeed on the flat
-`AsciiTable` path while hitting `LimitExceeded` on the general path. Each `Engine` also retains up
+succeed on the flat `AsciiTable` path while hitting `LimitExceeded` on the general path. Each
+`Engine` also retains up
 to 64 LRU-cached plans, evicting the least recently used entry instead of returning `LimitExceeded`.

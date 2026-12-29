@@ -123,7 +123,7 @@ priv fn build_ascii_legacy_matrix(
     glyphs: [AsciiGlyph],
 ) -> Vec<i16> {
     let kern: Vec<i16> = Vec.new()
-    if !plan.use_legacy_kern { return kern }
+    if !plan.use_legacy_kern || face.kern_subtable_count() == 0 { return kern }
     for left_index in 0..ASCII_COUNT {
         let left_id = glyphs[left_index].id
         for right_index in 0..ASCII_COUNT {
@@ -141,6 +141,7 @@ priv fn build_ascii_state(face: text.font.Face, plan: Plan) -> AsciiState {
     if plan.unconditional_unsupported is .Some { return .Ineligible }
     if plan.pair_lookups.len() > MAX_ASCII_PAIR_LOOKUPS
         || plan.pair_subtables.len() > MAX_ASCII_PAIR_SUBTABLES
+        || (plan.use_legacy_kern && face.kern_subtable_count().to_u64() > MAX_ASCII_PAIR_SUBTABLES)
         || plan.guards.len() > MAX_ASCII_GUARDS
     {
         return .Ineligible
