@@ -303,48 +303,13 @@ priv struct ValidatedRun {
 @derive(Copy)
 priv struct DecodedScalar { priv scalar: u32, priv width: u64 }
 
+@derive(Eq, Hash)
 priv struct PlanKey {
     priv face_id: text.font.FaceId,
     priv signature: u64,
     priv script: Script,
     priv language: Option<text.font.Tag>,
     priv features: Vec<Feature>,
-}
-
-impl std.Eq for PlanKey {
-    fn eq(a: Self, b: Self) -> bool {
-        a.face_id == b.face_id
-            && a.signature == b.signature
-            && a.script == b.script
-            && a.language == b.language
-            && std.slice.eq(a.features.view_of(), b.features.view_of())
-    }
-}
-
-impl std.Hash for PlanKey {
-    fn hash(key: Self) -> u64 {
-        let hasher = std.hash.Fnv64.new()
-        hash_u64_le(mut hasher, key.face_id.to_u32().to_u64())
-        hash_u64_le(mut hasher, key.signature)
-        hash_u64_le(mut hasher, key.script.to_tag().to_u32().to_u64())
-        match key.language {
-            .None => {
-                let absent: [u8; 1] = [0]
-                hasher.update(absent[0..1])
-            }
-            .Some(tag) => {
-                let present: [u8; 1] = [1]
-                hasher.update(present[0..1])
-                hash_u64_le(mut hasher, tag.to_u32().to_u64())
-            }
-        }
-        hash_u64_le(mut hasher, key.features.len())
-        for feature in key.features {
-            hash_u64_le(mut hasher, feature.tag.to_u32().to_u64())
-            hash_u64_le(mut hasher, feature.value.to_u64())
-        }
-        hasher.finish()
-    }
 }
 
 priv struct CachedPlan {
