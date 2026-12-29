@@ -135,9 +135,9 @@ priv fn cl_has_tag(releases: Vec<Release>, tag: str) -> bool {
     false
 }
 
-/// Renders GFM-subset Markdown to XSS-safe HTML. Raw HTML is escaped except bare `<details>`/`<summary>` blocks.
-pub fn render_markdown(md: str) -> str {
-    let (html, _flag) = cl_md_render_meta(md, false)
+/// Renders GFM Markdown to XSS-safe HTML via `pkg/md`. Raw HTML is escaped except bare `<details>`/`<summary>` blocks.
+pub fn render_markdown(src: str) -> str {
+    let (html, _flag) = cl_md_render_meta(src, .Fragment { depth: 0u64 })
     html
 }
 
@@ -197,7 +197,7 @@ priv fn cl_parse_release(tag: str, raw: str) -> Release {
             .None => {}
         }
     }
-    let (html, has_breaking) = cl_md_render_meta(main_md, true)
+    let (html, has_breaking) = cl_md_render_meta(main_md, .ReleaseTop)
     let lead_html: str = ""
     let body_html: str = html.clone()
     if html.starts_with("<p>") {
@@ -408,6 +408,8 @@ priv fn cl_safe_href(raw: str) -> str {
     parsed.text
 }
 
+/// Validates an image URL for `/changelog` and returns a canonical root-relative path so both
+/// `blood-lang.org` and `dev.blood-lang.org` satisfy the worker CSP (`img-src 'self'`).
 priv fn cl_safe_img_src(raw: str) -> str {
     let t = raw.trim()
     if t.is_empty() { return "" }
@@ -415,8 +417,7 @@ priv fn cl_safe_img_src(raw: str) -> str {
         let b = t.byte(i)
         if b <= 32u8 || b == 127u8 || b == 92u8 { return "" }
     }
-    let is_root_rel = t.byte(0u64) == '/'
-    let candidate: str = if is_root_rel {
+    let candidate: str = if t.byte(0u64) == '/' {
         if t.len() > 1u64 && t.byte(1u64) == '/' { return "" }
         std.text.concat("https://blood-lang.org", t)
     } else {
@@ -428,7 +429,7 @@ priv fn cl_safe_img_src(raw: str) -> str {
     if parsed.scheme != "https" || parsed.host != "blood-lang.org" || !parsed.userinfo.is_empty() { return "" }
     if !(parsed.port is .None) || !(parsed.query is .None) || !(parsed.fragment is .None) { return "" }
     if !cl_img_path_ok(parsed.path) { return "" }
-    if is_root_rel { parsed.path } else { parsed.text }
+    parsed.path
 }
 
 priv fn cl_img_path_ok(path: str) -> bool {
