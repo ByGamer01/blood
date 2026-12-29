@@ -19,7 +19,8 @@ priv fn client_flush_sent(mut ch: Channel, idx: u64, deadline: u64) -> ()
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Status } {
     let flush_error: Option<Status> = try {
-        channel_flush_socket(mut ch, deadline)?
+        if ch.socket is .Routed { channel_write_socket(mut ch, deadline)? }
+        else { channel_flush_socket(mut ch, deadline)? }
         .None
     } catch { err => .Some(err) }
     match flush_error {
@@ -62,6 +63,17 @@ priv fn client_record_send_h2_error(mut ch: Channel, idx: u64, code: http.H2Code
     }
 }
 
+/// H2Conn debits flow credit as it frames DATA and has no rollback API. On that path,
+/// do the final deadline check before framing, rather than after it as on H2Socket.
+priv fn client_check_enqueue(mut ch: Channel, idx: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status } {
+    if ch.socket is .Routed && deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
+        let status = Status.deadline_exceeded("deadline exceeded")
+        channel_abort_call(mut ch, idx, status)
+        fail status
+    }
+}
+
 priv fn client_send_impl(mut ch: Channel, sender: CallSender, payload: [u8], request: RequestState)
     -> ()
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -85,6 +97,7 @@ priv fn client_send_impl(mut ch: Channel, sender: CallSender, payload: [u8], req
     channel_expire_due(mut ch, now)
     if ch.failed is .Some(st) { fail st.clone() }
     let frame: Vec<u8> = ch.calls[idx].encode_request(payload)?
+    client_check_enqueue(mut ch, idx, deadline)?
     let end_stream: bool = request is .HalfClosed
     let send_error: Option<http.H2Error> = try {
         ch.socket.send_data(sender.stream, frame.view_of(), end_stream)?
@@ -144,6 +157,7 @@ pub fn Channel.half_close(mut ch: Channel, sender: CallSender) -> ()
     }
     channel_expire_due(mut ch, now)
     if ch.failed is .Some(st) { fail st.clone() }
+    client_check_enqueue(mut ch, idx, deadline)?
     let send_error: Option<http.H2Error> = try {
         ch.socket.send_data(sender.stream, b"", true)?
         .None

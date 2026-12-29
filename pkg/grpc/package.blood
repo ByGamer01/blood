@@ -1,8 +1,8 @@
 /// `grpc`: Blood gRPC over HTTP/2 streaming (`http.H2Socket`): wire protocol, metadata, status,
 /// bounded envelopes, reusable client `Channel` and `ServerConnection`, typed calls/servers and
 /// affine `Receiver` stream combinators with non-consuming close/close_checked and
-/// channel-mismatch cleanup. The application owns sockets, TLS identities and the accept loop;
-/// this package's manifest depends on `http` and `proto`.
+/// channel-mismatch cleanup. Effectful applications can own a socket or bind a managed h2c
+/// server. TLS channels use the configured origin for certificate verification.
 Package {
     name: "grpc"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -11,5 +11,6 @@ Package {
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "proto", caps: [] }
         Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
     ]
 }

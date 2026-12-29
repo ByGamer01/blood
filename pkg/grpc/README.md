@@ -5,7 +5,7 @@
 >
 > `grpc` uses TLS 1.3 via `pkg/http`, `pkg/tls/io`, and [Blood's TLS 1.3 implementation](../tls/README.md) when configured with TLS. See the [security policy](../../.github/SECURITY.md).
 
-`grpc` implements gRPC over HTTP/2 (`http.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip/deflate/zstd compression, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`; deps `http`, `proto`. The app owns sockets, TLS identities and the accept loop.
+`grpc` implements gRPC over HTTP/2 (`http.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip/deflate/zstd compression, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`; deps `http`, `proto`, `tls`, `tls.io`. Use a managed h2c listener or supply your own sockets and TLS identities.
 
 ## Quickstart
 
@@ -45,6 +45,41 @@ Combinators `for_each`, `for_each_if`, `fold`, `find` take the channel, declare 
 
 **Client streaming/bidi.** Handles have typed `send`, `finish`, `cancel`, `recv` (client-streaming `recv`/`recv_reply` enforce one reply) and consuming `.receiver()` returning the same affine `Receiver`; convert only after send/finish and never mix with handle `recv`. Handles take `mut client`. `Channel` exposes raw `open_call` (`RequestState.Open`/`.HalfClosed`), `send`, `send_last`, `half_close`, `recv`, `headers`, `trailers`, `cancel`, `release`, `server_stream`, `client_stream`, `bidi_stream`; a private nonce rejects another/stale channel (`FailedPrecondition` on send/half-close/recv; no-op cancel/release; `None`/empty metadata).
 
+## Effectful servers
+
+Implement `grpc.App` in a layer with the effects it uses, for example
+`layer Files: grpc.App needs { std.sys.Fs }`. The hooks are `start(mut call)`,
+`message(mut call, payload)`, `half_close(mut call)` and `cancel(mut call, cause)`.
+The first three can fail with `grpc.Status`. Queue replies on `grpc.ServerCall` and
+call `finish` to complete the RPC. Replies default to identity; opt in before sending
+headers with `call.enable_response_encoding(.Gzip)`. A deadline can replace an
+uncommitted reply when a hook returns late. Clean up state on finish or cancellation.
+
+```blood
+let (server, handle) = grpc.BoundServer.bind(grpc.ServerConfig {})?
+defer handle.release()
+let port = handle.port()
+provide { Files } { server.run()? }
+```
+
+`grpc.ServerConfig` defaults to loopback and port zero (an ephemeral port). Configure
+`addr` in host byte order, `port`, `reuseport`, streaming `h2`, envelope `limits`,
+`max_connections`, `idle_timeout_ms` (zero disables idle close) and `poll_slice_ms`.
+`BoundServer.run` multiplexes h2c connections on one poller. Hooks run synchronously
+on that loop. Key shared streaming state by `(call.conn_id(), call.id())`: connection
+IDs start at one, but stream IDs repeat across connections.
+
+Borrow the `grpc.ServerHandle` from a sibling task or use `share()` and release each
+owned handle. `shutdown()` wakes the loop; `wait()` or `wait_timeout(ns)` waits for
+cleanup. `is_stopping()` and `is_done()` report progress. Use `server.close()`
+instead of `run()` if abandoning a bound listener.
+
+For blocking effects, accept sockets yourself and drive one `grpc.ServiceConnection`
+per `PoolTasks` task. Wrap an accepted streaming `http.H2Socket` with
+`grpc.ServiceConnection.new(move socket)` and provide the layer around `poll(until)`
+and `close()`. Poll until `is_closed()` and always close. Pass explicit limits and a
+unique third argument when sharing state across connections (default ID zero).
+
 ## Server handlers and lifecycle
 
 Implement generated `<Service>Server`; pass generated `<Service>Dispatcher` to `grpc.ServerConnection` (trait in [`buildlog.grpc.blood`](../../apps/bproto/tests/generated/buildlog/v1/buildlog.grpc.blood)).
@@ -64,12 +99,13 @@ while !conn.is_closed() {
 conn.close()
 ```
 
-The app owns listener, accept loop, TLS identity/config and connection table; the runtime starts no thread/accept loop. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.accept_tls(fd, server, http.H2Config.streaming(), deadline)`; h2c uses `http.H2Socket.accept(fd, http.H2Config.streaming())`.
+With the trait driver, the app owns the listener, accept loop, TLS identity and connection table. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.accept_tls(fd, server, http.H2Config.streaming(), deadline)`; h2c uses `http.H2Socket.accept(fd, http.H2Config.streaming())`.
 
 ## Configuration
 
 - `cleartext(host, port)`/`cleartext_url(url)` is the only h2c opt-in (no TLS fallback); private/loopback stay refused until `.with_private_ips()`. `tls(host, port, roots)`/`tls_url(url, roots)` never cleartext, verifies only the supplied `tls.TrustStore` (never system/user store), verifies `url.host` as identity and requires ALPN `h2` over TLS 1.3; no insecure-skip-verify; private/loopback also need `.with_private_ips()`.
 - Hosts: bare ASCII DNS/IPv4 `[A-Za-z0-9._-]` or bracketed IPv6 literal; ports/userinfo/paths/queries/fragments/backslashes and non-ASCII/IDN fail `InvalidArgument`.
+- `ChannelConfig.with_authority("service.example:8443")?` sets the RPC `:authority` only. Use a host or bracketed IPv6 literal with an optional port (1 to 65535). DNS, address policy, TCP dialing, TLS SNI and certificate verification still use the configured URL.
 - Builders: `with_private_ips()`, `with_connect_timeout_ms(ms)` (10,000), `with_default_timeout_ms(ms)` (30,000), `without_default_timeout()`, `with_envelope_limits(EnvelopeLimits)` (4 MiB send/receive per message), `with_queue_limits(max_messages, max_bytes)` (64 / 8,388,608 per call). `Channel.open` uses `http.H2Config.streaming()`; `Channel.close(move ch)` closes the socket.
 - One `Channel` owns one HTTP/2 connection and multiplexes calls interleaved on caller poll turns (no background worker); a stream-changing error fails only its call; `Channel.failure()` is sticky; reconnect with a new channel.
 
@@ -96,7 +132,7 @@ Not supported or bounded:
 
 - No HTTP/1.1, h2c Upgrade, automatic TLS fallback, plaintext default, insecure skip verify or system trust store. No reconnect/retry, connection pool, load balancing, health checking, reflection, interceptors or per-call worker threads: one connection serves interleaved calls on caller poll turns; transport/EOF failure is sticky (open a new `Channel`).
 - Compression supports `identity`, `gzip`, `deflate` (RFC 1950 zlib), and `zstd`; unknown/malformed/duplicate `grpc-encoding` fails (`Unimplemented`/`Internal`). `ServerConnection` prefers gzip, then deflate, then zstd when the peer advertises support (falling back per message to identity at or below 20 bytes or when compression does not shrink); `serve_reactor` defaults to `identity` (matching `serve_unary_reactor`) and handlers opt in per call before headers via `ServerCall.enable_response_encoding(encoding)`. Read the peer capabilities with `ServerCall.accepted_encodings()` or `accepted_encodings(fields)`. An unsupported opt-in keeps the current selection; `.Identity` disables compression before headers. Initial headers and `Unimplemented` Trailers-Only responses advertise supported codecs. Minimal retries omit the advertisement. Default envelope cap is 4 MiB each direction; 4 MiB + 1 fails `ResourceExhausted` (configurable per channel/connection, subject to HTTP/2 stream buffers). `ServerConnection` and `serve_reactor` cap each request DATA feed at 64 messages and `max(16 MiB, 4 * max_recv_message_bytes)` decoded bytes, failing `ResourceExhausted` before further buffering or inflation; `serve_unary_reactor` (including its Linux `io_uring` backend) rejects a second message, including a partial trailing or follow-up frame once its 5-byte header arrives, before buffering or inflating it and maps that cardinality violation to `Internal`. Generated unary dispatchers on the general server perform their own cardinality checks after deframing. Receive queue defaults 64 messages / 8 MiB; server sink 64 messages; runtime response queue 64 actions / 8 MiB.
-- Server hooks are synchronous on the connection loop and must not block; no handler parallelism or mid-hook yielding. Client-stream/bidi handling uses incremental hooks and service state keyed by `ctx.id()` (no `ServerSource` request buffer).
+- Hooks run synchronously on their driver. For blocking operations, isolate connections in separate tasks with `ServiceConnection`. Generated handlers keep stream state by `ctx.id()` within one connection.
 - Callers decode the application payload in `Status.Detail.value`. Generated client streaming/bidi handles expose either handle pulls or a consumed `Receiver`, not two consumers at once. If even the minimal fallback status cannot be sent, the server resets the stream `Internal`; that path is code-inspected rather than live-tested.
 
 ## Verification
