@@ -299,9 +299,10 @@ test "rasterizes symmetric quadratic contour with smooth AA and analytic area" {
     assert out[10 * 20 + 10] == 255
     let area = ink_sum(out.view_of()).to_f64() / 255.0
     let exact = 1000.0 / 3.0
-    // Inscribed chords at 0.1 px tolerance sit within perimeter * tol (~6.4 px^2) below exact area.
+    // Inscribed chords at 0.20 px L-infinity tolerance (4 steps/arc, area 325) sit within
+    // perimeter * tol (~12.8 px^2) below exact area.
     assert area <= exact
-    assert exact - area < 4.5
+    assert exact - area < 9.0
 }
 
 test "flattens cubic contours via private OutlineSink and enforces close and budget rules" {
@@ -317,7 +318,7 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     OutlineSink.close(mut rasterizer.sink)
     assert rasterizer.sink.error is .None
     assert rasterizer.sink.segment_count > 16
-    let p = rasterize_collected_into(mut rasterizer, 0.0, 0.0, mut out)?
+    let p = rasterize_collected_into(mut rasterizer, 0.0, 0.0, empty_y_zones(), mut out)?
     assert p == Placement { left: 0, top: -20, width: 20, height: 20 }
     assert is_symmetric(out.view_of(), 20, 20)
     assert partial_pixel_count(out.view_of()) > 40
@@ -397,8 +398,8 @@ test "keeps flattened quadratic and cubic curves within control-point bounds" {
     assert out.len() == 4096 * 10
     assert ink_sum(out.view_of()) == 4096 * 10 * 255
 
-    // Non-uniform vertical cubic right edges at x = 4096 (8 steps and non-power-of-two 5 steps)
-    // stay strictly on x = 4096.
+    // Non-uniform vertical cubic right edges at x = 4096 (8 and 4 power-of-two steps) stay
+    // strictly on x = 4096.
     let vertical_controls: [(f32, f32); 2] = [(9.0, 1.0), (7.5, 2.5)]
     for (first_y, second_y) in vertical_controls {
         reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
@@ -409,7 +410,9 @@ test "keeps flattened quadratic and cubic curves within control-point bounds" {
         OutlineSink.cubic_to(mut rasterizer.sink, 4096.0, first_y, 4096.0, second_y, 4096.0, 0.0)
         assert rasterizer.sink.segment_count - before_cubic > 1
         OutlineSink.close(mut rasterizer.sink)
-        let cubic_placed = rasterize_collected_into(mut rasterizer, 0.0, 0.0, mut out)?
+        let cubic_placed = rasterize_collected_into(
+            mut rasterizer, 0.0, 0.0, empty_y_zones(), mut out,
+        )?
         assert cubic_placed == expected
         assert ink_sum(out.view_of()) == 4096 * 10 * 255
     }
@@ -422,7 +425,9 @@ test "keeps flattened quadratic and cubic curves within control-point bounds" {
     OutlineSink.cubic_to(mut rasterizer.sink, 4096.0, 10.0, 4096.0, 1.0, 4096.0, 0.0)
     assert rasterizer.sink.segment_count - before_hull > 1
     OutlineSink.close(mut rasterizer.sink)
-    let hull_placed = rasterize_collected_into(mut rasterizer, 0.0, 0.0, mut out)?
+    let hull_placed = rasterize_collected_into(
+        mut rasterizer, 0.0, 0.0, empty_y_zones(), mut out,
+    )?
     assert hull_placed == expected
 }
 
@@ -470,12 +475,12 @@ test "flattens reversed quadratic and cubic curves symmetrically to zero ink" {
         assert ink_sum(out.view_of()) == square_ink
     }
 
-    // Cubic Wang threshold: at 1,500 upem, 10 ppem, x = [38, 57, 96, 135] gives scaled =
+    // Cubic L-infinity threshold: at 1,500 upem, 20 ppem, x = [38, 57, 96, 135] gives scaled =
     // 1.0000000000000007 forward (ceil(sqrt(scaled)) = 2 steps) vs 1.0000000000000002 reversed
     // (sqrt rounds to 1.0, so 1 step) without canonical order.
-    let radii: [(f64, f64); 2] = [(0.0, 0.0), (0.11, 0.08)]
+    let radii: [(f64, f64); 2] = [(0.0, 0.0), (0.11, 0.11)]
     for (rx, ry) in radii {
-        reset_flatten_sink(mut rasterizer.sink, 10.0, 1500.0, 0)
+        reset_flatten_sink(mut rasterizer.sink, 20.0, 1500.0, 0)
         OutlineSink.move_to(mut rasterizer.sink, 38.0, 0.0)
         OutlineSink.cubic_to(mut rasterizer.sink, 57.0, -300.0, 96.0, -600.0, 135.0, -900.0)
         let forward_steps = rasterizer.sink.segment_count
@@ -484,7 +489,7 @@ test "flattens reversed quadratic and cubic curves symmetrically to zero ink" {
         assert rasterizer.sink.segment_count == forward_steps * 2
         out.clear()
         out.push_bytes(SENTINEL[0..5])
-        let placed = rasterize_collected_into(mut rasterizer, rx, ry, mut out)?
+        let placed = rasterize_collected_into(mut rasterizer, rx, ry, empty_y_zones(), mut out)?
         assert placed == zero
         assert out.is_empty()
 
@@ -507,7 +512,9 @@ test "flattens reversed quadratic and cubic curves symmetrically to zero ink" {
         }
         out.clear()
         out.push_bytes(SENTINEL[0..5])
-        let loop_placed = rasterize_collected_into(mut rasterizer, rx, ry, mut out)?
+        let loop_placed = rasterize_collected_into(
+            mut rasterizer, rx, ry, empty_y_zones(), mut out,
+        )?
         assert loop_placed == zero
         assert out.is_empty()
 
@@ -525,7 +532,9 @@ test "flattens reversed quadratic and cubic curves symmetrically to zero ink" {
             assert left.y == right.y
             sym_index += 1
         }
-        let sym_placed = rasterize_collected_into(mut rasterizer, rx, ry, mut out)?
+        let sym_placed = rasterize_collected_into(
+            mut rasterizer, rx, ry, empty_y_zones(), mut out,
+        )?
         assert sym_placed == zero
         assert out.is_empty()
     }
@@ -906,10 +915,9 @@ test "rejects invalid raster options without touching output buffer" {
         assert rasterizer.rasterize_into(face, gid, options, mut out)? == zero
         assert out.is_empty()
     }
-    // Subnormal ppem where ry underflows to 0.0 while rx stays positive skips isotropic dilation.
+    // Subnormal ppem where the symmetric smoothing radius underflows to 0.0 skips dilation.
     let split_ppem = std.f32.from_bits(40)
-    let (split_rx, split_ry) = stem_darkening_radius(split_ppem, 0.0)
-    assert split_rx > 0.0 && split_ry == 0.0
+    assert stem_darkening_radius(split_ppem, 0.0) == 0.0
     out.clear()
     out.push_bytes(SENTINEL[0..5])
     rasterizer.dilated.clear()
@@ -927,7 +935,9 @@ test "rejects invalid raster options without touching output buffer" {
         OutlineSink.line_to(mut rasterizer.sink, 10.0, 0.0)
         OutlineSink.close(mut rasterizer.sink)
         rasterizer.dilated.clear()
-        let placed = rasterize_collected_into(mut rasterizer, radius_x, radius_y, mut out)?
+        let placed = rasterize_collected_into(
+            mut rasterizer, radius_x, radius_y, empty_y_zones(), mut out,
+        )?
         assert placed == Placement { left: 0, top: -10, width: 10, height: 10 }
         assert rasterizer.dilated.is_empty()
     }
@@ -987,8 +997,8 @@ test "enforces segment, dimension, bitmap, and work caps and clears dirty accumu
         mut out,
     )
 
-    // 2. MAX_SEGMENTS: 100 quads of 71 steps each inside [0, 2] x [0, 500] px, repeated 38 times
-    //    (269,800 > 262,144 segments; width, height, area, points, and work all stay under cap).
+    // 2. MAX_SEGMENTS: 100 quads of 64 steps each inside [0, 2] x [0, 500] px, repeated 42 times
+    //    (268,800 > 262,144 segments; width, height, area, points, and work all stay under cap).
     let qx: Vec<i16> = Vec.with_capacity(200)
     let qy: Vec<i16> = Vec.with_capacity(200)
     let qon: Vec<u8> = Vec.with_capacity(200)
@@ -1006,8 +1016,8 @@ test "enforces segment, dimension, bitmap, and work caps and clears dirty accumu
     seg_gs.push(simple_glyph(qx.view_of(), qy.view_of(), qon.view_of()))
     let seg_comp = comp_header()
     let ci: u64 = 0
-    while ci < 38 {
-        let flags: u16 = if ci + 1 < 38 { COMP_MORE } else { 0 }
+    while ci < 42 {
+        let flags: u16 = if ci + 1 < 42 { COMP_MORE } else { 0 }
         push_comp_xy(mut seg_comp, flags, 0, 0, 0, .Byte)
         ci += 1
     }
@@ -1113,4 +1123,47 @@ test "warmed rasterizer and atlas perform zero heap allocations" {
     atlas.reset()
 
     assert exercise_raster_atlas_zero_alloc(mut rasterizer, face, gid, mut out, mut atlas)?
+}
+
+test "flattens curves to power-of-two L-infinity steps and guards MAX_SEGMENTS rounding" {
+    // At 0.20 px tolerance, WANG_QUAD_COEFF = 1.25: max_diff = 0.8 -> 1 step, 0.81 -> 2 steps,
+    // 4.0 -> ceil(sqrt(5)) = 3 rounded up to 4 steps, 10.0 -> ceil(sqrt(12.5)) = 4 steps,
+    // 13.0 -> ceil(sqrt(16.25)) = 5 rounded up to 8 steps.
+    assert midpoint_linf_steps(0.8, WANG_QUAD_COEFF, MAX_SEGMENTS) == .Some(1)
+    assert midpoint_linf_steps(0.81, WANG_QUAD_COEFF, MAX_SEGMENTS) == .Some(2)
+    assert midpoint_linf_steps(4.0, WANG_QUAD_COEFF, MAX_SEGMENTS) == .Some(4)
+    assert midpoint_linf_steps(10.0, WANG_QUAD_COEFF, MAX_SEGMENTS) == .Some(4)
+    assert midpoint_linf_steps(13.0, WANG_QUAD_COEFF, MAX_SEGMENTS) == .Some(8)
+    // Rounding 3 up to 4 must fail when only 3 segments remain (no overflow past remaining).
+    assert midpoint_linf_steps(4.0, WANG_QUAD_COEFF, 3) is .None
+    assert midpoint_linf_steps(4.0, WANG_QUAD_COEFF, 4) == .Some(4)
+    assert midpoint_linf_steps(4.0, WANG_QUAD_COEFF, 0) is .None
+    assert midpoint_linf_steps(std.f64.NAN, WANG_QUAD_COEFF, MAX_SEGMENTS) is .None
+
+    // Diagonal quadratic uses L-infinity (max(|ddx|, |ddy|) = 0.8 -> 1 step), not L2 (~1.13 -> 2).
+    let rasterizer = Rasterizer.new()
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
+    OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
+    OutlineSink.quad_to(mut rasterizer.sink, 0.0, 0.0, 0.75, 0.75)
+    assert rasterizer.sink.error is .None
+    assert rasterizer.sink.segment_count == 1
+
+    // quad_to checks the rounded-up power-of-two count against remaining MAX_SEGMENTS.
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
+    OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
+    rasterizer.sink.segment_count = MAX_SEGMENTS - 3
+    OutlineSink.quad_to(mut rasterizer.sink, 0.0, 2.0, 0.0, 0.0)
+    assert rasterizer.sink.error is .Some(Error { kind: .LimitExceeded, .. })
+    assert rasterizer.sink.vertices.len() == 1
+
+    // Huge ppem fails cleanly with LimitExceeded without overflowing step rounding.
+    let gs: Vec<Vec<u8>> = []
+    gs.push(simple_glyph([0, 500, 1000], [0, 1000, 0], [1, 0, 1]))
+    let raw = font_from_glyphs(gs, 1000)
+    let face = Face.from_bytes(raw.view_of())?
+    let out: Vec<u8> = []
+    let huge_opts = Rasterizer.Options { pixels_per_em: 1.0e12, mode: .Crisp }
+    assert raster_fails_preserving_out(
+        mut rasterizer, face, GlyphId.from_u16(0), huge_opts, .LimitExceeded, mut out,
+    )
 }

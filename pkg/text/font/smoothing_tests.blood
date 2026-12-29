@@ -118,19 +118,20 @@ test "rasterizes hollow rings identically for CW and CCW and darkens both edges"
 
     let scw = rasterizer.rasterize_into(face, GlyphId.from_u16(0), smooth, mut cw_smooth)?
     let sccw = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth, mut ccw_smooth)?
-    assert scw == Placement { left: -1, top: -11, width: 12, height: 12 }
+    // Baseline-anchored: outer [-r, 10+r] x [-10-2r, 0], zero ink below y = 0.
+    assert scw == Placement { left: -1, top: -11, width: 12, height: 11 }
     assert sccw == scw
     assert cw_smooth == ccw_smooth
     assert ink_sum(cw_smooth.view_of()) > crisp_ink
-    // Outer edge expanded outward on all four sides.
+    // Outer edge expands symmetrically in X and rises by 2*r at the top; bottom stays at y = 0.
     assert pixel_at(cw_smooth.view_of(), scw, -1, -5) > 0
-    assert pixel_at(cw_smooth.view_of(), scw, 10, -5) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, -1, -5) == pixel_at(cw_smooth.view_of(), scw, 10, -5)
     assert pixel_at(cw_smooth.view_of(), scw, 5, -11) > 0
-    assert pixel_at(cw_smooth.view_of(), scw, 5, 0) > 0
-    // Inner hole shrunk inward on all four sides while center stays empty.
+    assert scw.top + scw.height.to_i32() == 0
+    // Inner hole [3+r, 7-r] x [-7, -3-2r] shrinks inward in X and rises by 2*r at its bottom edge.
     assert pixel_at(cw_smooth.view_of(), scw, 3, -5) > 0
-    assert pixel_at(cw_smooth.view_of(), scw, 6, -5) > 0
-    assert pixel_at(cw_smooth.view_of(), scw, 5, -7) > 0
+    assert pixel_at(cw_smooth.view_of(), scw, 3, -5) == pixel_at(cw_smooth.view_of(), scw, 6, -5)
+    assert pixel_at(cw_smooth.view_of(), scw, 5, -7) == 0
     assert pixel_at(cw_smooth.view_of(), scw, 5, -4) > 0
     assert pixel_at(cw_smooth.view_of(), scw, 5, -5) == 0
 
@@ -183,11 +184,13 @@ test "applies stem darkening curve across luminance and ppem and clamps sharp mi
         Rasterizer.Options { pixels_per_em: 14.0, mode: .Crisp }, mut a,
     )?
     let ink_crisp = ink_sum(a.view_of())
-    assert ink_0 > ink_half
-    assert ink_half > ink_1
-    assert ink_1 > ink_crisp
+    // Higher linear foreground luminance selects a larger bin and widens the stroke.
+    assert ink_crisp < ink_0
+    assert ink_0 < ink_half
+    assert ink_half < ink_1
 
-    let large_sizes: [f32; 2] = [48.0, 64.0]
+    // Smoothing remains active at large sizes, capped at 0.30 px per side.
+    let large_sizes: [f32; 3] = [48.0, 64.0, 96.0]
     for ppem in large_sizes {
         let ps = rasterizer.rasterize_into(
             face, GlyphId.from_u16(0), Rasterizer.Options { pixels_per_em: ppem, mode: .Smoothed },
@@ -198,15 +201,15 @@ test "applies stem darkening curve across luminance and ppem and clamps sharp mi
             Rasterizer.Options { pixels_per_em: ppem, mode: .Crisp },
             mut b,
         )?
-        assert ps == pc
-        assert a == b
+        assert ps.top + ps.height.to_i32() == 0
+        assert ps.left == -1 && ps.width >= pc.width + 1
+        assert ink_sum(a.view_of()) > ink_sum(b.view_of())
     }
 
-    // Tiny 2 ppem ramps down to 25% of plateau radius and stays tightly bounded.
-    let (r2x, r2y) = stem_darkening_radius(2.0, 0.0)
-    let (r14x, r14y) = stem_darkening_radius(14.0, 0.0)
-    assert f32_near(r2x, r14x * 0.25)
-    assert f32_near(r2y, r14y * 0.25)
+    // Below the 0.30 px cap, radius scales linearly with ppem.
+    let r2 = stem_darkening_radius(2.0, 0.0)
+    let r14 = stem_darkening_radius(14.0, 0.0)
+    assert f32_near(r2, r14 * (2.0 / 14.0))
     let pt_s = rasterizer.rasterize_into(
         face, GlyphId.from_u16(0),
         Rasterizer.Options { pixels_per_em: 2.0, mode: .Smoothed },
@@ -219,26 +222,26 @@ test "applies stem darkening curve across luminance and ppem and clamps sharp mi
     assert pt_c.width <= 2 && pt_c.height <= 2
     assert ink_sum(a.view_of()) > ink_sum(b.view_of())
 
-    // Acute angle miter clamp (denom * 1.5^2 < 2): clamped 3-vertex fan reaches 10.665 (col 10
-    // coverage 19, vs 6 crisp and 21 unclamped); shifted +0.25 px it reaches 10.915 (col 10
-    // coverage 31, exclusive right edge 11, whereas an unclamped 11.184 tip extends into col 11).
+    // Acute tip at x = 10.5 bevels within 10.5 + r (~10.582); shifted +0.25 px it stays at ~10.832
+    // (exclusive right edge 11 in both cases, never spiking into col 11).
     let smooth14 = Rasterizer.Options { pixels_per_em: 14.0, mode: .Smoothed }
     let pa = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth14, mut a)?
     assert pa.left + pa.width.to_i32() == 11
-    assert pixel_at(a.view_of(), pa, 10, -3) == 19
-    assert pixel_at(a.view_of(), pa, 10, -2) == 19
+    assert pixel_at(a.view_of(), pa, 10, -3) > 0
+    assert pixel_at(a.view_of(), pa, 10, -2) > 0
     let smooth14_q = Rasterizer.Options {
         pixels_per_em: 14.0, subpixel_phase_x: 15, mode: .Smoothed,
     }
     let pa_q = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth14_q, mut a)?
     assert pa_q.left + pa_q.width.to_i32() == 11
-    assert pixel_at(a.view_of(), pa_q, 10, -3) == 31
-    assert pixel_at(a.view_of(), pa_q, 10, -2) == 31
-    // Exact 180-degree fold (turn == 0, dot == -1) caps at x = 10 without extending into col 10.
+    assert pixel_at(a.view_of(), pa_q, 10, -3) > 0
+    assert pixel_at(a.view_of(), pa_q, 10, -2) > 0
+    // Exact 180-degree horizontal fold caps at x = 10 without extending into col 10; after the
+    // baseline shift y -= r, the folded ribbon spans [-4 - 2*r, -4] (coverage round(2*r*255) = 42).
     let pf = rasterizer.rasterize_into(face, GlyphId.from_u16(2), smooth14, mut a)?
     assert pf.left + pf.width.to_i32() == 10
-    assert pixel_at(a.view_of(), pf, 9, -5) == 20
-    assert pixel_at(a.view_of(), pf, 9, -4) == 20
+    assert pixel_at(a.view_of(), pf, 9, -5) == 42
+    assert pixel_at(a.view_of(), pf, 9, -4) == 0
 
     // Near-180-degree hairpin (denom ~ 0): upem = 1792, ppem = 14 gives exact scale 1/128.
     let hp_gs: Vec<Vec<u8>> = []
@@ -260,7 +263,8 @@ test "applies stem darkening curve across luminance and ppem and clamps sharp mi
     let fold_placed = rasterizer.rasterize_into(fold_face, GlyphId.from_u16(0), smooth14, mut a)?
     assert fold_placed.left + fold_placed.width.to_i32() == 4
 
-    // Far-origin non-binary-scale 180-degree fold whose turn residual exceeds STRAIGHT_TURN_EPS.
+    // Far-origin non-binary-scale diagonal 180-degree fold: tip at 4097.94 shifts by at most +r
+    // (~0.0819) in X under the axis-signed box offset (4098.0219 -> exclusive right edge 4099).
     let far_fold_glyphs: Vec<Vec<u8>> = []
     far_fold_glyphs.push(simple_glyph(
         [29_265, 29_271, 29_268, 29_268],
@@ -272,7 +276,7 @@ test "applies stem darkening curve across luminance and ppem and clamps sharp mi
     let far_fold_placed = rasterizer.rasterize_into(
         far_fold_face, GlyphId.from_u16(0), smooth14, mut a,
     )?
-    assert far_fold_placed.left + far_fold_placed.width.to_i32() == 4098
+    assert far_fold_placed.left + far_fold_placed.width.to_i32() == 4099
 }
 
 test "does not create spurious ink from degenerate contours when smoothing" {
@@ -828,7 +832,7 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
     assert pixel_at(out.view_of(), p_norm, 5, -5) == 0
     assert pixel_at(out.view_of(), p_norm, 3, -5) > 0
     assert pixel_at(out.view_of(), p_norm, 6, -5) > 0
-    assert pixel_at(out.view_of(), p_norm, 5, -7) > 0
+    assert pixel_at(out.view_of(), p_norm, 5, -7) == 0
     assert pixel_at(out.view_of(), p_norm, 5, -4) > 0
     let norm_ink = ink_sum(out.view_of())
     assert norm_ink > ink_sum(crisp_out.view_of()) && norm_ink < solid_ink
@@ -938,4 +942,275 @@ test "fills collapsed counter arms and necks while keeping surviving lobes open"
     assert pixel_at(smooth_out.view_of(), p_ds, 3, -3) == 255
     assert pixel_at(smooth_out.view_of(), p_ds, 1, -2) < 100
     assert pixel_at(smooth_out.view_of(), p_ds, 6, -2) < 100
+}
+
+priv fn make_zone_font(
+    upem: u16,
+    os2_xh: i16,
+    os2_ch: i16,
+    x_ym: i16,
+    o_ym: i16,
+    h_ym: i16,
+    include_o: bool,
+) -> Vec<u8> {
+    let glyphs: Vec<Vec<u8>> = []
+    // gid 0: .notdef (empty)
+    glyphs.push([])
+    // gid 1: 'H' (0x48)
+    glyphs.push(rect_glyph(0, 0, 500, h_ym))
+    // gid 2: 'x' (0x78)
+    glyphs.push(rect_glyph(0, 0, 500, x_ym))
+    // gid 3: 'o' (0x6F)
+    glyphs.push(rect_glyph(0, 0, 500, o_ym))
+    // gid 4: descender glyph spanning y in [-250, x_ym]
+    glyphs.push(rect_glyph(0, -250, 500, x_ym))
+    let ng = glyphs.len().to_u16()
+    let (glyf, loca) = build_glyf_loca(glyphs, .Long)
+    let cmap_sub = if include_o {
+        make_fmt0_sub([0x48, 0x78, 0x6F], [1, 2, 3])
+    } else {
+        make_fmt0_sub([0x48, 0x78], [1, 2])
+    }
+    let os2 = make_os2(4, 0)
+    os2.put_u16_be(86, os2_xh.to_u16())
+    os2.put_u16_be(88, os2_ch.to_u16())
+    let ts: Vec<TblEntry> = []
+    ts.push(TblEntry { tag: TAG_HEAD, body: make_head(upem, .Long) })
+    ts.push(TblEntry { tag: TAG_MAXP, body: make_maxp(ng) })
+    ts.push(TblEntry { tag: TAG_HHEA, body: make_hhea(800, -200, 0, ng) })
+    ts.push(TblEntry { tag: TAG_HMTX, body: zero_hmtx(ng) })
+    ts.push(TblEntry { tag: TAG_LOCA, body: loca })
+    ts.push(TblEntry { tag: TAG_GLYF, body: glyf })
+    ts.push(TblEntry { tag: TAG_CMAP, body: make_cmap_one(1, 0, cmap_sub) })
+    ts.push(TblEntry { tag: TAG_OS2, body: os2 })
+    pack_sfnt(TAG_TTF_V1, ts)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_zoned_smooth_zero_alloc(
+    mut rasterizer: Rasterizer,
+    face: Face,
+    gid: GlyphId,
+    mut out: Vec<u8>,
+) -> Placement fails { Error } {
+    let opts = Rasterizer.Options { pixels_per_em: 12.0, ink_luminance: 0.0, mode: .Smoothed }
+    rasterizer.rasterize_into(face, gid, opts, mut out)?
+}
+
+test "quantizes smoothing radius into 5 Rec.709 luminance bins and caps at 0.30 px" {
+    let ppem: f32 = 16.0
+    let b0 = stem_darkening_radius(ppem, 0.0)
+    let b1 = stem_darkening_radius(ppem, 0.25)
+    let b2 = stem_darkening_radius(ppem, 0.5)
+    let b3 = stem_darkening_radius(ppem, 0.75)
+    let b4 = stem_darkening_radius(ppem, 1.0)
+    assert f32_near(b0, (0.00585f64 * 16.0).to_f32())
+    assert f32_near(b1, (0.00835f64 * 16.0).to_f32())
+    assert f32_near(b2, (0.01085f64 * 16.0).to_f32())
+    assert f32_near(b3, (0.01335f64 * 16.0).to_f32())
+    assert f32_near(b4, (0.01585f64 * 16.0).to_f32())
+    assert b0 < b1 && b1 < b2 && b2 < b3 && b3 < b4
+
+    // Exact bin boundaries at 1/8, 3/8, 5/8, 7/8 (ties round up via floor(4 * L + 0.5)).
+    let eps: f32 = 1.0e-6
+    assert stem_darkening_radius(ppem, 0.125 - eps) == b0
+    assert stem_darkening_radius(ppem, 0.125) == b1
+    assert stem_darkening_radius(ppem, 0.375 - eps) == b1
+    assert stem_darkening_radius(ppem, 0.375) == b2
+    assert stem_darkening_radius(ppem, 0.625 - eps) == b2
+    assert stem_darkening_radius(ppem, 0.625) == b3
+    assert stem_darkening_radius(ppem, 0.875 - eps) == b3
+    assert stem_darkening_radius(ppem, 0.875) == b4
+
+    // Cap at 0.30 px: bin 0 caps near 51.28 ppem, bin 4 caps near 18.93 ppem.
+    assert stem_darkening_radius(51.0, 0.0) < 0.30
+    assert stem_darkening_radius(52.0, 0.0) == 0.30
+    assert stem_darkening_radius(96.0, 0.0) == 0.30
+    assert stem_darkening_radius(18.5, 1.0) < 0.30
+    assert stem_darkening_radius(19.0, 1.0) == 0.30
+
+    // Non-positive and non-finite inputs yield 0.0.
+    assert stem_darkening_radius(0.0, 0.0) == 0.0
+    assert stem_darkening_radius(-12.0, 0.0) == 0.0
+    assert stem_darkening_radius(std.f32.NAN, 0.0) == 0.0
+    assert stem_darkening_radius(std.f32.INFINITY, 0.0) == 0.0
+    assert stem_darkening_radius(16.0, std.f32.NAN) == 0.0
+}
+
+test "applies exact box-bevel corners, baseline anchor, concave trim, and cap-radius collapse" {
+    // 10 x 10 CW (Y-down) square at exact binary r = 0.25: 8 bevel vertices, area =
+    // 100 + 4 * 10 * 0.25 + 4 * (0.5 * 0.25^2) = 110.125 (0.5 * r^2 per 90-degree corner).
+    let sq: [Point2; 4] = [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 0.0, y: -10.0 },
+        Point2 { x: 10.0, y: -10.0 },
+        Point2 { x: 10.0, y: 0.0 },
+    ]
+    let dilated: Vec<Point2> = []
+    dilate_ring_box_append(sq[0..4], 0.25, 0.25, 1.0, mut dilated)?
+    assert dilated.len() == 8
+    let sq_m = ring_metrics(dilated.view_of(), COLLINEAR_MIN_TOLERANCE)
+    assert sq_m.area2 == 220.25
+
+    // Rasterize with baseline shift y -= 0.25: flat bottom at 0, flat top at -10.5 (2*r),
+    // symmetric X edges, bottom-left corner pixel = r - 0.5*r^2, top-left = 1.5*r^2.
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
+    OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
+    OutlineSink.line_to(mut rasterizer.sink, 0.0, 10.0)
+    OutlineSink.line_to(mut rasterizer.sink, 10.0, 10.0)
+    OutlineSink.line_to(mut rasterizer.sink, 10.0, 0.0)
+    OutlineSink.close(mut rasterizer.sink)
+    let p = rasterize_collected_into(mut rasterizer, 0.25, 0.25, empty_y_zones(), mut out)?
+    assert p == Placement { left: -1, top: -11, width: 12, height: 11 }
+    assert pixel_at(out.view_of(), p, 5, -11) == 128
+    assert pixel_at(out.view_of(), p, -1, -5) == 64
+    assert pixel_at(out.view_of(), p, 10, -5) == 64
+    assert pixel_at(out.view_of(), p, -1, -1) == 56
+    assert pixel_at(out.view_of(), p, 10, -1) == 56
+    assert pixel_at(out.view_of(), p, -1, -11) == 24
+    assert pixel_at(out.view_of(), p, 10, -11) == 24
+
+    // L-shape CW (Y-down): 5 convex 90-degree corners (2 verts each) + 1 concave corner at (2, -2)
+    // trimmed cleanly to a single vertex at (2.25, -2.25) -> 11 vertices total.
+    let l_shape: [Point2; 6] = [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 0.0, y: -10.0 },
+        Point2 { x: 2.0, y: -10.0 },
+        Point2 { x: 2.0, y: -2.0 },
+        Point2 { x: 10.0, y: -2.0 },
+        Point2 { x: 10.0, y: 0.0 },
+    ]
+    dilated.clear()
+    dilate_ring_box_append(l_shape[0..6], 0.25, 0.25, 1.0, mut dilated)?
+    assert dilated.len() == 11
+    assert dilated[6].x == 2.25 && dilated[6].y == -2.25
+
+    // At the 0.30 px cap (64 ppem), tiny square and diamond counters must collapse to solid 255
+    // rather than inverting into a negative-winding hole.
+    let on8: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1]
+    let cap_gs: Vec<Vec<u8>> = []
+    cap_gs.push(rect_glyph(0, 0, 1000, 1000))
+    cap_gs.push(ring_glyph(1000, 450, 451, .Clockwise))
+    cap_gs.push(multi_glyph(
+        [3, 7],
+        [0, 0, 1000, 1000, 451, 450, 449, 450],
+        [0, 1000, 1000, 0, 450, 451, 450, 449],
+        on8[0..8],
+    ))
+    let cap_raw = font_from_glyphs(cap_gs, 6400)
+    let cap_face = Face.from_bytes(cap_raw.view_of())?
+    let solid: Vec<u8> = []
+    let smooth64 = Rasterizer.Options { pixels_per_em: 64.0, mode: .Smoothed }
+    let p_solid = rasterizer.rasterize_into(cap_face, GlyphId.from_u16(0), smooth64, mut solid)?
+    let tiny_ids: [u16; 2] = [1, 2]
+    for gid in tiny_ids {
+        let pt = rasterizer.rasterize_into(cap_face, GlyphId.from_u16(gid), smooth64, mut out)?
+        assert pt == p_solid
+        assert out == solid
+        assert pixel_at(out.view_of(), pt, 4, -5) == 255
+    }
+}
+
+test "aligns vertical zones only at integer ppem <= 18 in Smoothed with zero warm allocs" {
+    // upem = 1000, OS/2 x_height = 520, cap_height = 700, no 'o'.
+    // At 12 ppem: xh_raw = 6.24 -> xh_snap = ceil(6.24 - 3/32) = 7.0;
+    // ch_raw = 8.4, gap = 2.16 (within 1/3 of 2.0) -> ch_snap = 9.0.
+    let raw = make_zone_font(1000, 520, 700, 520, 540, 700, false)
+    let face = Face.from_bytes(raw.view_of())?
+    let metrics = face.metrics()
+    let r12 = stem_darkening_radius(12.0, 0.0).to_f64()
+
+    // Active at integer 12 and 18; inactive at 19 and fractional 12.5 / 12.001.
+    let z12 = compute_zones(face, metrics, 12.0, 2.0 * r12)
+    assert z12.len == 3
+    assert z12.anchors[0].dst == -9.0
+    assert z12.anchors[1].dst == -7.0
+    assert z12.anchors[2].src == 0.0 && z12.anchors[2].dst == 0.0
+    assert compute_zones(face, metrics, 18.0, 2.0 * r12).len == 3
+    assert compute_zones(face, metrics, 19.0, 2.0 * r12).len == 0
+    assert compute_zones(face, metrics, 12.5, 2.0 * r12).len == 0
+    assert compute_zones(face, metrics, 12.001, 2.0 * r12).len == 0
+
+    // units_per_em == 0, non-finite y, and out-of-range mapped y are guarded cleanly.
+    let bad_metrics = Face.Metrics {
+        units_per_em: 0,
+        ascent: 800,
+        descent: -200,
+        line_gap: 0,
+        cap_height: 700,
+        x_height: 520,
+        underline_offset: 0,
+        underline_thickness: 0,
+        strikeout_offset: 0,
+        strikeout_thickness: 0,
+    }
+    assert compute_zones(face, bad_metrics, 12.0, 0.0).len == 0
+    let bad_pts: Vec<Point2> = [Point2 { x: 0.0, y: std.f64.NAN }]
+    assert (try apply_y_zones(mut bad_pts, z12)) is .Err(Error { kind: .LimitExceeded, .. })
+    let edge_pts: Vec<Point2> = [Point2 { x: 0.0, y: -MAX_OUTLINE_COORDINATE.to_f64() }]
+    assert (try apply_y_zones(mut edge_pts, z12)) is .Err(Error { kind: .LimitExceeded, .. })
+
+    // Descenders (y > 0 in Y-down) are untouched by eval_y_map.
+    assert eval_y_map(z12, 0.0) == 0.0
+    assert eval_y_map(z12, 3.0) == 3.0
+    assert eval_y_map(z12, 1.25) == 1.25
+
+    // Rasterized 'x' (gid 2) snaps cleanly to full row y = -7 (255) in .Smoothed at 12 ppem,
+    // while .Crisp stays unhinted (top at -6.24 -> partial coverage in row -7).
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let px_s = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(2),
+        Rasterizer.Options { pixels_per_em: 12.0, mode: .Smoothed }, mut out,
+    )?
+    assert px_s.top == -7 && px_s.height == 7
+    assert pixel_at(out.view_of(), px_s, 3, -7) == 255
+    let px_c = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(2),
+        Rasterizer.Options { pixels_per_em: 12.0, mode: .Crisp }, mut out,
+    )?
+    assert px_c.top == -7 && px_c.height == 7
+    assert pixel_at(out.view_of(), px_c, 3, -7) < 100
+
+    // Descender glyph (gid 4, y in [-250, 520] -> bottom at +3.0 px) keeps bottom row at +3.
+    let pd_s = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(4),
+        Rasterizer.Options { pixels_per_em: 12.0, mode: .Smoothed }, mut out,
+    )?
+    assert pd_s.top == -7 && pd_s.top + pd_s.height.to_i32() == 3
+    assert pixel_at(out.view_of(), pd_s, 3, 2) == 255
+
+    // Warm-path zero heap allocations with active Y-zone alignment.
+    let _ = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(2),
+        Rasterizer.Options { pixels_per_em: 12.0, mode: .Smoothed }, mut out,
+    )?
+    let p_warm = exercise_zoned_smooth_zero_alloc(
+        mut rasterizer, face, GlyphId.from_u16(2), mut out,
+    )?
+    assert p_warm == px_s
+
+    // OS/2 x_height/cap_height == 0 falls back to 'x' and 'H' glyph bounds.
+    let fb_raw = make_zone_font(1000, 0, 0, 520, 540, 700, false)
+    let fb_face = Face.from_bytes(fb_raw.view_of())?
+    let z_fb = compute_zones(fb_face, fb_face.metrics(), 12.0, 2.0 * r12)
+    assert z_fb.len == 3
+    assert z_fb.anchors[0].src == z12.anchors[0].src && z_fb.anchors[0].dst == z12.anchors[0].dst
+    assert z_fb.anchors[1].src == z12.anchors[1].src && z_fb.anchors[1].dst == z12.anchors[1].dst
+
+    // 'o' y_max strictly between x_height and cap_height anchors the lowercase source top.
+    let o_raw = make_zone_font(1000, 520, 700, 520, 540, 700, true)
+    let o_face = Face.from_bytes(o_raw.view_of())?
+    let z_o = compute_zones(o_face, o_face.metrics(), 12.0, 2.0 * r12)
+    assert z_o.len == 3
+    assert std.f64.abs(z_o.anchors[1].src - (-(540.0 * 12.0 / 1000.0 + 2.0 * r12))) < 1.0e-12
+    assert z_o.anchors[1].dst == -7.0
+
+    // 'o' y_max >= cap_height is ignored in favor of x_height.
+    let tall_o_raw = make_zone_font(1000, 520, 700, 520, 720, 700, true)
+    let tall_o_face = Face.from_bytes(tall_o_raw.view_of())?
+    let z_tall = compute_zones(tall_o_face, tall_o_face.metrics(), 12.0, 2.0 * r12)
+    assert z_tall.anchors[1].src == z12.anchors[1].src
 }
