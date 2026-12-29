@@ -355,7 +355,7 @@ priv fn pkg_git_parse_u64_ascii(raw: Vec<u8>, start: u64, end: u64) -> Option<u6
     .Some(acc)
 }
 
-priv fn pkg_git_write_manifest_file(dest_path: str, mode: str, body: [u8]) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+priv fn pkg_git_write_manifest_file(dest_path: str, mode: str, body: [u8]) needs { std.sys.Fs } fails { PkgFault } {
     let parent = blood.drive_core.path_parent_dir(dest_path)
     if parent != "" {
         try { std.sys.Fs.make_dir_all(parent)? } catch {
@@ -372,8 +372,8 @@ priv fn pkg_git_write_manifest_file(dest_path: str, mode: str, body: [u8]) needs
         }
     }
     if mode == "100755" && !std.os.windows() {
-        try { std.os.fchmod(fd.borrow().raw_fd(), 0o755u32)? } catch {
-            std.os.Errno { code } => fail PkgFault { why: "cannot set mode on manifest file: ${blood.drive_core.io_code_text(dest_path, code)}" }
+        try { std.sys.set_file_mode(fd, 0o755u32)? } catch {
+            err => fail PkgFault { why: "cannot set mode on manifest file: ${blood.drive_core.io_error_text(err, dest_path)}" }
         }
     }
 }

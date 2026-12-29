@@ -1,0 +1,30 @@
+/// Tests for `compiler/drive/pkg_git/tree.blood` manifest extraction.
+namespace blood.drive
+
+test "pkg_git_write_manifest_file propagates 100755 mode failure on non-native Fs" {
+    if std.os.windows() {
+        std.test.skip("POSIX 100755 mode check skipped on Windows")
+        return
+    }
+    provide { std.sys.MemFs } {
+        let ok_path = "/ws/package.blood"
+        pkg_git_write_manifest_file(ok_path, "100644", std.bytes.of_str("Package {}\n"))?
+        assert std.sys.Fs.read_text(ok_path)? == "Package {}\n"
+
+        let exec_path = "/ws/exec.blood"
+        let res = try pkg_git_write_manifest_file(exec_path, "100755", std.bytes.of_str("x"))
+        let .Err(PkgFault { why }) = res else { assert false; return }
+        assert why.contains("cannot set mode on manifest file")
+        assert why.contains(exec_path)
+    }
+    if !(std.os.target() is .Wasm) {
+        provide { std.os.Libc, std.sys.SystemFs } {
+            let root = std.os.temp_dir("/tmp", "blood-pkg-git-tree")?
+            defer pkg_git_remove_tree(root)
+            let p = "$root/package.blood"
+            pkg_git_write_manifest_file(p, "100755", std.bytes.of_str("Package {}\n"))?
+            let st = std.sys.Fs.stat(p)?
+            assert (st.mode & 0o777u16) == 0o755u16
+        }
+    }
+}
