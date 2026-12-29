@@ -1101,8 +1101,7 @@ pub struct ClientConfig {
     pub client_identity: Option<ClientIdentity> = .None
 }
 
-/// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
-/// reusable `Client` starts a handshake.
+/// Each handshake shares the roots and any client signing key, and owns its other settings.
 priv struct ClientHandshakeConfig {
     priv server_name: ServerName
     priv roots: std.sync.Shared<TrustStore>

@@ -103,7 +103,7 @@ priv struct TrafficState {
     priv inbox: std.bytes.Bytes
     /// Set by the peer's close_notify: nothing it sends afterwards is read.
     priv peer_closed: bool
-    /// Verified peer leaf DER (server on a client, client on an mTLS server).
+    /// Verified client leaf DER, retained only on an authenticated server session.
     priv peer_cert: Option<Vec<u8>> = .None
     /// When `tx` ends in a `KeyUpdate(update_not_requested)` this session appended, the byte
     /// length of `tx` and the answer's final 16-byte AEAD tag. While `.Some(saved)` with

@@ -503,9 +503,7 @@ priv fn decode(msg: [u8]) -> CertificateRequest fails { RuleBroken } {
                 while list.at < list.end {
                     let code = hs_u16(mut list, msg)?
                     if SigScheme.from_code(code) is .Some(scheme) {
-                        let duplicate = false
-                        for present in schemes { if present == scheme { duplicate = true } }
-                        if !duplicate { schemes.push(scheme) }
+                        if !schemes.contains(scheme) { schemes.push(scheme) }
                     }
                 }
             }

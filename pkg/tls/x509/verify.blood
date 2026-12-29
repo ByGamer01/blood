@@ -334,7 +334,7 @@ priv fn x509_ed25519(key: [u8], msg: [u8], sig: [u8]) fails { BadSignature } {
     if !(std.crypto.ed25519_verify_bytes(array32(key), msg, sig) is std.crypto.SignatureCheck.Valid) { fail BadSignature {} }
 }
 
-/// A server path that verified: its leaf, parsed, and how many certificates the path holds
+/// A verified certificate path: its leaf, parsed, and how many certificates the path holds
 /// below its anchor.
 @derive(Copy)
 pub struct Verified { pub leaf: Cert, pub chain_len: u8 }
@@ -447,7 +447,9 @@ priv fn verify_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Span>, n
     let leaf: Cert = Cert.parse(leaf_der)?
     if x509_leaf_fault(leaf, when, purpose) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
     if name is .Some(server_name) {
-        let covered: bool = try { x509_covers(leaf, leaf_der, server_name)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+        let covered = x509_covers(leaf, leaf_der, server_name) catch {
+            BadDer => fail CertRejected { fault: .BadEncoding, depth: 0 }
+        }
         if !covered { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
     }
     let sent: Vec<X509Sent> = Vec.with_capacity<X509Sent>(certs.len() - 1)
@@ -464,7 +466,7 @@ pub fn verify_client_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Sp
     verify_chain(roots, src, certs, .None, now, .ClientAuth)?
 }
 
-/// A certificate on the path being built: where it sits in the bytes the server sent, and what
+/// A certificate on the path being built: where it sits in the bytes the peer sent, and what
 /// it parsed to. Its ranges are ranges of its own bytes.
 @derive(Copy)
 priv struct X509Link { priv at: std.bytes.Span, priv cert: Cert }
@@ -515,7 +517,7 @@ priv fn x509_leaf_fault(leaf: Cert, when: i64, purpose: X509Purpose) -> Option<C
 }
 
 /// Usage policy shared with static identity configuration, which has no validation clock.
-priv fn x509_leaf_policy(leaf: Cert, purpose: X509Purpose = .ServerAuth) -> Option<CertError> {
+priv fn x509_leaf_policy(leaf: Cert, purpose: X509Purpose) -> Option<CertError> {
     if leaf.ca { return .Some(CertError.CaAsLeaf) }
     // §4.2.1.10 confines nameConstraints to CA certificates.
     if leaf.name_constraints is .Some { return .Some(CertError.NameConstraints) }
@@ -578,7 +580,7 @@ priv fn x509_issuer_fault(cert: Cert, counted: u8, when: i64, purpose: X509Purpo
     x509_issuer_policy(cert, counted, purpose)
 }
 
-priv fn x509_issuer_policy(cert: Cert, counted: u8, purpose: X509Purpose = .ServerAuth) -> Option<CertError> {
+priv fn x509_issuer_policy(cert: Cert, counted: u8, purpose: X509Purpose) -> Option<CertError> {
     if !cert.ca { return .Some(CertError.NotCa) }
     if cert.key_usage is .Some(usage) {
         if !usage.key_cert_sign { return .Some(CertError.KeyUsage) }

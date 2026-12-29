@@ -686,17 +686,8 @@ test "wipes inline keys, IVs, secrets and transcript in place with srv_wipe_flig
                 assert flight.transcript.is_wiped()
                 srv_disarm_flight(move flight)
             }
-            ServerHandshakeState.WaitClientCertificate { flight } => {
-                srv_wipe_flight(mut flight)
-                srv_disarm_flight(move flight)
-                fail Error.Truncated { at: Phase.Certificate }
-            }
-            ServerHandshakeState.WaitClientCertificateVerify { flight, leaf } => {
-                srv_wipe_flight(mut flight)
-                srv_disarm_flight(move flight)
-                hs_end_leaf(move leaf)
-                fail Error.Truncated { at: Phase.CertificateVerify }
-            }
+            .WaitClientCertificate { flight } => fail sht_flight_truncated(move flight, .None, .Certificate)
+            .WaitClientCertificateVerify { flight, leaf } => fail sht_flight_truncated(move flight, .Some(leaf), .CertificateVerify)
             ServerHandshakeState.WaitClientHello { hello } => {
                 srv_end_hello(move hello)
                 fail Error.Truncated { at: Phase.ClientHello }

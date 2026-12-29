@@ -89,70 +89,6 @@ ChVEXS2Yn/Fs+36BMOFEShMQ
 -----END PRIVATE KEY-----
 "
 
-priv const MTLS_EKU_CLI: [u8; 21] = [0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]
-priv const MTLS_EKU_CLI_CRITICAL: [u8; 24] = [0x30, 0x16, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x01, 0x01, 0xff, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]
-
-@derive(Copy)
-priv enum MtlsClientEku { ClientAuth, CriticalClientAuth, ServerAuth }
-
-priv fn mtls_push_client_extensions(mut out: std.bytes.Bytes, uri: str, key_id: [u8], padding: u64, eku: MtlsClientEku) {
-    let wrap = xw_open(mut out, X509_EXTENSIONS)
-    let list = xw_open(mut out, DER_SEQUENCE)
-    xw_push_aki(mut out, key_id)
-    out.push_bytes(XW_BC_EE)
-    out.push_bytes(XW_KU_EE)
-    match eku {
-        .ClientAuth => out.push_bytes(MTLS_EKU_CLI)
-        .CriticalClientAuth => out.push_bytes(MTLS_EKU_CLI_CRITICAL)
-        .ServerAuth => out.push_bytes(XW_EKU_SRV)
-    }
-    let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x11], true)
-    let seq = xw_open(mut out, DER_SEQUENCE)
-    xw_push(mut out, X509_NAME_URI, uri)
-    xw_close(mut out, seq)
-    xw_push_ext_close(mut out, m)
-    if padding > 0 {
-        let extension = Vec.filled(padding, 0u8)
-        let unknown = xw_push_ext_header(mut out, [0x2a, 0x03, 0x04], false)
-        xw_push(mut out, DER_OCTET_STRING, extension.view_of())
-        xw_push_ext_close(mut out, unknown)
-    }
-    xw_close(mut out, list)
-    xw_close(mut out, wrap)
-}
-
-/// Deterministic local fixture issuance; no external test vectors are used.
-priv fn mtls_cert_client_leaf(uri: str, validity: CertValidity, ca_der: [u8], ca_key: [u8; 32], leaf_key: [u8; 32], serial: [u8; 16], padding: u64 = 0, eku: MtlsClientEku = .ClientAuth) -> Vec<u8> fails { CertWriteError } {
-    if validity.not_before.ns > validity.not_after.ns { fail CertWriteError.InvalidValidity }
-    if uri.is_empty() || std.bytes.find_byte(uri, 0, uri.len(), 0) < uri.len() || !std.bytes.is_ascii(uri) {
-        fail CertWriteError.BadHost
-    }
-    xw_check_key(ca_key)?
-    xw_check_key(leaf_key)?
-    let ca_pub: [u8; 65] = [0; 65]
-    defer zeroize_bytes(mut ca_pub)
-    let ca = xw_check_ca(ca_der, ca_key, .ClientAuth, mut ca_pub)?
-    let ca_ski = xw_ca_ski(ca, ca_der)?
-    let ser_at = xw_serial_start(serial)?
-    let fallback_kid: [u8; 20] = if ca_ski is .Some(_) { [0; 20] } else { xw_key_id_from_point(ca_pub) }
-    let key_id: [u8] = match ca_ski { .Some(span) => span_bytes(ca_der, span), .None => fallback_kid }
-    let leaf_pub: [u8; 65] = [0; 65]
-    p256_public_into(leaf_key, mut leaf_pub)
-    let out = std.bytes.Bytes.with_capacity(512 + ca.subject.len.to_u64() + key_id.len + uri.len() + padding)
-    let cert_body = xw_open(mut out, DER_SEQUENCE)
-    let tbs_body = xw_open(mut out, DER_SEQUENCE)
-    out.push_bytes(XW_V3)
-    xw_push_serial(mut out, serial, ser_at)
-    out.push_bytes(XW_SIG_ALG)
-    out.push_bytes(span_bytes(ca_der, ca.subject))
-    xw_push_validity(mut out, validity)
-    out.push_bytes(XW_EMPTY_SEQ)
-    xw_push_spki(mut out, leaf_pub)
-    mtls_push_client_extensions(mut out, uri, key_id, padding, eku)
-    xw_finish_signed(mut out, cert_body, tbs_body, ca_key)
-    out.into_vec()
-}
-
 priv struct MtlsPki {
     priv ca: Vec<u8>
     priv server: Vec<u8>
@@ -178,16 +114,10 @@ priv fn mtls_pki_at(validity: CertValidity) -> MtlsPki fails { CertWriteError } 
     })?
     MtlsPki {
         server: cert_leaf_p256("example.test", validity, ca.view_of(), MTLS_CA_KEY, MTLS_SERVER_KEY, mtls_serial(3))?,
-        client: mtls_cert_client_leaf(MTLS_URI, validity, ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(4))?,
-        other_client: mtls_cert_client_leaf(MTLS_URI, validity, other_ca.view_of(), MTLS_OTHER_CA_KEY, MTLS_OTHER_CLIENT_KEY, mtls_serial(5))?,
+        client: cert_client_leaf_p256(MTLS_URI, validity, ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(4))?,
+        other_client: cert_client_leaf_p256(MTLS_URI, validity, other_ca.view_of(), MTLS_OTHER_CA_KEY, MTLS_OTHER_CLIENT_KEY, mtls_serial(5))?,
         ca, other_ca,
     }
-}
-
-priv fn mtls_pki_client(validity: CertValidity, eku: MtlsClientEku) -> MtlsPki fails { CertWriteError } {
-    let pki = mtls_pki()?
-    pki.client = mtls_cert_client_leaf(MTLS_URI, validity, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(8), 0, eku)?
-    pki
 }
 
 priv fn mtls_roots(der: [u8]) -> TrustStore fails { CertRejected } {
@@ -208,8 +138,11 @@ priv fn mtls_client_config(pki: MtlsPki, identity: MtlsIdentity) -> ClientConfig
         let untrusted = identity is .Untrusted
         let leaf: [u8] = if untrusted { pki.other_client.view_of() } else { pki.client.view_of() }
         let ca: [u8] = if untrusted { pki.other_ca.view_of() } else { pki.ca.view_of() }
-        let key: [u8; 32] = if untrusted { MTLS_OTHER_CLIENT_KEY } else { MTLS_CLIENT_KEY }
-        let key_pem = p256_pkcs8_pem(key)?
+        let key_pem = if untrusted {
+            p256_pkcs8_pem(MTLS_OTHER_CLIENT_KEY)?
+        } else {
+            p256_pkcs8_pem(MTLS_CLIENT_KEY)?
+        }
         defer std.crypto.Wipe.wipe_in_place(mut key_pem)
         .Some(ClientIdentity.from_pem(mtls_chain(leaf, ca).view_of(), key_pem.view_of())?)
     } else {
@@ -218,17 +151,6 @@ priv fn mtls_client_config(pki: MtlsPki, identity: MtlsIdentity) -> ClientConfig
     ClientConfig {
         server_name: .Dns { name: "example.test" }, roots,
         alpn: [MTLS_ALPN], client_identity,
-    }
-}
-
-priv fn mtls_client_config_unchecked(pki: MtlsPki) -> ClientConfig fails { ServerConfigError, CertRejected, CertWriteError } {
-    let roots = mtls_roots(pki.ca.view_of())?
-    let key_pem = p256_pkcs8_pem(MTLS_CLIENT_KEY)?
-    defer std.crypto.Wipe.wipe_in_place(mut key_pem)
-    let key = ClientKey.from_server_key(ServerKey.from_pem(key_pem.view_of())?)
-    ClientConfig {
-        server_name: .Dns { name: "example.test" }, roots, alpn: [MTLS_ALPN],
-        client_identity: .Some(ClientIdentity { chain: [pki.client.clone(), pki.ca.clone()], key }),
     }
 }
 
@@ -479,7 +401,9 @@ test "TLS 1.3 mTLS authenticates a generated SPIFFE client leaf" {
     let pki = mtls_pki()?
     let auth = ClientAuth.Required { roots: mtls_roots(pki.ca.view_of())? }
     let (server_peer, client_peer) = mtls_tcp_mtls(pki, move auth)?
-    assert server_peer.peer_cert_der() is .Some(der) && std.bytes.eq(der, pki.client.view_of())
+    let .Some(der) = server_peer.peer_cert_der() else { assert false }
+    assert std.bytes.eq(der, pki.client.view_of())
+    assert Cert.parse(der)?.sans(der)? == [Cert.San.Uri(MTLS_URI.clone())]
     assert server_peer.alpn == .Some(MTLS_ALPN)
     assert client_peer.alpn == .Some(MTLS_ALPN)
     assert client_peer.suite == server_peer.suite
@@ -529,15 +453,15 @@ priv fn mtls_static_client(pki: MtlsPki, chain_pem: str, key_pem: str, scheme: S
     assert peer.peer_cert_der() is .Some(der) && std.bytes.eq(der, chain[0].view_of())
 }
 
-test "P-384 and RSA client certificates complete clientAuth handshakes" {
+test "an RSA client certificate completes a clientAuth handshake" {
     let pki = mtls_pki()?
-    mtls_static_client(pki, MTLS_P384_CERT, MTLS_P384_KEY, .EcdsaP384Sha384)?
     mtls_static_client(pki, MTLS_RSA_CERT, MTLS_RSA_KEY, .RsaPssRsaeSha256)?
 }
 
 test "TLS 1.3 optional client authentication rejects expired and future certificates" {
     for (validity, fault) in [(MTLS_EPOCH_VALIDITY, CertError.Expired), (MTLS_FUTURE_VALIDITY, CertError.NotYetValid)] {
-        let pki = mtls_pki_client(validity, .ClientAuth)?
+        let pki = mtls_pki()?
+        pki.client = cert_client_leaf_p256(MTLS_URI, validity, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(8))?
         let auth = ClientAuth.Optional { roots: mtls_roots(pki.ca.view_of())? }
         let error = mtls_reject(pki, move auth, MtlsOptions {})?
         assert error == .Cert { fault, depth: 0 }
@@ -545,8 +469,14 @@ test "TLS 1.3 optional client authentication rejects expired and future certific
 }
 
 test "TLS 1.3 optional client authentication rejects a serverAuth-only leaf" {
-    let pki = mtls_pki_client(MTLS_VALIDITY, .ServerAuth)?
-    let cfg = mtls_client_config_unchecked(pki)?
+    let pki = mtls_pki()?
+    // Bypass local clientAuth validation to exercise the remote verifier with the server leaf.
+    let roots = mtls_roots(pki.ca.view_of())?
+    let key = ClientKey.p256(MTLS_SERVER_KEY)?
+    let cfg = ClientConfig {
+        server_name: .Dns { name: "example.test" }, roots, alpn: [MTLS_ALPN],
+        client_identity: .Some(ClientIdentity { chain: [pki.server.clone(), pki.ca.clone()], key }),
+    }
     let listener = try {
         TlsServer.from_config(mtls_server_config(pki, ClientAuth.Optional { roots: mtls_roots(pki.ca.view_of())? })?)?
     } catch { error => { cfg.wipe(); fail error } }
@@ -555,11 +485,12 @@ test "TLS 1.3 optional client authentication rejects a serverAuth-only leaf" {
     assert error == .Cert { fault: .ExtendedKeyUsage, depth: 0 }
 }
 
-test "TLS 1.3 accepts a critical clientAuth extended key usage" {
-    let pki = mtls_pki_client(MTLS_VALIDITY, .CriticalClientAuth)?
-    let auth = ClientAuth.Required { roots: mtls_roots(pki.ca.view_of())? }
-    let (server_peer, _) = mtls_tcp_mtls(pki, move auth)?
-    assert server_peer.peer_cert_der() is .Some(der) && std.bytes.eq(der, pki.client.view_of())
+test "TLS 1.3 accepts a P-384 certificate with critical clientAuth extended key usage" {
+    let chain = cfg_chain_pem(MTLS_P384_CERT)?
+    let leaf = Cert.parse(chain[0].view_of())?
+    assert leaf.eku_critical
+    assert leaf.eku is .Some(eku) && eku.client_auth
+    mtls_static_client(mtls_pki()?, MTLS_P384_CERT, MTLS_P384_KEY, .EcdsaP384Sha384)?
 }
 
 test "client authentication rejects an empty trust store during configuration" {
@@ -587,7 +518,7 @@ test "TLS 1.3 rejects tampered and mismatched client CertificateVerify messages"
 
 priv fn mtls_verify_hex(chain: Vec<str>, anchors: Vec<str>) -> Result<Verified, CertRejected> {
     let roots = TrustStore.new()
-    let src = std.bytes.Bytes.new()
+    let src: Vec<u8> = []
     let spans: Vec<std.bytes.Span> = []
     for encoded in chain {
         let der = hex(encoded)
@@ -677,6 +608,8 @@ test "CertificateRequest validates framing and both signature extensions" {
         let type_at = exts.at
         let kind = hs_ext(hs_u16(mut exts, wire.view_of())?)
         let body = hs_vec(mut exts, wire.view_of(), 2)?
+        let list = hs_read_codes(wire.view_of(), body, 2)?
+        for scheme in SIG_SCHEMES { assert hs_u16(mut list, wire.view_of())? == scheme.code() }
         if kind is .Some(.SignatureAlgorithms) {
             sig_type_at = type_at
             sig_body_at = body.at
@@ -684,11 +617,9 @@ test "CertificateRequest validates framing and both signature extensions" {
         if kind is .Some(.SignatureAlgorithmsCert) {
             cert_seen = true
             cert_body_at = body.at
-            let list = hs_read_codes(wire.view_of(), body, 2)?
-            for scheme in SIG_SCHEMES { assert hs_u16(mut list, wire.view_of())? == scheme.code() }
             for code in SIG_CERT_ONLY { assert hs_u16(mut list, wire.view_of())? == code }
-            hs_done(list)?
         }
+        hs_done(list)?
     }
     assert cert_seen
 
@@ -720,44 +651,18 @@ test "server flights reject unexpected types at their actual phases" {
     let pki = mtls_pki()?
     let auth = ClientAuth.Required { roots: mtls_roots(pki.ca.view_of())? }
     let listener = TlsServer.from_config(mtls_server_config(pki, move auth)?)?
-    defer listener.close()
-    let cfg = mtls_client_config(pki, .Trusted)?
-    let c2s = std.bytes.Bytes.new()
-    let s2c = std.bytes.Bytes.new()
-    let client = match TlsHandshake.client(move cfg, [0x61; 32], MTLS_NOW).step(mut s2c, mut c2s)? {
-        .NeedMore { hs } => hs
-        .Established { session, .. } => {
-            session.abort()
-            fail Error.Protocol { rule: .UnexpectedMessage, at: .ClientHello }
-        }
-    }
-    defer { let _ = client.abort(); }
-    let server = listener.handshake_at([0x62; 32], MTLS_NOW)
-    let waiting = match server.step(mut c2s, mut s2c)? {
-        .NeedMore { hs } => hs
-        .Established { session, .. } => {
-            session.abort()
-            fail Error.Protocol { rule: .UnexpectedMessage, at: .ClientHello }
-        }
-    }
-    let ServerHandshake { state } = waiting
+    let cfg = try { mtls_client_config(pki, .Trusted)? } catch { error => { listener.close(); fail error } }
+    let MtlsWaiting { client, server, .. } = mtls_start(move cfg, move listener, MTLS_NOW)?
+    let _ = client.abort()
+    let ServerHandshake { state } = server
     let flight = match state {
         .WaitClientCertificate { flight } => flight
         .WaitClientHello { hello } => {
             srv_end_hello(move hello)
-            assert false
+            fail Error.Truncated { at: .ClientHello }
         }
-        .WaitClientCertificateVerify { flight, leaf } => {
-            srv_wipe_flight(mut flight)
-            srv_disarm_flight(move flight)
-            hs_end_leaf(move leaf)
-            assert false
-        }
-        .WaitClientFinished { flight } => {
-            srv_wipe_flight(mut flight)
-            srv_disarm_flight(move flight)
-            assert false
-        }
+        .WaitClientCertificateVerify { flight, leaf } => fail sht_flight_truncated(move flight, .Some(leaf), .CertificateVerify)
+        .WaitClientFinished { flight } => fail sht_flight_truncated(move flight, .None, .Finished)
     }
     for wait in [SrvFlightWait.Certificate, .CertificateVerify, .Finished] {
         flight.inbox.zeroize()
@@ -792,6 +697,13 @@ test "client identities share keys and release every handle" {
     let shared = identity.share()
     assert identity.key.shared.strong_count() == 2
     shared.wipe()
+    let roots = std.sync.Shared.new<TrustStore>(TrustStore.new())
+    let client = Client.from_shared(.Dns { name: "example.test" }, move roots, [], [], [.Secp384r1], .Some(identity.share()))
+    let hs = client.handshake([0x11; 32], MTLS_NOW)
+    client.close()
+    assert hs.state is .Start { plan } && plan.cfg.groups == [Group.Secp384r1]
+    assert identity.key.shared.strong_count() == 2
+    let _ = hs.abort()
     assert identity.key.shared.strong_count() == 1
     identity.wipe()
     assert mtls_bad_scalar(try ClientKey.p256([0; 32]))
@@ -801,7 +713,9 @@ test "client identities share keys and release every handle" {
 test "a client Certificate above 16 KiB fragments and completes" {
     let pki = mtls_pki()?
     let auth = ClientAuth.Required { roots: mtls_roots(pki.ca.view_of())? }
-    let large = mtls_cert_client_leaf(MTLS_URI, MTLS_VALIDITY, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(6), 20000)?
+    let uri = MTLS_URI.clone()
+    uri.push(std.text.repeat("a", 20000))
+    let large = cert_client_leaf_p256(uri, MTLS_VALIDITY, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(6))?
     let key_pem = p256_pkcs8_pem(MTLS_CLIENT_KEY)?
     defer std.crypto.Wipe.wipe_in_place(mut key_pem)
     let roots = mtls_roots(pki.ca.view_of())?
@@ -846,7 +760,9 @@ test "client identity constructors reject invalid chains and mismatched keys" {
     let deep: Vec<Vec<u8>> = []
     for _ in 0..X509_MAX_DEPTH + 1 { deep.push(pki.client.clone()) }
     assert mtls_identity_fault(try ClientIdentity.new(deep, ClientKey.p256(MTLS_CLIENT_KEY)?)) is .BadChain { fault: .ChainTooDeep, .. }
-    let large = mtls_cert_client_leaf(MTLS_URI, MTLS_VALIDITY, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(7), 70000)?
+    let uri = MTLS_URI.clone()
+    uri.push(std.text.repeat("a", HANDSHAKE_MAX_LEN - uri.len()))
+    let large = cert_client_leaf_p256(uri, MTLS_VALIDITY, pki.ca.view_of(), MTLS_CA_KEY, MTLS_CLIENT_KEY, mtls_serial(7))?
     let oversized = try ClientIdentity.new([large, pki.ca.clone()], ClientKey.p256(MTLS_CLIENT_KEY)?)
     assert mtls_identity_fault(oversized) == .ChainTooLarge
 }
