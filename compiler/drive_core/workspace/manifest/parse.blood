@@ -84,6 +84,9 @@ pub struct NativeUnitGroup {
     name: str = ""
     root: str = ""
     is_external: bool = false
+    /// Unpacked, SHA-256-verified `Ffi.archives` `include/` directories admitted alongside `root`
+    /// when confining an external package's C header reads. Never written in a manifest.
+    pub archive_roots: Vec<str> = []
 }
 
 priv fn pkg_ffi_add_counts(sec: LinkSpec, mut srcs: Set<str>, mut libs: Set<str>) {
@@ -111,10 +114,23 @@ pub fn pkg_ffi_summary(ffi: FfiSpec) -> str {
     "ffi ($sc $sw, $lc $lw)"
 }
 
+/// One pinned, SHA-256-verified prebuilt native archive declared in `Ffi.archives`.
+/// `target` is a canonical Blood short target name (such as `linux-x64` or `ios-sim-arm64`),
+/// `url` is an `https://` URL ending in `.tar.gz` or `.zip`, and `sha256` is 64 lowercase hex
+/// digits.
+@derive(Eq, bind.Pack)
+pub struct NativeArchiveSpec {
+    pub target: str
+    pub url: str
+    pub sha256: str
+}
+
 /// What a package may reach through FFI: the symbol names (exact, or a trailing-`*` prefix glob)
-/// its `extern service` and `@export` may write, and the link inputs per target OS.
+/// its `extern service` and `@export` may write, optional pinned per-target prebuilt native
+/// archives, and the link inputs per target OS.
 pub struct FfiSpec {
     symbols: Vec<str> = []
+    pub archives: Vec<NativeArchiveSpec> = []
     common: LinkSpec = LinkSpec {}
     macos: LinkSpec = LinkSpec {}
     linux: LinkSpec = LinkSpec {}
@@ -161,6 +177,12 @@ pub struct DepSpec {
     /// `allow_ffi` may define: a native callback is a root no Blood caller wires, so only the root
     /// manifest's own word lets a fetched package write one (`pkg_check_cached`).
     allow_callbacks: Vec<str> = []
+}
+
+/// Whether `d` names the built-in `std` package via a bare workspace edge rather than a
+/// workspace sibling, path edge, or external (locked) source.
+pub fn DepSpec.is_builtin_workspace_std(d: DepSpec) -> bool {
+    d.source is DepSource.Workspace && d.name == "std"
 }
 
 /// A root-only approval of a transitive dependency's authority (Law S1). A `Dep` imports; a
@@ -583,7 +605,15 @@ priv fn pkg_link_ok(section: str, field: str, v: str) -> bool {
 /// resolving it under its package (any absolute or checkout-relative dir); a manifest's own `-I`
 /// stays inside its package or one system header tree.
 pub fn c_flag_allowed(v: str, resolved: bool) -> bool {
-    if v == "-fobjc-arc" || v == "-fno-objc-arc" || v == "-fPIC" || v == "-fvisibility=hidden" || v == "-ffp-contract=off" || v == "-fno-fast-math" || v == "-fno-strict-aliasing" || v == "-fno-common" || v == "-fsigned-char" || v == "-funsigned-char" || v == "-pthread" || v == "-g" || v == "-w" { return true }
+    if v == "-fobjc-arc" || v == "-fno-objc-arc" || v == "-fPIC" || v == "-fvisibility=hidden"
+        || v == "-ffp-contract=off" || v == "-fno-fast-math" || v == "-fno-strict-aliasing"
+        || v == "-fno-common" || v == "-fwrapv" || v == "-ffunction-sections"
+        || v == "-fdata-sections" || v == "-fno-unwind-tables"
+        || v == "-fno-asynchronous-unwind-tables" || v == "-fno-exceptions" || v == "-fno-rtti"
+        || v == "-fsigned-char" || v == "-funsigned-char" || v == "-pthread" || v == "-g"
+        || v == "-w" {
+        return true
+    }
     if v.starts_with("-I") {
         let dir = v[2u64..v.len]
         if !resolved { return pkg_flag_dir(dir) }
@@ -721,6 +751,53 @@ priv fn pkg_flag_word(s: str, from: u64) -> bool {
     true
 }
 
+/// Decode `Ffi.archives`: pinned, SHA-256-verified per-target prebuilt native archives.
+priv fn pkg_ffi_archives(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> Vec<NativeArchiveSpec> fails { ManifestError } {
+    let out: Vec<NativeArchiveSpec> = []
+    let seen = Set.new<str>()
+    for it in pkg_list(tree, fields, "archives", "a list of Archive { target, url, sha256 }")? {
+        let af = pkg_fields(tree, it, "Archive", ["target", "url", "sha256"], .Some("archives"))?
+        let t_id = pkg_need(tree, it, af, "Archive", "target")?
+        let u_id = pkg_need(tree, it, af, "Archive", "url")?
+        let s_id = pkg_need(tree, it, af, "Archive", "sha256")?
+        let target = pkg_text(tree, t_id, "target")?
+        let parsed = try { Target.parse(target)? } catch {
+            TargetInvalid.Unrecognized { .. } => {
+                fail ManifestError.UnknownWord { at: tree.exprs[t_id.index()].span, field: "target", word: target.clone() }
+            }
+        }
+        let canon = native_archive_target_name(parsed)
+        if target != canon {
+            fail ManifestError.WrongShape {
+                at: tree.exprs[t_id.index()].span,
+                field: "target",
+                want: "canonical target name '$canon'",
+            }
+        }
+        if !seen.insert_str_view(target) {
+            fail ManifestError.DuplicateKey { at: tree.exprs[t_id.index()].span, field: "archives", key: target }
+        }
+        let url = pkg_text(tree, u_id, "url")?
+        if !native_archive_url_ok(url) {
+            fail ManifestError.WrongShape {
+                at: tree.exprs[u_id.index()].span,
+                field: "url",
+                want: "an https:// URL ending in .tar.gz or .zip with no userinfo, query, or fragment",
+            }
+        }
+        let sha256 = pkg_text(tree, s_id, "sha256")?
+        if !native_archive_sha256_ok(sha256) {
+            fail ManifestError.WrongShape {
+                at: tree.exprs[s_id.index()].span,
+                field: "sha256",
+                want: "64 lowercase hexadecimal digits",
+            }
+        }
+        out.push(NativeArchiveSpec { target, url, sha256 })
+    }
+    out
+}
+
 /// The `Ffi` a `.Some { value: .. }` holds, or the `Ffi { .. }` written directly.
 priv fn pkg_ffi_value(tree: blood.Surface, id: blood.SurfaceExprId) -> FfiSpec fails { ManifestError } {
     let (tag, _) = pkg_tag(tree, id, "Ffi", .Some("ffi"))?
@@ -729,10 +806,11 @@ priv fn pkg_ffi_value(tree: blood.Surface, id: blood.SurfaceExprId) -> FfiSpec f
         pkg_need(tree, id, some_fields, "Some", "value")?
     } else { id }
     let ffi = pkg_fields(
-        tree, target_id, "Ffi", ["symbols", "common", "macos", "linux", "windows"], .Some("ffi"),
+        tree, target_id, "Ffi", ["symbols", "archives", "common", "macos", "linux", "windows"], .Some("ffi"),
     )?
     FfiSpec {
         symbols: pkg_strs(tree, ffi, "symbols")?,
+        archives: pkg_ffi_archives(tree, ffi)?,
         common: pkg_link(tree, ffi, "common")?,
         macos: pkg_link(tree, ffi, "macos")?,
         linux: pkg_link(tree, ffi, "linux")?,
@@ -1141,19 +1219,48 @@ priv fn pkg_rel_has_hidden_or_empty_seg(rel: str) -> bool {
         || rel.contains("//") || rel.contains("/.")
 }
 
+/// Expansion depth of a wildcard `Workspace.members` entry.
+@derive(Copy)
+pub enum PkgWildcardDepth {
+    /// `*` or `<parent>/*`: direct non-dot child directories.
+    Direct
+    /// `**` or `<parent>/**`: all non-dot descendant directories.
+    Recursive
+}
+
+/// Wildcard depth and raw parent directory parsed from a `Workspace.members` entry.
+pub struct PkgMemberWildcard {
+    pub depth: PkgWildcardDepth
+    pub parent: str
+}
+
+/// Parses `*`, `**`, `<parent>/*`, or `<parent>/**` into its wildcard depth and raw parent
+/// directory (`.` for bare `*` and `**`). Returns `.None` for a plain member path.
+pub fn pkg_member_wildcard(member: str) -> Option<PkgMemberWildcard> {
+    if member == "**" { return .Some(PkgMemberWildcard { depth: .Recursive, parent: "." }) }
+    if member == "*" { return .Some(PkgMemberWildcard { depth: .Direct, parent: "." }) }
+    if member.ends_with("/**") {
+        let parent = member[0..member.len() - 3].clone()
+        return .Some(PkgMemberWildcard { depth: .Recursive, parent })
+    }
+    if member.ends_with("/*") {
+        let parent = member[0..member.len() - 2].clone()
+        return .Some(PkgMemberWildcard { depth: .Direct, parent })
+    }
+    .None
+}
+
 /// Whether `entry` is declared by `members`: an exact (folded) member entry, a single non-hidden
-/// non-escaping child covered by `<parent>/*`, or any non-hidden non-escaping descendant covered
-/// by `<parent>/**` / `**`.
+/// non-escaping child covered by `*` or `<parent>/*`, or any non-hidden non-escaping descendant
+/// covered by `**` or `<parent>/**`.
 priv fn pkg_workspace_default_covered(members: Vec<str>, entry: str) -> bool {
     let want = pkg_fold_dir(entry)
     for member in members {
         if pkg_has_nul(member) || member.contains("//") || pkg_member_escapes(member) { continue }
         if pkg_fold_dir(member) == want { return true }
-        let is_deep = member == "**" || member.ends_with("/**")
-        if !is_deep && !member.ends_with("/*") { continue }
-        let parent = if member == "**" { "." }
-            else if is_deep { pkg_fold_dir(member[0u64..member.len() - 3].clone()) }
-            else { pkg_fold_dir(member[0u64..member.len() - 2].clone()) }
+        let .Some(wild) = pkg_member_wildcard(member) else { continue }
+        let is_deep = wild.depth is .Recursive
+        let parent = pkg_fold_dir(wild.parent)
         if parent == "." {
             if want != "." {
                 if is_deep {
@@ -1174,8 +1281,8 @@ priv fn pkg_workspace_default_covered(members: Vec<str>, entry: str) -> bool {
 }
 
 /// Whether `entry` names a declared workspace member: a non-empty, well-formed, non-escaping,
-/// non-cache path covered by `members` (exact, `<parent>/*`, `<parent>/**`, or `**`). Shared by
-/// `default` validation and the load member hint so both use one exact membership predicate.
+/// non-cache path covered by `members` (exact, `*`, `<parent>/*`, `**`, or `<parent>/**`). Shared
+/// by `default` validation and the load member hint so both use one exact membership predicate.
 pub fn pkg_workspace_member_covers(members: Vec<str>, entry: str) -> bool {
     entry != ""
         && !pkg_has_nul(entry)
@@ -1271,7 +1378,11 @@ pub fn pkg_error_plain(err: ManifestError) -> str {
         ManifestError.ExpectedTag { want, .. } => "expected ${want}"
         ManifestError.MissingField { tag, name, .. } => "${tag} needs a field '${name}'"
         ManifestError.UnknownField { tag, name, .. } => "${tag} has no field '${name}'"
-        ManifestError.WrongShape { field, want, .. } => "'${field}' wants ${want}"
+        ManifestError.WrongShape { field, want, .. } => if (field == "deps" || field == "test_deps") && want.starts_with("dependency '") {
+            want.clone()
+        } else {
+            "'${field}' wants ${want}"
+        }
         ManifestError.Interpolated { field, .. } => "'${field}' is one literal, not a hole"
         ManifestError.DuplicateKey { field, key, .. } => if field == "grants" {
             "'grants' names '${key}' twice: keep one Grant per target package (keyed by the last name in 'via'), merge caps, allow_ffi, and allow_callbacks, and root 'via' in 'deps' when used outside tests"
