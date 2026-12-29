@@ -3020,6 +3020,101 @@ else
     printf 'skip  release metadata parity and compiler-plan checks (jq not installed)\n'
 fi
 
+# Keep the Windows cold-bootstrap baseline CPU pin and strict release-check gate wired.
+win_wf=$here/../.github/workflows/windows.yml
+if [ ! -f "$win_wf" ]; then
+    printf 'skip  .github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)\n'
+else
+    if awk '
+        /^  [a-zA-Z0-9_-]+:/ {
+            job = $1
+            sub(/:$/, "", job)
+            in_emit_step = 0
+            in_emit_env = 0
+            in_win_env = 0
+            next
+        }
+        /^[[:space:]]*#/ { next }
+        job == "cold-bootstrap-emit" {
+            if (/^      - name: Stage 1 \(K2\) emits x86_64-pc-windows-msvc LLVM IR/) { in_emit_step = 1; next }
+            if (in_emit_step && /^      - /) { in_emit_step = 0; in_emit_env = 0 }
+            if (in_emit_step && /^        env:/) { in_emit_env = 1; next }
+            if (in_emit_env && /^        [^ ]/) { in_emit_env = 0 }
+            if (in_emit_env && /^          BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) emit_cpu = 1
+            if (in_emit_step && /grep/ && /MANIFEST\.txt/) {
+                chk = $0
+                sub(/\|\|.*$/, "", chk)
+                if (chk ~ /-march=x86-64([^a-zA-Z0-9-]|$)/) emit_chk = 1
+            }
+        }
+        job == "cold-bootstrap-windows" {
+            if (/^    env:/) { in_win_env = 1; next }
+            if (in_win_env && /^    [^ ]/) { in_win_env = 0 }
+            if (in_win_env && /^      BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) win_cpu = 1
+        }
+        job == "cold-bootstrap-gate" {
+            if (/release-check/ && /--strict([[:space:]]|$)/ && /--name blood([[:space:]]|$)/ && /--target windows-x86_64([[:space:]]|$)/) gate_ok = 1
+        }
+        END {
+            if (emit_cpu && emit_chk && win_cpu && gate_ok) exit 0
+            printf "emit_cpu=%d emit_chk=%d win_cpu=%d gate_ok=%d\n", emit_cpu+0, emit_chk+0, win_cpu+0, gate_ok+0 > "/dev/stderr"
+            exit 1
+        }
+    ' "$win_wf" 2>"$work/win-wf.err"; then
+        pass "windows.yml cold-bootstrap pins BLOOD_CPU=x86-64 and runs the strict release gate"
+    else
+        total=$((total + 1))
+        fail=$((fail + 1))
+        printf 'FAIL  windows.yml cold-bootstrap is missing BLOOD_CPU=x86-64 or strict gate: %s\n' "$(cat "$work/win-wf.err")"
+    fi
+fi
+
+# Verify build-linux-compiler-release.sh fails closed (exit 2) when readelf fails on the sysroot probe.
+blcr=$here/build-linux-compiler-release.sh
+assert_ok "build-linux-compiler-release.sh calls check_sysroot_probe_elf" grep -qx 'check_sysroot_probe_elf' "$blcr"
+assert_ok "build-linux-compiler-release.sh calls check_probe_no_relr on probe.so" \
+    grep -q '^check_probe_no_relr "\$work/tmp/probe\.so" "sysroot shared-library probe"$' "$blcr"
+blcr_dir=$work/blcr-probe
+mkdir -p "$blcr_dir/bin" "$blcr_dir/w/tmp" || exit 2
+: > "$blcr_dir/w/tmp/probe"
+cat > "$blcr_dir/bin/readelf" <<'EOF'
+#!/bin/sh
+if [ "${STUB_READELF_FAIL:-}" = "$1" ]; then
+    exit 1
+fi
+case $1 in
+    -n) printf 'x86-64-v3\n' ;;
+    -d) [ "${STUB_READELF_RELR:-0}" = 1 ] && printf ' 0x0000000000000024 (RELR)\n' ;;
+    -V) ;;
+esac
+exit 0
+EOF
+chmod +x "$blcr_dir/bin/readelf" || exit 2
+{
+    printf 'set -eu\nwork=%s\ncross=0\nkeep=0\n' "$blcr_dir/w"
+    sed -n '/^die() {$/,/^}$/p' "$blcr"
+    sed -n '/^check_probe_no_relr() {$/,/^}$/p' "$blcr"
+    sed -n '/^check_sysroot_probe_elf() {$/,/^}$/p' "$blcr"
+    printf 'check_sysroot_probe_elf\n'
+} > "$blcr_dir/run.sh"
+run_ok "build-linux-compiler-release probe ELF check accepts clean probe" \
+    env PATH="$blcr_dir/bin:$PATH" sh "$blcr_dir/run.sh"
+for flag in -n -d -V; do
+    _pr_rc=0
+    env PATH="$blcr_dir/bin:$PATH" STUB_READELF_FAIL="$flag" sh "$blcr_dir/run.sh" >"$last_out" 2>"$last_err" || _pr_rc=$?
+    if [ "$_pr_rc" -eq 2 ] && grep -q "readelf $flag failed on sysroot probe binary" "$last_err"; then
+        pass "build-linux-compiler-release fails closed (exit 2) when readelf $flag fails"
+    else
+        bad "build-linux-compiler-release readelf $flag failure (rc=$_pr_rc, err=$(cat "$last_err"))"
+    fi
+done
+_pr_rc=0
+env PATH="$blcr_dir/bin:$PATH" STUB_READELF_RELR=1 sh "$blcr_dir/run.sh" >"$last_out" 2>"$last_err" || _pr_rc=$?
+if [ "$_pr_rc" -eq 2 ] && grep -q 'sysroot probe binary carries DT_RELR' "$last_err"; then
+    pass "build-linux-compiler-release rejects DT_RELR on sysroot probe binary (exit 2)"
+else
+    bad "build-linux-compiler-release DT_RELR rejection (rc=$_pr_rc, err=$(cat "$last_err"))"
+fi
 printf '\n'
 if [ "$fail" -gt 0 ]; then
     printf 'stage-compiler-share-test: FAILED: %s of %s check(s) failed\n' "$fail" "$total"

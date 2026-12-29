@@ -187,7 +187,7 @@ pub fn DescriptorMetadata.decode(
     bytes: [u8],
     options: DescriptorMetadata.Options,
 ) -> DescriptorMetadata fails { DescriptorMetadata.Error } {
-    let decoded = decode_descriptor_files(bytes, options.max_files, options.max_nesting_depth) catch {
+    let decoded = decode_descriptor_files(bytes, options.max_files, options.max_nesting_depth, .Metadata) catch {
         fault => fail metadata_error(fault)
     }
     let builder = MetadataBuilder {

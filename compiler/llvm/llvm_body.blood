@@ -109,7 +109,7 @@ pub fn push_core_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan, m
         | BirOp.RtStrFromParts { .. } | BirOp.RtSliceFromParts { .. } | BirOp.RtJobParts { .. } | BirOp.RtBufFromParts { .. }
         | BirOp.AtomicLoad { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. } | BirOp.AtomicCmpXchg { .. }
         | BirOp.AtomicFence { .. } | BirOp.AtomicAddr { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. }
-        | .VolatileLoad | .VolatileStore | BirOp.Park { .. } =>
+        | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.Fork { .. } =>
             push_runtime_op(mut e.out, mut fe, c, m, mut e.memo, op)?
         BirOp.StrLen { .. } | BirOp.StrSlice { .. } | BirOp.StrEq { .. } | BirOp.StrByte { .. }
         | BirOp.StrConcat { .. } | BirOp.StrPush { .. } | BirOp.StrFromChar { .. } | BirOp.StrFromUtf8Unchecked { .. }
@@ -146,7 +146,7 @@ priv fn emit_carry_arith(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule
     let a = reg_ssa(fe, lhs)
     let b = reg_ssa(fe, rhs)
     let cin = reg_ssa(fe, carry)
-    let base = ir_id("%areg_", dst.to_u64())
+    let base = reg_cell(fe, dst)
     let dty = body_reg_ty(c, dst)
     emit_ir4(mut out, fe, "  %ca_p1_~n = call { ~0, i1 } @llvm.~1.with.overflow.~0(~0 ~2, ~0 ~3)\n", n, ity, prefix, a, b)
     emit_ir1(mut out, fe, "  %ca_s1_~n = extractvalue { ~0, i1 } %ca_p1_~n, 0\n", n, ity)
@@ -700,6 +700,7 @@ pub struct FnFlow {
     pub prof: buf<str>,
     pub latch: buf<str>,
     pub lifetimes: Vec<LifetimeMark> = [],
+    priv block_lifetime_ends: Vec<BlockLifetimeEnd> = [],
     pub nowrap_adds: buf<u64> = std.buf.new(),
     pub nofull_pushes: buf<u64> = std.buf.new(),
     pub wide_muls: Vec<WideMulSite> = [],

@@ -79,8 +79,21 @@ priv fn open_regular(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.s
     move fd
 }
 
+/// Open `path` read-only with `.ReadNonBlockNoFollow` and return both the
+/// descriptor and the `stat_fd` snapshot proving it is a regular file, mapping
+/// non-regular entries to `DiskFault.Corrupt` and propagating `NotFound` and
+/// other `IoError`s unchanged.
+priv fn open_regular_read_stat(
+    path: str,
+) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(pair) = open_regular_stat(path, .ReadNonBlockNoFollow, .None, .Normalize)?
+        else { fail DiskFault.Corrupt }
+    move pair
+}
+
 fn open_regular_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    open_regular(path, .ReadNonBlockNoFollow)?
+    let (fd, _) = open_regular_read_stat(path)?
+    move fd
 }
 
 fn open_regular_rw_create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -586,6 +599,7 @@ priv fn swap_checkpoint(
 }
 
 priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sys.FileId>, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    s.read_epoch += 1
     let staged = stage_checkpoint(s, publish, outer, mut cuts)?
     let next = staged.meta
     let tmp_obj = staged.objects_tmp
@@ -700,6 +714,7 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     // pages below preserves failed-`audit` invariants.
     if !is_pure_compaction_shape(latest, inv.base, inv.frames.view_of()) { return false }
     if inv.count != s.durable_count || (s.sparse && inv.latest != s.latest) { fail DiskFault.Corrupt }
+    s.read_epoch += 1
     s.anchor = latest
     s.base = move inv.base
     s.frames = move inv.frames
@@ -716,6 +731,7 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
 }
 
 priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    s.read_epoch += 1
     // A pure checkout or fast-forward can select a historical descriptor
     // without touching its pages. Admit it to the same standard as recover
     // before allowing the ref to move. Close `fd` before `swap_checkpoint`
@@ -826,10 +842,14 @@ pub fn Session.compact(mut s: Session, mut cuts: Cuts) needs { std.sys.Fs, std.s
     retry_on_superseded(mut s, .None, mut cuts, true)?
 }
 
-/// Outcome of [[Session.reset_stale_backing]].
+/// Outcome of [[Session.reset_stale_backing]]. `Kept` guarantees the session is detached, at
+/// generation 0, or had its backing pin probed as ready without an incarnation rotation.
+/// `Skipped` means a precondition stopped before probing the pin, so callers must still check
+/// [[Session.backing_status]].
 @derive(Copy, Eq)
 pub enum Session.BackingReset {
     Kept,
+    Skipped,
     Reset,
     Superseded,
 }
@@ -998,12 +1018,12 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
         return .Kept
     }
     if s.anchor.fence.scope != branch_scope(writer, branch) || s.store.writer != writer {
-        return .Kept
+        return .Skipped
     }
     if s.store.fence() != s.anchor.fence || s.store.pages.staged().len() != 0 {
-        return .Kept
+        return .Skipped
     }
-    let .Some(next_format) = next_incarnation(s.anchor.format) else { return .Kept }
+    let .Some(next_format) = next_incarnation(s.anchor.format) else { return .Skipped }
     let fast_mismatch = try {
         backing_pin_is_stale(read_backing_seal(s.dir, want_seal, s.std_backing_dir)?, want_seal)
     } catch {
@@ -1027,6 +1047,7 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     if prior != s.anchor { return .Superseded }
     let live_pin = verify_backing_seal_for_reset(s.dir, want_seal, s.std_backing_dir)?
     if !backing_pin_is_stale(live_pin, want_seal) { return .Kept }
+    s.read_epoch += 1
     let old = prior.format
     let fresh = Store.new(writer, branch)
     let seed = Anchor {
