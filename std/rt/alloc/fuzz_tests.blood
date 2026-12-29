@@ -173,8 +173,37 @@ priv fn fz_check_small_slice(seg: u64, s: u64, d: u64, mut acc: FzHeapAcc) -> Op
         lf_len += 1
     }
 
-    if used + free_len + lf_len != cap {
-        return .Some("small: used + free + local_free != capacity")
+    let purged_len: u64 = 0
+    let pm = std.rt.cell_load_at<u16>(d + SD_PURGED_4K).to_u64()
+    if pm != 0 && (flags & PAGE_FLAG_IN_FULL) != 0 {
+        return .Some("small: BIN_FULL page has purged subpages")
+    }
+    let pk: u64 = 0
+    while pk < 16 {
+        if (pm & (1u64 << pk)) != 0 {
+            if ((pk + 1) << 12) > cap * bsz && cap != res {
+                return .Some("small: purged subpage crosses unextended capacity")
+            }
+            let (fi, ei) = page_sub4k_range(pk, bsz, cap)
+            if ei <= fi {
+                return .Some("small: purged subpage has empty block range")
+            }
+            let pi = fi
+            while pi < ei {
+                let wi = pi >> 6
+                let bit = 1u64 << (pi & 63)
+                if (seen[wi] & bit) != 0 {
+                    return .Some("small: purged subpage overlaps free/local_free")
+                }
+                seen[wi] = seen[wi] | bit
+                purged_len += 1
+                pi += 1
+            }
+        }
+        pk += 1
+    }
+    if used + free_len + lf_len + purged_len != cap {
+        return .Some("small: used + free + local_free + purged != capacity")
     }
 
     // Check `xthread_free` tag and, when quiescent, verify queued nodes are distinct and in-bounds.
@@ -826,7 +855,61 @@ priv fn fz_check_global_invariants(g: u64) -> Option<str> {
     if total_segs != std.rt.atomic_load_at<u64>(g + G_STAT_SEG_COUNT, std.sync.Ordering.Relaxed) {
         return .Some("global: G_STAT_SEG_COUNT mismatch")
     }
-    if total_retained != stats().retained_idle_bytes {
+    let hc_cnt = std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed)
+    let hc_bytes = std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed)
+    if hc_cnt > HUGE_CACHE_CAP {
+        return .Some("global: huge_cache_count > HUGE_CACHE_CAP")
+    }
+    if hc_bytes > HUGE_CACHE_MAX_BYTES {
+        return .Some("global: huge_cache_bytes > HUGE_CACHE_MAX_BYTES")
+    }
+    let seen_hc: [u64; 12] = [0; 12]
+    let hcur = std.rt.cell_load_at<u64>(g + G_HUGE_CACHE_HEAD)
+    let hwalk: u64 = 0
+    let hsum: u64 = 0
+    while hcur != 0 {
+        if hwalk >= hc_cnt.to_u64() || hwalk >= 12 {
+            return .Some("global: huge_cache cycle or count overflow")
+        }
+        let hk: u64 = 0
+        while hk < hwalk {
+            if seen_hc[hk] == hcur {
+                return .Some("global: duplicate mapping in huge_cache")
+            }
+            hk += 1
+        }
+        seen_hc[hwalk] = hcur
+        if (hcur & SEG_OFF_MASK) != 0 {
+            return .Some("global: cached huge misaligned")
+        }
+        if std.rt.atomic_load_at<u64>(hcur + SEG_OWNER, std.sync.Ordering.Acquire) != 0 {
+            return .Some("global: cached huge owner != 0")
+        }
+        if std.rt.cell_load_at<u32>(hcur + SEG_KIND) != SEG_KIND_HUGE {
+            return .Some("global: cached huge kind != HUGE")
+        }
+        if std.rt.atomic_load_at<u32>(hcur + HUGE_STATE, std.sync.Ordering.Acquire) != HUGE_STATE_FREE {
+            return .Some("global: cached huge state != FREE")
+        }
+        let ml = std.rt.cell_load_at<u64>(hcur + SEG_MAP_LEN)
+        if ml == 0 || ml > HUGE_CACHE_MAX_ITEM
+            || std.rt.cell_load_at<u64>(hcur + SEG_OS_BASE) != hcur
+            || std.rt.cell_load_at<u64>(hcur + SEG_OS_LEN) != ml
+            || std.rt.cell_load_at<u32>(hcur + HUGE_SINGLE_VMA) != 1
+        {
+            return .Some("global: cached huge geometry mismatch")
+        }
+        if radix_get(g, hcur) {
+            return .Some("global: cached huge still in radix")
+        }
+        hsum += ml
+        hcur = std.rt.cell_load_at<u64>(hcur + SEG_NEXT)
+        hwalk += 1
+    }
+    if hwalk != hc_cnt.to_u64() || hsum != hc_bytes {
+        return .Some("global: huge_cache accounting mismatch")
+    }
+    if total_retained + hc_bytes != stats().retained_idle_bytes {
         return .Some("global: stats().retained_idle_bytes mismatch")
     }
     .None

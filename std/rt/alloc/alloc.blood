@@ -72,8 +72,8 @@ priv fn alloc_slow(size: u64, align: u64, zeroed: bool) -> u64 {
         return extent_alloc(h, size, eff_align, zeroed)
     }
 
-    // Fresh `mmap` / `VirtualAlloc` huge pages are guaranteed OS-zeroed.
-    huge_alloc(g, size, eff_align)
+    // Fresh OS huge mappings are zeroed; cached huge hits are zeroed inside `huge_alloc`.
+    huge_alloc(g, size, eff_align, zeroed)
 }
 
 // ---------------------------------------------------------------------------
@@ -727,6 +727,7 @@ pub fn set_scrub(enabled: bool) {
     std.rt.atomic_store_at<u32>(g + G_SCRUB_MODE, if enabled { 1 } else { 0 }, std.sync.Ordering.Release)
     if enabled {
         tls_disarm()
+        let _ = huge_cache_flush(g)
     } else if h != 0 && should_arm_tls(g) {
         tls_arm_heap(h)
     }
@@ -788,7 +789,7 @@ pub fn stats() -> Stats {
     Stats {
         mapped_bytes: std.rt.atomic_load_at<u64>(g + G_STAT_MAPPED, std.sync.Ordering.Relaxed),
         committed_bytes: std.rt.atomic_load_at<u64>(g + G_STAT_COMMITTED, std.sync.Ordering.Relaxed),
-        retained_idle_bytes: retained,
+        retained_idle_bytes: retained + std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed),
         huge_live_bytes: std.rt.atomic_load_at<u64>(g + G_STAT_HUGE_LIVE, std.sync.Ordering.Relaxed),
         seg_count: std.rt.atomic_load_at<u64>(g + G_STAT_SEG_COUNT, std.sync.Ordering.Relaxed),
         heap_count: hc,

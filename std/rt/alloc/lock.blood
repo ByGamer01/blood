@@ -347,6 +347,9 @@ priv fn atfork_child() {
     if std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) != LOCK_FREE {
         std.rt.cell_store_at<u64>(g + G_SEG_CACHE_HEAD, 0)
         std.rt.atomic_store_at<u32>(g + G_SEG_CACHE_COUNT, 0, std.sync.Ordering.Relaxed)
+        std.rt.cell_store_at<u64>(g + G_HUGE_CACHE_HEAD, 0)
+        std.rt.atomic_store_at<u64>(g + G_HUGE_CACHE_BYTES, 0, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(g + G_HUGE_CACHE_COUNT, 0, std.sync.Ordering.Relaxed)
         std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_CUR, 0)
         std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_END, 0)
         std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_CUR, 0)

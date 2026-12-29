@@ -90,6 +90,9 @@ priv const QUAR_MAX_ITEM: u64 = 1_048_576
 priv const QUAR_RING_BYTES: u64 = 8192
 
 priv const SEG_CACHE_CAP: u32 = 128
+priv const HUGE_CACHE_CAP: u32 = 12
+priv const HUGE_CACHE_MAX_ITEM: u64 = 33_554_432
+priv const HUGE_CACHE_MAX_BYTES: u64 = 67_108_864
 priv const RETAIN_CAP_MIN: u64 = 1_048_576
 priv const RETAIN_CAP_MAX: u64 = 67_108_864
 priv const PURGE_DECAY_NS: u64 = 1_000_000_000
@@ -184,6 +187,7 @@ priv const SD_DIRTY4K: u64 = 48
 priv const SD_SLICE_IDX: u64 = 50
 priv const SD_SLICE_IS_ZERO: u64 = 51
 priv const SD_EXTEND_STEP: u64 = 52
+priv const SD_PURGED_4K: u64 = 54
 priv const SD_XTHREAD_FREE: u64 = 64
 
 // ---------------------------------------------------------------------------
@@ -284,6 +288,11 @@ priv const G_FORK_RW: u64 = 320
 priv const G_FORK_LOCK: u64 = 324
 priv const G_FORK_OWNER_DEPTH: u64 = 328
 priv const G_FORK_OWNER_TID: u64 = 336
+
+// CL6 (384..447): bounded POSIX Tier 3 warm-mapping cache (guarded by G_LOCK).
+priv const G_HUGE_CACHE_HEAD: u64 = 384
+priv const G_HUGE_CACHE_BYTES: u64 = 392
+priv const G_HUGE_CACHE_COUNT: u64 = 400
 
 priv const G_EMPTY_PAGE_OFF: u64 = 512
 priv const G_HEAP_DIR_INLINE: u64 = 1024

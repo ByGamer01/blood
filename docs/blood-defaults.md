@@ -34,13 +34,13 @@ for HTTP/1.1, unless you raise `Config.max_headers`.
 Blood has no garbage collector and no hidden reference counts. Only types made for sharing, such as
 `Shared`, `Channel` and `Sink`, count references. A `str` of up to 23 bytes needs no allocation.
 
-Native targets use 4 MiB segments and 64 KiB slices (`wasm32` uses its own):
+Native uses 4 MiB segments, 64 KiB slices (`wasm32` uses its own):
 
 - **Up to 2,064 B:** per-thread 64 KiB pages (47 classes).
 - **Up to 4,128,704 B** (align <=64 KiB): 64 B extents, growing in place.
-- **Larger or wider:** direct OS maps, freed immediately.
-- **Retention:** 1 to 64 MiB of free slices per thread (1 s idle decay), detached on exit. Windows
-  and strict-overcommit Linux commit on demand and decommit on purge.
+- **Larger or wider:** direct OS maps (POSIX caches <=32 MiB, <=64 MiB total, 1 s decay).
+- **Retention:** 1-64 MiB/thread (purges >2x, 1 s decay), detached on exit. Windows and
+  strict-overcommit Linux commit on demand, decommit on purge.
 
 Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 

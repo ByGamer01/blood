@@ -568,6 +568,7 @@ priv fn ext_try_claim_existing(
     let min_avail = if g > EXT_MAX_FREE_G { (g - (GRANULES_PER_SLICE - 1)) >> 10 } else { 1 }
     let k_plain = (g + GRANULES_PER_SLICE - 1) >> 10
     raw_lock_acquire(h + HEAP_SLICE_LOCK)
+    let want_dirty = std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) >= (min_avail << SLICE_SHIFT)
     let cur = std.rt.cell_load_at<u64>(h + HEAP_CUR_SEG)
     let b_seg: u64 = 0
     let b_score: u64 = std.u64.MAX
@@ -600,6 +601,9 @@ priv fn ext_try_claim_existing(
                 let cm = std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK)
                 let rm = std.rt.cell_load_at<u64>(seg + SEG_REUSABLE_MASK)
                 let dm = std.rt.cell_load_at<u64>(seg + SEG_DIRTY_MASK)
+                if had && after_fit >= 8 && (fm & dm & cm & bit_not64(rm)) == 0 {
+                    cand = 0
+                }
                 while cand != 0 {
                     let s = std.u64.trailing_zeros(cand)
                     let inv = bit_not64(fm >> s)
@@ -631,11 +635,11 @@ priv fn ext_try_claim_existing(
                     }
                     let km = slice_run_mask(s, k)
                     let unready: u64 = if (km & (bit_not64(cm) | rm)) != 0 { 1 } else { 0 }
-                    let not_dirty: u64 = if (km & dm) != km { 1 } else { 0 }
-                    let score = (unready << 22) | (avail << 16) | (not_dirty << 14) | (k << 8) | seg_free
+                    let clean_k = k - std.u64.popcount(km & dm)
+                    let score = (unready << 28) | (clean_k << 22) | (avail << 16) | (k << 8) | seg_free
                     if score < b_score {
                         b_seg = seg; b_score = score; b_s = s; b_k = k; b_tail = tail_g; b_head = head_g; b_pad = pad_g
-                        if avail == k && k <= k_plain && unready == 0 {
+                        if avail == k && k <= k_plain && unready == 0 && (clean_k == 0 || !want_dirty) {
                             stop = true
                             break
                         }
@@ -643,7 +647,8 @@ priv fn ext_try_claim_existing(
                 }
                 if had && !stop {
                     after_fit += 1
-                    if after_fit >= 8 {
+                    let fit_cap: u64 = if want_dirty && b_score >= (1u64 << 22) { 32 } else { 8 }
+                    if after_fit >= fit_cap {
                         stop = true
                     }
                 }
@@ -932,4 +937,57 @@ priv fn extent_try_realloc_inplace(h: u64, seg: u64, ptr: u64, new_size: u64, al
         }
     }
     (false, old_usable)
+}
+
+/// `trim()`-only purge of wholly-free interior OS pages inside Tier 2 TLSF free
+/// extents (preserving the 32 B header/links and 8 B footer). Clears `SD_DIRTY4K`
+/// bits strictly after `os_purge` returns `.Zeroed` so repeated trims are
+/// idempotent and `alloc_zeroed` skips zeroing them. Caller holds exclusive
+/// `LIVE` or `REAPING` ownership of `h` on Linux (`pg` is `4096` or `16_384`).
+@cold
+@overflow(wrap)
+priv fn extent_trim_sparse(g: u64, h: u64, pg: u64) -> u64 {
+    let released: u64 = 0
+    // `fl = 3` (`idx = 24`) starts at 128 granules (8 KiB); smaller extents cannot
+    // hold an 8 KiB interior run after excluding the 32 B header and 8 B footer.
+    let idx: u64 = 24
+    while idx < TLSF_HEADS {
+        let cur = std.rt.cell_load_at<u64>(h + HEAP_TLSF_HEADS + (idx << 3))
+        while cur != 0 {
+            let next = std.rt.cell_load_at<u64>(cur + 16)
+            let len_g = ext_w0_granules(std.rt.cell_load_at<u64>(cur))
+            let end = cur + (len_g << GRANULE_SHIFT)
+            let lo = align_up_pow2(cur + 32, pg)
+            let hi = (end - 8) & bit_not64(pg - 1)
+            if hi > lo && hi - lo >= 8192 {
+                let seg = cur & SEG_MASK
+                let dirty_bytes: u64 = 0
+                let p = lo
+                while p < hi {
+                    let off = p - seg
+                    let d = slice_desc_at(seg, off >> SLICE_SHIFT)
+                    let bit = 1u64 << ((off >> 12) & 15)
+                    if (std.rt.cell_load_at<u16>(d + SD_DIRTY4K).to_u64() & bit) != 0 {
+                        dirty_bytes += 4096
+                    }
+                    p += 4096
+                }
+                if dirty_bytes > 0 && (os_purge(g, lo, hi - lo) is .Zeroed) {
+                    let q = lo
+                    while q < hi {
+                        let off = q - seg
+                        let d = slice_desc_at(seg, off >> SLICE_SHIFT)
+                        let dm = std.rt.cell_load_at<u16>(d + SD_DIRTY4K).to_u64()
+                        let bit = 1u64 << ((off >> 12) & 15)
+                        std.rt.cell_store_at<u16>(d + SD_DIRTY4K, (dm & bit_not64(bit)).to_u16())
+                        q += 4096
+                    }
+                    released += dirty_bytes
+                }
+            }
+            cur = next
+        }
+        idx += 1
+    }
+    released
 }

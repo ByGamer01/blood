@@ -549,7 +549,9 @@ test "alloc layout: segment slice 0 offsets and sizes" {
     assert SD_DIRTY4K + 2 <= SD_SLICE_IDX
     assert SD_SLICE_IDX + 1 <= SD_SLICE_IS_ZERO
     assert SD_SLICE_IS_ZERO + 1 <= SD_EXTEND_STEP
-    assert SD_EXTEND_STEP + 2 <= 64
+    assert SD_EXTEND_STEP + 2 <= SD_PURGED_4K
+    assert (SD_PURGED_4K & 1) == 0
+    assert SD_PURGED_4K + 2 <= 64
     assert SD_XTHREAD_FREE == 64
     assert SD_XTHREAD_FREE + 8 <= SLICE_DESC_SIZE
 
@@ -648,7 +650,11 @@ test "alloc layout: ThreadHeap, Global, RtTls, and RtRoot offsets" {
     assert G_FORK_LOCK + 4 <= G_FORK_OWNER_DEPTH
     assert G_FORK_OWNER_DEPTH + 4 <= G_FORK_OWNER_TID
     assert (G_FORK_OWNER_TID & 7) == 0
-    assert G_FORK_OWNER_TID + 8 <= G_EMPTY_PAGE_OFF
+    assert G_FORK_OWNER_TID + 8 <= G_HUGE_CACHE_HEAD
+    assert (G_HUGE_CACHE_HEAD & 63) == 0
+    assert G_HUGE_CACHE_HEAD + 8 <= G_HUGE_CACHE_BYTES
+    assert G_HUGE_CACHE_BYTES + 8 <= G_HUGE_CACHE_COUNT
+    assert G_HUGE_CACHE_COUNT + 4 <= G_EMPTY_PAGE_OFF
 
     assert G_STAT_MAPPED == 192
     assert G_STAT_MAPPED + 8 == G_STAT_COMMITTED
@@ -3102,4 +3108,353 @@ test "scrub_evict_one pops and clears quarantine slot before use_after_free trap
         assert std.rt.cell_load_at<u32>(shared + HEAP_QUAR_LEN) == 0
         assert std.rt.cell_load_at<u64>(shared + HEAP_QUAR_BYTES) == 0
     }
+}
+
+@overflow(wrap)
+priv fn at_case_huge_cache() -> i32 {
+    if std.os.target_os() >= 2 { return 0 }
+    let g = global_ensure()
+    if g == 0 { return 1 }
+    if std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0 { return 0 }
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+    let _ = trim()
+
+    let mib: u64 = 1_048_576
+    // 160 MiB live huge mapping (unfaulted beyond header) gives a 10 MiB cache cap (1/16).
+    let pin = alloc(160 * mib)
+    if pin == 0 { return 2 }
+
+    // 1. 5 MiB fits in cap: cached on free, `owns` is false, zeroed on `alloc_zeroed` hit.
+    let p1 = alloc(5 * mib)
+    if p1 == 0 { return 3 }
+    let b1 = seg_of_ptr(p1)
+    fill_bytes(p1, 5 * mib, 0xA5)
+    let s0 = stats()
+    free(p1)
+    let s1 = stats()
+    if owns(p1) || radix_get(g, b1) { return 4 }
+    if s1.unmap_calls != s0.unmap_calls { return 5 }
+    if std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) != 1 { return 6 }
+    if s1.retained_idle_bytes < 5 * mib { return 7 }
+    if fz_check_global_invariants(g) is .Some(_) { return 8 }
+
+    let p2 = alloc_zeroed(5 * mib)
+    if p2 == 0 || seg_of_ptr(p2) != b1 { return 9 }
+    if stats().map_calls != s1.map_calls { return 10 }
+    if !check_filled(p2, 5 * mib, 0, 0) { return 11 }
+    if !owns(p2) { return 12 }
+
+    // 2. Reusing cached 5 MiB with page-aligned 4.5 MiB (`<= 1.5x`) updates `payload_off`.
+    free(p2)
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    let al = if pg >= 4096 { 4096u64 } else { pg }
+    let p3 = alloc_aligned(4_500_000, al)
+    if p3 == 0 || seg_of_ptr(p3) != b1 || (p3 & (al - 1)) != 0 { return 13 }
+    free(p3)
+
+    // 3. `1.5x` best-fit bound: 8 MiB entry evicts 5 MiB (8 + 5 > 10), misses 5 MiB
+    //    (5 * 1.5 = 7.5 < 8), and hits 6 MiB (6 * 1.5 = 9 >= 8).
+    let p8 = alloc(8 * mib)
+    if p8 == 0 { return 14 }
+    let b8 = seg_of_ptr(p8)
+    free(p8)
+    if std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) != 1 { return 15 }
+    if std.rt.cell_load_at<u64>(g + G_HUGE_CACHE_HEAD) != b8 { return 16 }
+    let p5m = alloc(5 * mib)
+    if p5m == 0 || seg_of_ptr(p5m) == b8 { return 17 }
+    let p6h = alloc(6 * mib)
+    if p6h == 0 || seg_of_ptr(p6h) != b8 { return 18 }
+    free(p5m)
+    free(p6h)
+
+    // 4. `trim()` flushes cached huge mappings.
+    if std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) == 0 { return 19 }
+    let _ = trim()
+    if std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0 { return 20 }
+
+    // 5. `set_scrub(true)` flushes cached huge mappings and blocks caching.
+    let ps = alloc(5 * mib)
+    if ps == 0 { return 21 }
+    free(ps)
+    if std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) != 1 { return 22 }
+    set_scrub(true)
+    if std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0 { return 23 }
+    let ps2 = alloc(5 * mib)
+    if ps2 == 0 { return 24 }
+    free(ps2)
+    if std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0 { return 25 }
+    set_scrub(false)
+
+    // 6. Quiet-window decay via `thread_park()` evicts entries older than `PURGE_DECAY_NS`.
+    let pd = alloc(5 * mib)
+    if pd == 0 { return 26 }
+    let bd = seg_of_ptr(pd)
+    free(pd)
+    let ts = std.rt.cell_load_at<u64>(bd + SEG_LAST_PURGE_NS)
+    if ts > PURGE_DECAY_NS + 10 {
+        std.rt.cell_store_at<u64>(bd + SEG_LAST_PURGE_NS, ts - PURGE_DECAY_NS - 10)
+        thread_park()
+        if std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0 { return 27 }
+    } else {
+        let _ = trim()
+    }
+
+    // 7. Freeing the live pin shrinks the cap to 0 and drains the cache immediately.
+    let pe = alloc(5 * mib)
+    if pe == 0 { return 28 }
+    free(pe)
+    if std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) != 1 { return 29 }
+    free(pin)
+    if std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0 { return 30 }
+    if stats().huge_live_bytes != 0 { return 31 }
+    if fz_check_global_invariants(g) is .Some(_) { return 32 }
+
+    // 8. `seg_cache` segments do not inflate `live_committed` for the huge cache cap.
+    let seg_ptrs: [u64; 28] = [0; 28]
+    let si: u64 = 0
+    while si < 28 {
+        let sp = alloc(3 * mib)
+        if sp == 0 { return 33 }
+        seg_ptrs[si] = sp
+        si += 1
+    }
+    si = 0
+    while si < 28 {
+        free(seg_ptrs[si])
+        si += 1
+    }
+    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Relaxed) < 16 { return 40 }
+    let p_sc = alloc(5 * mib)
+    if p_sc == 0 { return 34 }
+    free(p_sc)
+    if std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0 { return 35 }
+    let _ = trim()
+
+    // 9. `atfork_child()` drops `G_HUGE_CACHE_*` if a dead sibling held `G_LOCK`.
+    let pin2 = alloc(128 * mib)
+    let pf = alloc(5 * mib)
+    if pin2 == 0 || pf == 0 { return 36 }
+    free(pf)
+    if std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) != 1 { return 37 }
+    raw_lock_acquire(g + G_LOCK)
+    atfork_child()
+    if std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) != LOCK_FREE { return 38 }
+    if std.rt.cell_load_at<u64>(g + G_HUGE_CACHE_HEAD) != 0
+        || std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0
+        || std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) != 0
+    {
+        return 39
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn at_case_trap_huge_cache_df() -> i32 {
+    let g = global_ensure()
+    if g == 0 { return 0 }
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+    let mib: u64 = 1_048_576
+    let pin = alloc(128 * mib)
+    let p = alloc(5 * mib)
+    if pin == 0 || p == 0 { return 0 }
+    free(p)
+    if std.rt.atomic_load_at<u32>(g + G_HUGE_CACHE_COUNT, std.sync.Ordering.Relaxed) != 1 { return 0 }
+    free(p)
+    0
+}
+
+test "alloc: bounded huge cache reuse, zeroing, drain, and flush" {
+    if std.os.target_os() >= 2 { return }
+    let rc = test_run_child(15, || { at_case_huge_cache() })
+    std.test.assert_msg(rc == 0, "huge cache test failed: rc=${rc}")
+    let g = global_peek()
+    if g == 0 || std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) == 0 {
+        let df = test_run_child(10, || { at_case_trap_huge_cache_df() })
+        std.test.assert_msg(at_is_trap_not_timeout(df), "expected trap on cached huge double free, got rc=${df}")
+    }
+}
+
+@overflow(wrap)
+priv fn at_check_sparse_class(g: u64, req: u64, count: u64, keep0: u64, keep1: u64, expect_empty_free: bool) -> i32 {
+    let ptrs: [u64; 512] = [0; 512]
+    let i: u64 = 0
+    while i < count {
+        let p = alloc(req)
+        if p == 0 { return 1 }
+        at_fill_pattern(p, req, 0x5000 + i)
+        ptrs[i] = p
+        i += 1
+    }
+    let page = slice_desc_at(ptrs[0] & SEG_MASK, (ptrs[0] & SEG_OFF_MASK) >> SLICE_SHIFT)
+    i = 0
+    while i < count {
+        if i != keep0 && i != keep1 {
+            free(ptrs[i])
+        }
+        i += 1
+    }
+    let _ = trim()
+    let pm = std.rt.cell_load_at<u16>(page + SD_PURGED_4K)
+    if pm == 0 { return 2 }
+    if expect_empty_free && std.rt.cell_load_at<u64>(page + SD_FREE) != 0 { return 3 }
+    if !at_check_pattern(ptrs[keep0], req, 0x5000 + keep0) { return 4 }
+    if keep1 < count && !at_check_pattern(ptrs[keep1], req, 0x5000 + keep1) { return 5 }
+    if fz_check_global_invariants(g) is .Some(_) { return 6 }
+    // Repeated trim must be idempotent (no extra purges on already-purged subpages).
+    let pc0 = stats().purge_calls
+    let _ = trim()
+    if stats().purge_calls != pc0 { return 7 }
+
+    // Refill the full slice (including any unextended tail when `count < res`) via `alloc_zeroed`.
+    let res = std.rt.cell_load_at<u16>(page + SD_RESERVED).to_u64()
+    let kept: u64 = if keep1 < count && keep1 != keep0 { 2 } else { 1 }
+    let need = res - kept
+    let refilled: [u64; 512] = [0; 512]
+    i = 0
+    while i < need {
+        let p = alloc_zeroed(req)
+        if p == 0 { return 8 }
+        if p == ptrs[keep0] || (keep1 < count && p == ptrs[keep1]) { return 9 }
+        if !check_filled(p, req, 0, 0) { return 10 }
+        at_fill_pattern(p, req, 0x9000 + i)
+        refilled[i] = p
+        i += 1
+    }
+    if std.rt.cell_load_at<u16>(page + SD_PURGED_4K) != 0 { return 11 }
+    if !at_check_pattern(ptrs[keep0], req, 0x5000 + keep0) { return 12 }
+    if keep1 < count && !at_check_pattern(ptrs[keep1], req, 0x5000 + keep1) { return 13 }
+    if fz_check_global_invariants(g) is .Some(_) { return 14 }
+    i = 0
+    while i < need {
+        if !at_check_pattern(refilled[i], req, 0x9000 + i) { return 15 }
+        free(refilled[i])
+        i += 1
+    }
+    free(ptrs[keep0])
+    if keep1 < count && keep1 != keep0 {
+        free(ptrs[keep1])
+    }
+    let _ = trim()
+    if stats().seg_count != 0 { return 16 }
+    0
+}
+
+@overflow(wrap)
+priv fn at_case_sparse_trim() -> i32 {
+    if !std.os.linux() { return 0 }
+    let g = global_ensure()
+    if g == 0 { return 1 }
+    if std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0 { return 0 }
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    if pg != 4096 && pg != 16_384 { return 0 }
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+    let _ = trim()
+
+    // 1. `2064` B (31 blocks/slice, straddles 4 KiB boundaries and leaves 1,552 B tail).
+    //    Block 1 spans `[2064, 4128)` across the first 4 KiB boundary.
+    let r1 = at_check_sparse_class(g, 2064, 31, 1, 20, false)
+    if r1 != 0 { return 20 + r1 }
+
+    // 2. `2048` B (32 blocks/slice): keeping blocks 0 and 1 fills subpage 0 so `SD_FREE == 0`
+    //    after `trim()` on 4 KiB pages, forcing `page_extend` -> `page_refill_purged`.
+    let r2 = at_check_sparse_class(g, 2048, 32, 0, 1, pg == 4096)
+    if r2 != 0 { return 40 + r2 }
+
+    // 3. `192` B (341 blocks/slice), partially extended (`200 * 192 = 38,400` B, > 32 KiB
+    //    for 16 KiB-page hosts and < 64 KiB): block 21 spans `[4032, 4224)`; refill hits 341.
+    let r3 = at_check_sparse_class(g, 192, 200, 21, 999, false)
+    if r3 != 0 { return 60 + r3 }
+
+    // 4. Tier 2 TLSF free-extent interior purge (40 KiB bracketed by two 3 KiB live extents).
+    let left = alloc(3072)
+    let mid = alloc(40_960)
+    let right = alloc(3072)
+    if left == 0 || mid == 0 || right == 0 { return 81 }
+    if (left & SEG_MASK) != (mid & SEG_MASK) || (mid & SEG_MASK) != (right & SEG_MASK) { return 82 }
+    at_fill_pattern(left, 3072, 0x11)
+    fill_bytes(mid, 40_960, 0xCC)
+    at_fill_pattern(right, 3072, 0x22)
+    let seg = mid & SEG_MASK
+    let d = slice_desc_at(seg, (mid & SEG_OFF_MASK) >> SLICE_SHIFT)
+    free(mid)
+    let dm_before = std.rt.cell_load_at<u16>(d + SD_DIRTY4K)
+    let pc_before = stats().purge_calls
+    let _ = trim()
+    let dm = std.rt.cell_load_at<u16>(d + SD_DIRTY4K)
+    let pc_e = stats().purge_calls
+    // Interior subpages in the 40 KiB gap must be cleared while header/footer stay dirty.
+    if dm == 0 || std.u64.popcount(dm.to_u64()) >= std.u64.popcount(dm_before.to_u64()) { return 83 }
+    if pc_e <= pc_before { return 89 }
+    let _ = trim()
+    if stats().purge_calls != pc_e { return 84 }
+    let mid_z = alloc_zeroed(36_864)
+    if mid_z == 0 || !check_filled(mid_z, 36_864, 0, 0) { return 85 }
+    if !at_check_pattern(left, 3072, 0x11) || !at_check_pattern(right, 3072, 0x22) { return 86 }
+    if fz_check_global_invariants(g) is .Some(_) { return 87 }
+    free(left)
+    free(mid_z)
+    free(right)
+    let _ = trim()
+    if stats().seg_count != 0 { return 88 }
+
+    // 5. Tier 2 TLSF free extent crossing a 64 KiB slice boundary (32 KiB + 60 KiB + 32 KiB).
+    let xl = alloc(32_768)
+    let xm = alloc(61_440)
+    let xr = alloc(32_768)
+    if xl == 0 || xm == 0 || xr == 0 { return 90 }
+    let xseg = xm & SEG_MASK
+    let xs0 = (xm & SEG_OFF_MASK) >> SLICE_SHIFT
+    let xs1 = ((xm + 61_440 - 1) & SEG_OFF_MASK) >> SLICE_SHIFT
+    if (xl & SEG_MASK) != xseg || (xr & SEG_MASK) != xseg || xs1 != xs0 + 1 { return 91 }
+    at_fill_pattern(xl, 32_768, 0x33)
+    fill_bytes(xm, 61_440, 0xEE)
+    at_fill_pattern(xr, 32_768, 0x44)
+    let xd0 = slice_desc_at(xseg, xs0)
+    let xd1 = slice_desc_at(xseg, xs1)
+    free(xm)
+    let xdm0_b = std.rt.cell_load_at<u16>(xd0 + SD_DIRTY4K)
+    let xdm1_b = std.rt.cell_load_at<u16>(xd1 + SD_DIRTY4K)
+    let _ = trim()
+    let xdm0_a = std.rt.cell_load_at<u16>(xd0 + SD_DIRTY4K)
+    let xdm1_a = std.rt.cell_load_at<u16>(xd1 + SD_DIRTY4K)
+    if std.u64.popcount(xdm0_a.to_u64()) >= std.u64.popcount(xdm0_b.to_u64()) { return 92 }
+    if std.u64.popcount(xdm1_a.to_u64()) >= std.u64.popcount(xdm1_b.to_u64()) { return 93 }
+    let xm_z = alloc_zeroed(53_248)
+    if xm_z == 0 || !check_filled(xm_z, 53_248, 0, 0) { return 94 }
+    if !at_check_pattern(xl, 32_768, 0x33) || !at_check_pattern(xr, 32_768, 0x44) { return 95 }
+    if fz_check_global_invariants(g) is .Some(_) { return 96 }
+    free(xl); free(xm_z); free(xr)
+    let _ = trim()
+
+    // 6. Enabling `SCRUB` after `trim()` refills purged subpages via `page_extend_scrub`.
+    let sp: [u64; 32] = [0; 32]
+    let si: u64 = 0
+    while si < 32 {
+        let p = alloc(2048)
+        if p == 0 { return 97 }
+        sp[si] = p
+        si += 1
+    }
+    let spg = slice_desc_at(sp[0] & SEG_MASK, (sp[0] & SEG_OFF_MASK) >> SLICE_SHIFT)
+    let keep_n: u64 = if pg == 4096 { 2 } else { 8 }
+    si = keep_n
+    while si < 32 {
+        free(sp[si])
+        si += 1
+    }
+    let _ = trim()
+    let spm0 = std.rt.cell_load_at<u16>(spg + SD_PURGED_4K)
+    if spm0 == 0 || std.rt.cell_load_at<u64>(spg + SD_FREE) != 0 { return 98 }
+    set_scrub(true)
+    let sz = alloc_zeroed(2048)
+    if sz == 0 || !check_filled(sz, 2048, 0, 0) { return 99 }
+    if std.rt.cell_load_at<u16>(spg + SD_PURGED_4K) == spm0 { return 100 }
+    free(sz)
+    0
+}
+
+test "alloc: sparse sub-slice trim and refill" {
+    if !std.os.linux() { return }
+    let rc = test_run_child(15, || { at_case_sparse_trim() })
+    std.test.assert_msg(rc == 0, "sparse trim test failed: rc=${rc}")
 }

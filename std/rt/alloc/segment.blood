@@ -180,7 +180,8 @@ priv fn seg_retire_detached(g: u64, seg: u64, allow_cache: bool) -> u64 {
     }
     let can_cache = false
     if reserved {
-        let _ = seg_purge_runs_locked(g, 0, seg, false, 0, 0, 1)
+        std.rt.cell_store_at<u64>(seg + SEG_LAST_PURGE_NS, 0)
+        let _ = seg_purge_runs_locked(g, 0, seg, false, std.rt.monotonic_ns(), 0, 1)
         // Never cache a segment with lingering dirty slices after a failed `os_purge`;
         // cached segments must carry zero retained-dirty bytes.
         let dm = std.rt.cell_load_at<u64>(seg + SEG_DIRTY_MASK)
@@ -227,8 +228,18 @@ priv fn seg_cache_flush(g: u64) -> u64 {
     std.rt.cell_store_at<u64>(g + G_SEG_CACHE_HEAD, 0)
     std.rt.atomic_store_at<u32>(g + G_SEG_CACHE_COUNT, 0, std.sync.Ordering.Relaxed)
     raw_lock_release(g + G_LOCK)
+    let freed = seg_unmap_list_in_fork(g, list)
+    fork_read_exit(g, fh)
+    freed
+}
+
+/// Unmaps a detached singly-linked (`SEG_NEXT`) list of empty segments, coalescing
+/// contiguous POSIX 4 MiB segments into one `munmap` after clearing every radix bit.
+/// Caller MUST hold `fork_read_enter(g)`.
+@cold
+@overflow(wrap)
+priv fn seg_unmap_list_in_fork(g: u64, list: u64) -> u64 {
     if list == 0 {
-        fork_read_exit(g, fh)
         return 0
     }
     let can_merge = std.os.target_os() < 2
@@ -294,7 +305,6 @@ priv fn seg_cache_flush(g: u64) -> u64 {
         stat_sub(g, G_STAT_SEG_COUNT, run_cnt)
         freed += run_len
     }
-    fork_read_exit(g, fh)
     freed
 }
 
@@ -528,6 +538,19 @@ priv fn seg_prepare_mask_locked(g: u64, h: u64, seg: u64, start: u64, count: u64
     true
 }
 
+/// Doubles `h.retain_cap` (raising to at least `floor`, capped at `RETAIN_CAP_MAX`)
+/// and records a reuse hit. Caller holds `h.slice_lock`.
+@inline
+@overflow(wrap)
+priv fn heap_bump_retain_cap_locked(h: u64, floor: u64) {
+    let cap = std.rt.cell_load_at<u64>(h + HEAP_RETAIN_CAP)
+    let doubled = if cap < RETAIN_CAP_MAX / 2 { cap << 1 } else { RETAIN_CAP_MAX }
+    let grown = if doubled < floor { floor } else { doubled }
+    std.rt.cell_store_at<u64>(h + HEAP_RETAIN_CAP, grown)
+    let hits = std.rt.cell_load_at<u32>(h + HEAP_PURGE_REUSE_HITS)
+    std.rt.cell_store_at<u32>(h + HEAP_PURGE_REUSE_HITS, hits + 1)
+}
+
 /// Finalizes claiming `[start, start + count)` from `seg.free_mask` after
 /// `seg_prepare_mask_locked` succeeded. Returns `(was_zero_mask, true)` or `(0, false)`.
 /// Caller holds `h.slice_lock`.
@@ -562,11 +585,7 @@ priv fn seg_claim_exact_locked(g: u64, h: u64, seg: u64, start: u64, count: u64)
         let last_ns = std.rt.cell_load_at<u64>(seg + SEG_LAST_PURGE_NS)
         let now = std.rt.monotonic_ns()
         if last_ns != 0 && now >= last_ns && now - last_ns <= PURGE_REUSE_WINDOW_NS {
-            let cap = std.rt.cell_load_at<u64>(h + HEAP_RETAIN_CAP)
-            let grown = if cap < RETAIN_CAP_MAX / 2 { cap << 1 } else { RETAIN_CAP_MAX }
-            std.rt.cell_store_at<u64>(h + HEAP_RETAIN_CAP, grown)
-            let hits = std.rt.cell_load_at<u32>(h + HEAP_PURGE_REUSE_HITS)
-            std.rt.cell_store_at<u32>(h + HEAP_PURGE_REUSE_HITS, hits + 1)
+            heap_bump_retain_cap_locked(h, 0)
         }
     }
 
@@ -605,10 +624,22 @@ priv fn seg_acquire(h: u64, min_slices: u64) -> u64 {
         cached = seg_cache_pop(g)
     }
     if cached != 0 {
+        let seg_ns = std.rt.cell_load_at<u64>(cached + SEG_LAST_PURGE_NS)
         std.rt.atomic_store_at<u64>(cached + SEG_OWNER, h, std.sync.Ordering.Release)
         std.rt.cell_store_at<u64>(cached + SEG_MAGIC, cached ^ seed)
         std.rt.cell_store_at<u64>(cached + SEG_RECENT_PURGE_MASK, 0)
         seg_link(h, cached)
+        if seg_ns != 0 {
+            let now = std.rt.monotonic_ns()
+            if now >= seg_ns && now - seg_ns <= PURGE_REUSE_WINDOW_NS {
+                raw_lock_acquire(h + HEAP_SLICE_LOCK)
+                let h_ns = std.rt.cell_load_at<u64>(h + HEAP_LAST_PURGE_NS)
+                if h_ns != 0 && now >= h_ns && now - h_ns <= PURGE_REUSE_WINDOW_NS {
+                    heap_bump_retain_cap_locked(h, SEG_SIZE)
+                }
+                raw_lock_release(h + HEAP_SLICE_LOCK)
+            }
+        }
         return cached
     }
 
@@ -769,28 +800,80 @@ priv fn seg_unlink_locked(h: u64, seg: u64) {
     }
 }
 
-/// Attempts to claim 1 free slice from an existing segment of `h`.
+@inline(always)
+@overflow(wrap)
+priv fn seg_dirty_free_mask(seg: u64, fm: u64) -> u64 {
+    let dm = std.rt.cell_load_at<u64>(seg + SEG_DIRTY_MASK)
+    let cm = std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK)
+    let rm = std.rt.cell_load_at<u64>(seg + SEG_REUSABLE_MASK)
+    fm & dm & cm & bit_not64(rm)
+}
+
+/// Attempts to claim 1 free slice from an existing segment of `h`, preferring
+/// already-faulted dirty slices when any are retained.
 /// Returns `(seg, slice_idx, was_zero, os_err)`.
 @inline(never)
 @overflow(wrap)
 priv fn seg_try_alloc_existing(g: u64, h: u64) -> (u64, u64, bool, bool) {
     raw_lock_acquire(h + HEAP_SLICE_LOCK)
+    let want_dirty = std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) > 0
     let cur = std.rt.cell_load_at<u64>(h + HEAP_CUR_SEG)
     let pick: u64 = 0
-    if cur != 0 && std.rt.cell_load_at<u64>(cur + SEG_FREE_MASK) != 0 {
-        pick = cur
-    } else {
+    let pick_mask: u64 = 0
+    let clean_pick: u64 = 0
+    let clean_mask: u64 = 0
+    if cur != 0 {
+        let fm = std.rt.cell_load_at<u64>(cur + SEG_FREE_MASK)
+        if fm != 0 {
+            if !want_dirty {
+                pick = cur; pick_mask = fm
+            } else {
+                let dfm = seg_dirty_free_mask(cur, fm)
+                if dfm != 0 {
+                    pick = cur; pick_mask = dfm
+                } else {
+                    clean_pick = cur; clean_mask = fm
+                }
+            }
+        }
+    }
+    if pick == 0 {
+        let after_clean: u64 = 0
         let seg = std.rt.cell_load_at<u64>(h + HEAP_SEG_HEAD)
         while seg != 0 {
-            if seg != cur && std.rt.cell_load_at<u64>(seg + SEG_FREE_MASK) != 0 {
-                pick = seg
-                break
+            if seg != cur {
+                let fm = std.rt.cell_load_at<u64>(seg + SEG_FREE_MASK)
+                if fm != 0 {
+                    if !want_dirty {
+                        pick = seg; pick_mask = fm
+                        break
+                    }
+                    let dfm = seg_dirty_free_mask(seg, fm)
+                    if dfm != 0 {
+                        pick = seg; pick_mask = dfm
+                        break
+                    }
+                    if clean_pick == 0 {
+                        clean_pick = seg; clean_mask = fm
+                    }
+                }
+                // Bound `slice_lock` scan after finding a clean fallback (tail-to-head
+                // purging keeps surviving warm dirty slices near `HEAP_SEG_HEAD`).
+                if clean_pick != 0 {
+                    after_clean += 1
+                    if after_clean >= 64 {
+                        break
+                    }
+                }
             }
             seg = std.rt.cell_load_at<u64>(seg + SEG_NEXT)
         }
     }
+    if pick == 0 {
+        pick = clean_pick; pick_mask = clean_mask
+    }
     let out = if pick != 0 {
-        let idx = std.u64.trailing_zeros(std.rt.cell_load_at<u64>(pick + SEG_FREE_MASK))
+        let idx = std.u64.trailing_zeros(pick_mask)
         let (wz, ok) = seg_claim_exact_locked(g, h, pick, idx, 1)
         if ok { (pick, idx, wz != 0, false) } else { (0, 0, false, true) }
     } else {
@@ -857,10 +940,11 @@ priv fn seg_try_claim_exact(h: u64, seg: u64, start: u64, count: u64) -> (u64, b
     (wz, ok)
 }
 
-/// Purges free dirty slices across `h` toward `target_bytes` (all eligible slices when
-/// `target_bytes == 0` or `force_decommit`; otherwise stops once `<= target_bytes`, or
-/// once `<= 4 * target_bytes` with only `< 8`-slice dirty runs left). Never unlinks segments.
-/// Caller MUST hold `h.slice_lock`.
+/// Purges free dirty slices across `h` toward `target_bytes`, walking oldest segments
+/// first (all eligible slices when `target_bytes == 0` or `force_decommit`; otherwise
+/// `16 -> 8`-slice runs down to `target_bytes`, and when starting above
+/// `4 * target_bytes`, `4 -> 1`-slice runs down to `2 * target_bytes`). Never unlinks
+/// segments. Caller MUST hold `h.slice_lock`.
 priv fn heap_purge_locked(g: u64, h: u64, target_bytes: u64, force_decommit: bool) -> u64 {
     heap_purge_locked_skip(g, h, target_bytes, force_decommit, 0, 0)
 }
@@ -875,43 +959,62 @@ priv fn heap_purge_locked_skip(
     skip_seg: u64,
     skip_mask: u64,
 ) -> u64 {
-    if !force_decommit && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) <= target_bytes {
+    let rf_start = std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed)
+    if !force_decommit && rf_start <= target_bytes {
         return 0
     }
     let now = std.rt.monotonic_ns()
     let total: u64 = 0
     let cur = if !force_decommit && target_bytes > 0 {
-        if skip_seg != 0 && skip_mask == 0 { skip_seg } else { std.rt.cell_load_at<u64>(h + HEAP_CUR_SEG) }
+        if skip_seg != 0 { skip_seg } else { std.rt.cell_load_at<u64>(h + HEAP_CUR_SEG) }
     } else {
         0
     }
-    // Prefer >= 16-slice (1 MiB), then >= 8-slice (512 KiB) dirty runs when trimming
-    // to a positive target; descend to 1-slice runs only above `4 * target_bytes`.
+    // Walk tail-to-head (oldest segments first) so surviving warm dirty slices stay
+    // near `HEAP_SEG_HEAD`, where slice and extent allocation scans begin.
+    let tail = std.rt.cell_load_at<u64>(h + HEAP_SEG_HEAD)
+    if tail != 0 {
+        loop {
+            let nxt = std.rt.cell_load_at<u64>(tail + SEG_NEXT)
+            if nxt == 0 { break }
+            tail = nxt
+        }
+    }
+    // Prefer >= 16-slice (1 MiB), then >= 8-slice (512 KiB) dirty runs on a soft
+    // purge; once past `4 * target_bytes`, descend through 4-slice (256 KiB) and
+    // 1-slice runs down to `2 * target_bytes` for hysteresis without over-purging.
+    let over_hard = !force_decommit && target_bytes > 0 && (rf_start >> 2) > target_bytes
     let min_d: u64 = if !force_decommit && target_bytes > 0 { 16 } else { 1 }
     loop {
-        let seg = std.rt.cell_load_at<u64>(h + HEAP_SEG_HEAD)
+        let pass_target = if !force_decommit && min_d < 8 { target_bytes << 1 } else { target_bytes }
+        let seg = tail
         while seg != 0 {
-            if !force_decommit && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) <= target_bytes {
+            if !force_decommit && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) <= pass_target {
                 break
             }
             if seg != cur {
                 let sm = if seg == skip_seg { skip_mask } else { 0 }
                 total += seg_purge_runs_locked(g, h, seg, force_decommit, now, sm, min_d)
             }
-            seg = std.rt.cell_load_at<u64>(seg + SEG_NEXT)
+            seg = std.rt.cell_load_at<u64>(seg + SEG_PREV)
         }
-        if cur != 0 && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) > target_bytes {
+        if cur != 0 && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) > pass_target {
             let sm = if cur == skip_seg { skip_mask } else { 0 }
             total += seg_purge_runs_locked(g, h, cur, force_decommit, now, sm, min_d)
         }
         let rf_rem = std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed)
-        if min_d == 1 || rf_rem <= target_bytes {
+        if min_d == 1 || rf_rem <= pass_target {
             break
         }
-        if min_d == 8 && (rf_rem >> 2) <= target_bytes {
-            break
+        if min_d == 8 {
+            if !over_hard && (rf_rem >> 2) <= target_bytes {
+                break
+            }
+            if (rf_rem >> 1) <= target_bytes {
+                break
+            }
         }
-        min_d = if min_d == 16 { 8 } else { 1 }
+        min_d = if min_d == 16 { 8 } else if min_d == 8 { 4 } else { 1 }
     }
     if total > 0 {
         std.rt.cell_store_at<u64>(h + HEAP_LAST_PURGE_NS, now)
@@ -954,8 +1057,9 @@ priv fn seg_only_empty_small(seg: u64, used_m: u64) -> bool {
 /// Returns slices `[start, start + count)` of `seg` to `free_mask`.
 /// Caller must have already set `SliceDesc[i].kind = FREE` and `flags = NOT_SMALL`.
 /// May detach and retire `seg` if it becomes completely empty (keeping 1 empty
-/// segment, or up to 8 while `ec * SEG_SIZE <= used_slice_bytes / 2` and within
-/// `retain_cap`, on a non-strict `LIVE` heap; excess retires on decay/idle/trim).
+/// segment, or up to 8 within `retain_cap` while `ec * SEG_SIZE <= used_slice_bytes / 2`
+/// or within a live-heap-scaled 8-segment budget, on a non-strict `LIVE` heap;
+/// excess retires on decay/idle/trim).
 priv fn seg_release_slices(h: u64, seg: u64, start: u64, count: u64) {
     seg_release_slices_ex(h, seg, start, count, true)
 }
@@ -996,16 +1100,28 @@ priv fn seg_release_slices_ex(h: u64, seg: u64, start: u64, count: u64, allow_un
         let ec = std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) + 1
         std.rt.cell_store_at<u32>(h + HEAP_EMPTY_SEG_COUNT, ec)
         let used_now = std.rt.cell_load_at<u64>(h + HEAP_USED_SLICE_BYTES)
+        let eff_cap = heap_effective_retain_cap(h)
+        let hc = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Relaxed)
+        let ic = std.rt.atomic_load_at<u32>(g + G_IDLE_COUNT, std.sync.Ordering.Relaxed)
+        let live_h = if hc > ic { hc - ic } else { 1 }
+        let ec_budget: u32 = if live_h <= 1 { 8 } else { 8 / live_h }
+        let ec_bytes = ec.to_u64() << SEG_SHIFT
         // In `STRICT_PREFIX`, retain the sole empty prefix-committed segment (`ec == 1`)
         // to avoid per-allocation 4 MiB reserve/commit/release thrash, while retiring
         // extras (`ec > 1`) and releasing `ec == 1` on `STRICT_PRESSURE`, decay, exit, or `trim()`.
+        // Extra empty segments beyond `used_now / 2` share a process-wide 8-segment budget
+        // scaled by live heaps (and bounded by `eff_cap`) so single-thread churn avoids
+        // purge/refault loops without multiplying idle RSS across many threads.
         let keep_extra = !strict_now
             && ec <= 8
-            && (ec.to_u64() << SEG_SHIFT) <= (used_now >> 1)
-            && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) <= heap_effective_retain_cap(h)
+            && (ec_bytes <= (used_now >> 1) || (ec <= ec_budget && ec_bytes <= eff_cap))
+            && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) <= eff_cap
         if reaping_now || pressure_now || (ec > 1 && !keep_extra) {
             seg_unlink_locked(h, seg)
             retire_seg = seg
+            if !reaping_now && !strict_now && (ALL_DATA_MASK & dmask) != 0 {
+                std.rt.cell_store_at<u64>(h + HEAP_LAST_PURGE_NS, std.rt.monotonic_ns())
+            }
         }
     } else if allow_unpin && !reaping_now && std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) > 1 {
         // Do not let retained empty Tier 1 pages pin an otherwise-empty extra segment.
@@ -1015,20 +1131,20 @@ priv fn seg_release_slices_ex(h: u64, seg: u64, start: u64, count: u64, allow_un
         }
     }
 
+    if added_dirty > 0 && retire_seg == 0 && unpin_mask == 0 && !reaping_now && fm != ALL_DATA_MASK {
+        std.rt.cell_store_at<u64>(h + HEAP_CUR_SEG, seg)
+    }
+
     if unpin_mask == 0 && (!reaping_now || strict_now) {
         let cap = heap_effective_retain_cap(h)
         let rf_now = std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed)
-        if rf_now > cap {
-            let crossed = rf_now <= cap + added_dirty + (bytes >> 1)
-            let fd = fm & dmask
-            let f2 = fd & (fd >> 1)
-            let f4 = f2 & (f2 >> 2)
-            let seg_has8 = retire_seg == 0 && (f4 & (f4 >> 4)) != 0
-            if strict_now || crossed || seg_has8 || rf_now > (cap << 1) {
-                // Defer the currently-draining segment to pass 2 (unless it was already unlinked).
-                let defer_seg = if retire_seg == 0 { seg } else { 0 }
-                let _ = heap_purge_locked_skip(g, h, cap >> 1, strict_now, defer_seg, 0)
-            }
+        // Pure 2x hysteresis in normal mode avoids purging on every release just above `cap`.
+        if (strict_now && rf_now > cap) || rf_now > (cap << 1) {
+            // Defer the currently-draining segment and spare the just-freed run when
+            // it fits in the retention target, avoiding immediate purge of hot buffers.
+            let defer_seg = if retire_seg == 0 { seg } else { 0 }
+            let sm = if !strict_now && defer_seg != 0 && bytes <= (cap >> 1) { mask } else { 0 }
+            let _ = heap_purge_locked_skip(g, h, cap >> 1, strict_now, defer_seg, sm)
         }
     }
     raw_lock_release(h + HEAP_SLICE_LOCK)
@@ -1072,11 +1188,17 @@ priv fn heap_release_empty_and_purge_to(h: u64, allow_cache: bool, target_bytes:
     }
     raw_lock_release(h + HEAP_SLICE_LOCK)
 
-    let cur = detached
-    while cur != 0 {
-        let next = std.rt.cell_load_at<u64>(cur + SEG_NEXT)
-        purged += seg_retire_detached(g, cur, allow_cache)
-        cur = next
+    if detached != 0 && (!allow_cache || strict) {
+        let fh = fork_read_enter(g)
+        purged += seg_unmap_list_in_fork(g, detached)
+        fork_read_exit(g, fh)
+    } else {
+        let cur = detached
+        while cur != 0 {
+            let next = std.rt.cell_load_at<u64>(cur + SEG_NEXT)
+            purged += seg_retire_detached(g, cur, allow_cache)
+            cur = next
+        }
     }
     purged
 }
@@ -1118,7 +1240,7 @@ priv fn heap_reclaim_if_strict(g: u64, h: u64, keep_seg: u64) -> bool {
         return false
     }
     let flushed = heap_flush_empty_pages(h)
-    let cached = seg_cache_flush(g)
+    let cached = seg_cache_flush(g) + huge_cache_flush(g)
     let min_ec: u32 = if keep_seg != 0 { 1 } else { 0 }
     let retired = if std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) > min_ec {
         heap_release_empty_and_purge_to(h, false, 0, keep_seg)
@@ -1135,7 +1257,7 @@ priv fn heap_reclaim_if_strict(g: u64, h: u64, keep_seg: u64) -> bool {
 priv fn heap_strict_reclaim(g: u64, h: u64) -> bool {
     global_latch_strict(g)
     let flushed = heap_flush_empty_pages(h)
-    let cached = seg_cache_flush(g)
+    let cached = seg_cache_flush(g) + huge_cache_flush(g)
     let purged = heap_release_empty_and_purge(h, false)
     flushed || cached > 0 || purged > 0
 }
@@ -1185,6 +1307,7 @@ priv fn heap_maybe_decay_slow(h: u64) {
         let _ = seg_retire_detached(g, detached, true)
         detached = dn
     }
+    huge_cache_decay(g, now)
     if flush_empty {
         let _ = heap_flush_empty_pages(h)
         // Flushing the sole warm page in `STRICT_PREFIX` leaves `ec == 1` attached;

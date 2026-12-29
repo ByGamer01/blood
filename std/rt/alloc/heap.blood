@@ -541,6 +541,9 @@ priv fn heap_finish_to_idle(h: u64, allow_cache: bool, from_live: bool) -> u64 {
             0
         }
         released += heap_release_empty_and_purge_to(h, allow_cache, purge_target, 0)
+        if !allow_cache && live_total > 0 {
+            released += heap_trim_sparse(g, h)
+        }
         let hint = if live_total == 0 { std.u64.MAX } else { live_total }
         std.rt.atomic_store_at<u64>(h + HEAP_IDLE_LIVE_HINT, hint, std.sync.Ordering.Release)
 
@@ -669,7 +672,44 @@ pub fn thread_exit() {
     std.rt.tls_set(TLS_ALLOC_FLAGS, std.rt.tls_get(TLS_ALLOC_FLAGS) | TLS_FLAG_EXITING)
     std.rt.tls_set(TLS_REAL_HEAP, 0)
     std.rt.tls_set(std.rt.TLS_BUF_EXT, 0)
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
     let _ = heap_finish_to_idle(h, true, true)
+    if std.os.target_os() < 2
+        && std.rt.atomic_load_at<u64>(g + G_HUGE_CACHE_BYTES, std.sync.Ordering.Relaxed) != 0
+    {
+        huge_cache_decay(g, std.rt.monotonic_ns())
+    }
+}
+
+/// Purges wholly-free sub-slice OS pages inside sparse Tier 1 pages and Tier 2
+/// TLSF free extents during an explicit `trim()` (caller's heap and `IDLE` heaps;
+/// omitted from `heap_check_trim_epoch` so active workers do not churn subpages).
+/// Linux `MADV_DONTNEED` only. Caller holds exclusive `LIVE` or `REAPING` ownership.
+@cold
+@overflow(wrap)
+priv fn heap_trim_sparse(g: u64, h: u64) -> u64 {
+    if !std.os.linux() {
+        return 0
+    }
+    let pg = std.rt.cell_load_at<u64>(g + G_OS_PAGE_SIZE)
+    if pg != 4096 && pg != 16_384 {
+        return 0
+    }
+    if std.rt.atomic_load_at<u32>(g + G_SCRUB_MODE, std.sync.Ordering.Acquire) != 0 {
+        return 0
+    }
+    let released = extent_trim_sparse(g, h, pg)
+    let b: u64 = 0
+    while b < SMALL_CLASSES {
+        let page = std.rt.cell_load_at<u64>(bin_first_addr(h, b))
+        while page != 0 {
+            let next = std.rt.cell_load_at<u64>(page + SD_NEXT)
+            released += page_trim_sparse(g, page, pg)
+            page = next
+        }
+        b += 1
+    }
+    released
 }
 
 /// Returns free memory across the entire process back to the OS.
@@ -689,6 +729,7 @@ pub fn trim() -> bool {
         let _ = heap_drain_delayed(self_h)
         let _ = heap_collect_all_pages(self_h, false)
         released += heap_release_empty_and_purge(self_h, false)
+        released += heap_trim_sparse(g, self_h)
     }
     let count = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
     let i: u64 = 0
@@ -705,5 +746,6 @@ pub fn trim() -> bool {
         i += 1
     }
     released += seg_cache_flush(g)
+    released += huge_cache_flush(g)
     released > 0
 }

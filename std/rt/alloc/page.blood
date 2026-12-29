@@ -153,6 +153,7 @@ priv fn page_init(h: u64, seg: u64, slice_idx: u64, bin: u64, was_zero: bool, sc
     std.rt.cell_store_at<u8>(page + SD_SLICE_IDX, slice_idx.to_u8())
     std.rt.cell_store_at<u8>(page + SD_SLICE_IS_ZERO, if was_zero { 1 } else { 0 })
     std.rt.cell_store_at<u16>(page + SD_EXTEND_STEP, step.to_u16())
+    std.rt.cell_store_at<u16>(page + SD_PURGED_4K, 0)
     std.rt.atomic_store_at<u64>(page + SD_XTHREAD_FREE, DF_NO_DELAYED, std.sync.Ordering.Relaxed)
     // Publish `kind = SMALL` with Release after all immutable geometry is written.
     std.rt.atomic_store_at<u8>(page + SD_KIND, SLICE_KIND_SMALL, std.sync.Ordering.Release)
@@ -179,11 +180,33 @@ priv fn page_extend_scrub(seg: u64, slice_idx: u64, first: u64, cap: u64, count:
     }
 }
 
+/// Threads `count` contiguous blocks starting at `first` (index `start_idx`) into a
+/// null-terminated intrusive free list, poisoning and marking them when `scrub` is set.
+@inline
+@overflow(wrap)
+priv fn page_thread_range(seg: u64, slice_idx: u64, first: u64, start_idx: u64, count: u64, bsz: u64, scrub: bool) {
+    if scrub {
+        page_extend_scrub(seg, slice_idx, first, start_idx, count, bsz)
+    } else {
+        let blk = first
+        let last = first + (count - 1) * bsz
+        while blk < last {
+            let next = blk + bsz
+            std.rt.cell_store_at<u64>(blk, next)
+            blk = next
+        }
+        std.rt.cell_store_at<u64>(last, 0)
+    }
+}
+
 /// Lazily threads a batch of fresh blocks from `[capacity, capacity + count)` onto
 /// `page.free`. Caller MUST ensure `page.free == 0` so `free_is_zero` stays exact.
 /// Returns `true` if at least one block was added.
 @overflow(wrap)
 priv fn page_extend(seg: u64, page: u64, scrub: bool) -> bool {
+    if std.rt.cell_load_at<u16>(page + SD_PURGED_4K) != 0 && page_refill_purged(seg, page, scrub) {
+        return true
+    }
     let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
     let res = std.rt.cell_load_at<u16>(page + SD_RESERVED).to_u64()
     if cap >= res {
@@ -204,18 +227,7 @@ priv fn page_extend(seg: u64, page: u64, scrub: bool) -> bool {
     let slice_idx = std.rt.cell_load_at<u8>(page + SD_SLICE_IDX).to_u64()
     let slice_base = seg + (slice_idx << SLICE_SHIFT)
     let first = slice_base + cap * bsz
-    if scrub {
-        page_extend_scrub(seg, slice_idx, first, cap, count, bsz)
-    } else {
-        let blk = first
-        let last = first + (count - 1) * bsz
-        while blk < last {
-            let next = blk + bsz
-            std.rt.cell_store_at<u64>(blk, next)
-            blk = next
-        }
-        std.rt.cell_store_at<u64>(last, 0)
-    }
+    page_thread_range(seg, slice_idx, first, cap, count, bsz, scrub)
     std.rt.cell_store_at<u64>(page + SD_FREE, first)
     // Release so remote `scrub_free` sees `scrub_mark_freed_init` before the new `capacity`.
     std.rt.atomic_store_at<u16>(page + SD_CAPACITY, (cap + count).to_u16(), std.sync.Ordering.Release)
@@ -286,6 +298,40 @@ priv fn page_collect_remote(page: u64) -> u64 {
     }
 }
 
+/// Moves owner-only `local_free` into `free` (splicing in front of a non-empty `free`
+/// only when `force` is true, bounded by `page.capacity`), clearing `free_is_zero`.
+/// Never touches `xthread_free` or `used`.
+@overflow(wrap)
+priv fn page_splice_local_free(page: u64, force: bool) {
+    let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
+    if lf == 0 {
+        return
+    }
+    let f = std.rt.cell_load_at<u64>(page + SD_FREE)
+    if f != 0 {
+        if !force {
+            return
+        }
+        let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+        let count: u64 = 1
+        let tail = lf
+        loop {
+            let nxt = std.rt.cell_load_at<u64>(tail)
+            if nxt == 0 { break }
+            if count >= cap {
+                trap_double_free()
+                return
+            }
+            tail = nxt
+            count += 1
+        }
+        std.rt.cell_store_at<u64>(tail, f)
+    }
+    std.rt.cell_store_at<u64>(page + SD_FREE, lf)
+    std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, 0)
+    std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
+}
+
 /// Collects `xthread_free` (if `force` or non-empty) and moves `local_free` into `free`
 /// (clearing `free_is_zero` whenever any recycled block enters `free`).
 /// Returns the number of remote blocks drained.
@@ -295,34 +341,7 @@ priv fn page_collect(page: u64, force_remote: bool) -> u64 {
     if force_remote || (std.rt.atomic_load_at<u64>(page + SD_XTHREAD_FREE, std.sync.Ordering.Relaxed) & DF_PTR_MASK) != 0 {
         drained = page_collect_remote(page)
     }
-    let lf = std.rt.cell_load_at<u64>(page + SD_LOCAL_FREE)
-    if lf != 0 {
-        let f = std.rt.cell_load_at<u64>(page + SD_FREE)
-        if f == 0 {
-            std.rt.cell_store_at<u64>(page + SD_FREE, lf)
-            std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, 0)
-            std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
-        } else if force_remote {
-            // Splice `local_free` in front of `free` when forcing a full collect.
-            let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
-            let count: u64 = 1
-            let tail = lf
-            loop {
-                let nxt = std.rt.cell_load_at<u64>(tail)
-                if nxt == 0 { break }
-                if count >= cap {
-                    trap_double_free()
-                    return drained
-                }
-                tail = nxt
-                count += 1
-            }
-            std.rt.cell_store_at<u64>(tail, f)
-            std.rt.cell_store_at<u64>(page + SD_FREE, lf)
-            std.rt.cell_store_at<u64>(page + SD_LOCAL_FREE, 0)
-            std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
-        }
-    }
+    page_splice_local_free(page, force_remote)
     drained
 }
 
@@ -395,6 +414,7 @@ priv fn page_release_ex(h: u64, seg: u64, page: u64, allow_unpin: bool) {
     std.rt.atomic_store_at<u16>(page + SD_CAPACITY, 0, std.sync.Ordering.Relaxed)
     std.rt.cell_store_at<u16>(page + SD_RESERVED, 0)
     std.rt.cell_store_at<u32>(page + SD_BLOCK_SIZE, 0)
+    std.rt.cell_store_at<u16>(page + SD_PURGED_4K, 0)
     std.rt.atomic_store_at<u64>(page + SD_XTHREAD_FREE, DF_NO_DELAYED, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u8>(page + SD_KIND, SLICE_KIND_FREE, std.sync.Ordering.Release)
     seg_release_slices_ex(h, seg, slice_idx, 1, allow_unpin)
@@ -570,4 +590,178 @@ priv fn page_free_remote(owner_heap: u64, page: u64, blk: u64) {
         heap_notify_remote_free(owner_heap, true, false)
         return
     }
+}
+
+/// Returns the half-open block index range `[first, end)` within `0..cap` whose
+/// start address falls in 4 KiB subpage `k` (`0..16`).
+@inline
+@overflow(wrap)
+priv fn page_sub4k_range(k: u64, bsz: u64, cap: u64) -> (u64, u64) {
+    let fi_raw = ((k << 12) + bsz - 1) / bsz
+    let ei_raw = (((k + 1) << 12) + bsz - 1) / bsz
+    let fi = if fi_raw < cap { fi_raw } else { cap }
+    let ei = if ei_raw < cap { ei_raw } else { cap }
+    (fi, ei)
+}
+
+/// Re-threads one previously `trim()`-purged 4 KiB subpage from `SD_PURGED_4K`
+/// onto `page.free` (caller ensures `page.free == 0`).
+@cold
+@overflow(wrap)
+priv fn page_refill_purged(seg: u64, page: u64, scrub: bool) -> bool {
+    let pm = std.rt.cell_load_at<u16>(page + SD_PURGED_4K).to_u64()
+    if pm == 0 {
+        return false
+    }
+    let bsz = std.rt.cell_load_at<u32>(page + SD_BLOCK_SIZE).to_u64()
+    let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+    let slice_idx = std.rt.cell_load_at<u8>(page + SD_SLICE_IDX).to_u64()
+    let slice_base = seg + (slice_idx << SLICE_SHIFT)
+    let rem = pm
+    while rem != 0 {
+        let k = std.u64.trailing_zeros(rem)
+        rem = rem & (rem - 1)
+        std.rt.cell_store_at<u16>(page + SD_PURGED_4K, rem.to_u16())
+        let (fi, ei) = page_sub4k_range(k, bsz, cap)
+        if ei > fi {
+            let count = ei - fi
+            let first = slice_base + fi * bsz
+            page_thread_range(seg, slice_idx, first, fi, count, bsz, scrub)
+            std.rt.cell_store_at<u64>(page + SD_FREE, first)
+            // Conservative: a straddling neighbor or failed `os_purge` leaves bytes non-zero.
+            std.rt.cell_store_at<u8>(page + SD_FREE_IS_ZERO, 0)
+            return true
+        }
+    }
+    false
+}
+
+/// `trim()`-only purge of wholly-free OS pages inside a sparse Tier 1 64 KiB slice.
+/// Runs only under exclusive `LIVE`/`REAPING` ownership on Linux (`MADV_DONTNEED`,
+/// `pg == 4096` or `16_384`) with `SCRUB` disabled. Never touches `xthread_free` or
+/// `used` (preserving `heap_finish_to_idle`'s Dekker handshake); blocks still live or
+/// queued in `xthread_free` are absent from `SD_FREE` so their subpages stay pinned.
+/// Unlinks blocks starting in newly purged 4 KiB subpages and updates `SD_PURGED_4K`
+/// BEFORE calling `os_purge`.
+@cold
+@overflow(wrap)
+priv fn page_trim_sparse(g: u64, page: u64, pg: u64) -> u64 {
+    let used = std.rt.cell_load_at<u32>(page + SD_USED).to_u64()
+    if used == 0 || used > 12 {
+        return 0
+    }
+    let bsz = std.rt.cell_load_at<u32>(page + SD_BLOCK_SIZE).to_u64()
+    let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
+    let res = std.rt.cell_load_at<u16>(page + SD_RESERVED).to_u64()
+    let cap_bytes = cap * bsz
+    // Every Tier 1 block is <= 2064 B (<= 4096 B), so a block overlaps at most two 4 KiB subpages.
+    if bsz == 0 || bsz > 4096 || used >= cap || cap_bytes < 16_384 {
+        return 0
+    }
+    page_splice_local_free(page, true)
+    let old_pm = std.rt.cell_load_at<u16>(page + SD_PURGED_4K).to_u64()
+    let free_in: [u16; 16] = [0; 16]
+    let k: u64 = 0
+    while k < 16 {
+        if (old_pm & (1u64 << k)) != 0 {
+            let (fi, ei) = page_sub4k_range(k, bsz, cap)
+            if ei > fi {
+                free_in[k] = (free_in[k].to_u64() + (ei - fi)).to_u16()
+                if k + 1 < 16 && ei * bsz > ((k + 1) << 12) {
+                    free_in[k + 1] = free_in[k + 1] + 1
+                }
+            }
+        }
+        k += 1
+    }
+    let max_free = cap - used
+    let cur = std.rt.cell_load_at<u64>(page + SD_FREE)
+    let seen: u64 = 0
+    while cur != 0 {
+        if seen >= max_free {
+            trap_double_free()
+            return 0
+        }
+        let off = cur & 0xFFFF
+        let k0 = off >> 12
+        if (old_pm & (1u64 << k0)) != 0 {
+            trap_double_free()
+            return 0
+        }
+        let k1 = (off + bsz - 1) >> 12
+        free_in[k0] = free_in[k0] + 1
+        if k1 != k0 && k1 < 16 {
+            free_in[k1] = free_in[k1] + 1
+        }
+        cur = std.rt.cell_load_at<u64>(cur)
+        seen += 1
+    }
+    let new_pm: u64 = 0
+    k = 0
+    while k < 16 {
+        let sub_end = (k + 1) << 12
+        // Require `sub_end <= cap_bytes || cap == res` so `page_sub4k_range(k, bsz, cap)`
+        // stays invariant across any later `page_extend`.
+        if (old_pm & (1u64 << k)) == 0 && (sub_end <= cap_bytes || cap == res) {
+            let (fi, ei) = page_sub4k_range(k, bsz, cap)
+            let straddle: u64 = if fi > 0 && ((k << 12) % bsz) != 0 { 1 } else { 0 }
+            let total = (ei - fi) + straddle
+            if ei > fi && free_in[k].to_u64() == total {
+                new_pm = new_pm | (1u64 << k)
+            }
+        }
+        k += 1
+    }
+    if pg == 16_384 {
+        let aligned: u64 = 0
+        let j: u64 = 0
+        while j < 16 {
+            let nib = 0xFu64 << j
+            if (new_pm & nib) == nib {
+                aligned = aligned | nib
+            }
+            j += 4
+        }
+        new_pm = aligned
+    }
+    if std.u64.popcount(new_pm) < 4 {
+        return 0
+    }
+    // Unlink every block whose start (16 B-aligned intrusive next pointer) sits in `new_pm`.
+    let new_head: u64 = 0
+    let new_tail: u64 = 0
+    cur = std.rt.cell_load_at<u64>(page + SD_FREE)
+    while cur != 0 {
+        let nxt = std.rt.cell_load_at<u64>(cur)
+        let k0 = (cur & 0xFFFF) >> 12
+        if (new_pm & (1u64 << k0)) == 0 {
+            if new_tail == 0 {
+                new_head = cur
+            } else {
+                std.rt.cell_store_at<u64>(new_tail, cur)
+            }
+            new_tail = cur
+        }
+        cur = nxt
+    }
+    if new_tail != 0 {
+        std.rt.cell_store_at<u64>(new_tail, 0)
+    }
+    std.rt.cell_store_at<u64>(page + SD_FREE, new_head)
+    std.rt.cell_store_at<u16>(page + SD_PURGED_4K, (old_pm | new_pm).to_u16())
+
+    let seg = page & SEG_MASK
+    let slice_base = seg + (std.rt.cell_load_at<u8>(page + SD_SLICE_IDX).to_u64() << SLICE_SHIFT)
+    let released: u64 = 0
+    let rem = new_pm
+    while rem != 0 {
+        let s = std.u64.trailing_zeros(rem)
+        let rl = std.u64.trailing_zeros(bit_not64(rem >> s))
+        rem = rem & bit_not64(slice_run_mask(s, rl))
+        let bytes = rl << 12
+        if os_purge(g, slice_base + (s << 12), bytes) is .Zeroed {
+            released += bytes
+        }
+    }
+    released
 }
