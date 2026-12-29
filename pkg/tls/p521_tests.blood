@@ -128,7 +128,7 @@ test "default ClientHello offers ecdsa_secp521r1_sha512 and completes an OpenSSL
                 at = end
                 match Tls.step(conn, mut rx, mut tx)? {
                     .Established { peer } => got_peer = .Some(peer)
-                    .NeedMore => ()
+                    .NeedMore | .ServerEstablished { .. } => ()
                 }
             }
             let .Some(peer) = got_peer else { assert false; return }
