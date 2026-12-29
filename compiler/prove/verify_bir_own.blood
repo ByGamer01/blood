@@ -5843,22 +5843,41 @@ pub fn own_inline_cell(m: compiler.BirModule, mut memo: compiler.AbiMemo, ty: u3
     compiler.interior_mut(m, mut memo, ty) && compiler.inline_atomic(m, memo, ty)
 }
 
-/// A borrowed load still snapshots the bytes. Only a take of the same place transfers
-/// them. Repetition is different: even a fresh register can supply multiple copies.
-fn own_copies_cell(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, mut memo: compiler.AbiMemo, inst: compiler.BirInst, cell: bool) -> bool {
-    if inst.op is compiler.BirOp.LoadPlace { dst, place } {
-        return cell && !(inst.ownership is Option.Some { value: compiler.OwnershipOp.Take { dst: r, access: compiler.BirMem.Root { at } } } && r == dst && own_place_eq(at, place))
+/// A borrowed load still snapshots inline bytes, so only a matching `Take` transfers an inline
+/// cell. Indirect owned `@interior_mut` values (behind `Buf`, boxed recursive variants, or
+/// `RuntimeCell`) allow a matching non-retaining `Read`, while `Copy` and unannotated loads reject
+/// them when `owns_buf_or_unknown` holds (allowing 0-byte `[Cell; 0]` loads). Non-taking `BufGet`,
+/// `BufFilled`, `ArenaAllocSlice`, and copying `MakeArrayRepeat` reject all `owned_interior_mut`.
+priv fn own_copies_cell(
+    m: compiler.BirModule, own: compiler.FnOwnership, mut memo: compiler.AbiMemo,
+    inst: compiler.BirInst, dst_ty: u32, cell: bool,
+) -> bool {
+    match inst.op {
+        .LoadPlace { dst, place } => match inst.ownership {
+            .Some(.Take { dst: r, access: .Root { at } })
+                if r == dst && own_place_eq(at, place) => false
+            .Some(.Read { dst: r, access, .. })
+                if !cell && r == dst && vb_access_is(access, place) => false
+            _ => cell || (
+                compiler.owns_buf_or_unknown(m, dst_ty, mut memo)
+                    && compiler.owned_interior_mut(m, mut memo, dst_ty)
+            )
+        }
+        .RtBindBorrow => cell
+        .BufGet { take: false, .. } => cell || compiler.owned_interior_mut(m, mut memo, dst_ty)
+        .MakeArrayRepeat { elem_ty, len, elem, .. } => {
+            let eu = elem.to_u64()
+            let copies = len > 1u32 || (len == 1u32 && (
+                eu >= own.regs.len()
+                || own.regs[eu].borrowed
+                || compiler.owns_buf_or_unknown(m, elem_ty, mut memo)
+            ))
+            copies && compiler.owned_interior_mut(m, mut memo, elem_ty)
+        }
+        .BufFilled { elem_ty, .. } | .ArenaAllocSlice { elem_ty, .. } =>
+            compiler.owned_interior_mut(m, mut memo, elem_ty)
+        _ => false
     }
-    if (inst.op is compiler.BirOp.BufGet { take: false }) || (inst.op is compiler.BirOp.RtBindBorrow) { return cell }
-    if inst.op is compiler.BirOp.MakeArrayRepeat { elem_ty, len } { return len > 1 && own_inline_cell(m, mut memo, elem_ty) }
-    // Buffer and arena counts are registers. Only a proven zero or one rules out duplication.
-    let (elem, count) = match inst.op {
-        compiler.BirOp.BufFilled { elem_ty, count } | compiler.BirOp.ArenaAllocSlice { elem_ty, len: count } => (elem_ty, count)
-        _ => return false
-    }
-    if !own_inline_cell(m, mut memo, elem) { return false }
-    let Option.Some { value: span } = vb_const_reg_span(f, cfg, count) else { return true }
-    !(span_point(span) is Option.Some { value: n } && n >= 0 && n <= 1)
 }
 
 /// Two extra bits in the register liveness row per extracted inline cell.
@@ -6289,7 +6308,13 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 let u0 = r0.to_u64()
                 if u0 < nr {
                     if tag is OwnOpTag.StrConst { str_const[u0] = true }
-                    if own_copies_cell(m, f, cfg, mut om.abi, blk.insts[ii], cells.len() != 0 && cells[u0]) || (any_tracked && tracked[u0] && !own_check_def(blk.insts[ii], own, r0)) {
+                    let is_cell = cells.len() != 0 && cells[u0]
+                    let bad_cell = own_copies_cell(
+                        m, own, mut om.abi, blk.insts[ii], f.reg_types[u0], is_cell,
+                    )
+                    if bad_cell
+                        || (any_tracked && tracked[u0] && !own_check_def(blk.insts[ii], own, r0))
+                    {
                         fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.BorrowedDef)
                     }
                     if any_tracked && tracked[u0] && own_extracts_lent_owner(own, tracked, blk.insts[ii]) {

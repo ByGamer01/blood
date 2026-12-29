@@ -190,6 +190,8 @@ pub struct AbiMemo {
     priv inline_mut: LazyBuf<MemoCell> = LazyBuf.new()
     /// Per-type cache for `inline_interior_mut_in_with` (`Exclude`), lazily sized to `module.types.len()`.
     priv inline_mut_no_cell: LazyBuf<MemoCell> = LazyBuf.new()
+    /// Per-type cache for `owned_interior_mut`, lazily sized to `module.types.len()`.
+    priv owned_mut: LazyBuf<MemoCell> = LazyBuf.new()
     /// Per-type cache for `type_uninhabited_in` at `depth == 0`, lazily sized to `module.types.len()`.
     priv uninhabited: LazyBuf<MemoCell> = LazyBuf.new()
     /// Per-enum-row cache for `triple_enum_variants_defined`, lazily sized to `module.enums.len()`.
