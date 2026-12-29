@@ -220,10 +220,15 @@ priv fn qv2_push_load_frame(mut frames: Vec<blood.diag.DiagFrame>, lf: blood.ing
 
 /// Build a `HumanDoc` for a non-JSON `qv2_refusal` load/import fault (`Tty` or `Compact`),
 /// sharing `qv2_fold_load_faults` with `qv2_import_text`.
-priv fn qv2_build_import_doc(f: ImportFault, delta: blood.ingest.IngestDelta, errors: blood.diag.ErrorLimit) -> Option<blood.diag.HumanDoc> {
+priv fn qv2_build_import_doc(
+    f: ImportFault,
+    delta: blood.ingest.IngestDelta,
+    errors: blood.diag.ErrorLimit,
+    cascade: ParseCascade = .Complete,
+) -> Option<blood.diag.HumanDoc> {
     match f {
         ImportFault.Rejected(faults) => {
-            let folded = qv2_fold_load_faults(faults, errors)
+            let folded = qv2_fold_load_faults(faults, errors, cascade)
             let frames: Vec<blood.diag.DiagFrame> = []
             for idx in folded.order { qv2_push_load_frame(mut frames, faults[idx], delta) }
             if frames.len() == 0u64 { return Option.None }
@@ -537,7 +542,7 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
                 let notes: Vec<str> = []
                 let code = if c.observation is Option.Some(o) {
                     let detail = if strip { clean_observation_detail(o) } else { o.detail.clone() }
-                    let stderr = if strip { blood.runner.strip_expect_markers(o.stderr) } else { o.stderr.clone() }
+                    let stderr = if strip { clean_observation_stderr(o) } else { o.stderr.clone() }
                     let dn: Vec<str> = if detail.len() > 0u64 && detail != why { [detail] } else { [] }
                     notes.push(why.clone())
                     let label = k2_verdict_obs_label(verdict, o.stop)
@@ -586,7 +591,7 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
                 groups[g_idx].failed += 1u64
                 if c.observation is Option.Some(o) {
                     let detail = if strip { clean_observation_detail(o) } else { o.detail.clone() }
-                    let stderr = if strip { blood.runner.strip_expect_markers(o.stderr) } else { o.stderr.clone() }
+                    let stderr = if strip { clean_observation_stderr(o) } else { o.stderr.clone() }
                     let (loc, cmp, extra_dn) = k2_parse_assert_detail(detail)
                     let notes: Vec<str> = []
                     k2_append_obs_notes(mut notes, o, verdict, extra_dn, stderr, true)

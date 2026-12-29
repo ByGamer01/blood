@@ -254,7 +254,7 @@ test "a repeated --json check answers its full report from the seal: no producer
             let records = edits.len()
             let _ = blood.query.ingest_k2(mut owner, move edits)?
             let cs = blood.query.QuerySession.check(move owner, request)?
-            let full = qv2_json(mut cs, records, request, Map.new(), [])
+            let full = qv2_json_with_output(mut cs, records, request, Map.new(), [])
             assert full.code == 0u8
             let first = std.json.decode<V2Report>(full.text.trim())?
             // A new process at the same pin and checkout: the seal the CLI asks before importing.
@@ -1206,12 +1206,41 @@ test "a body edit adds a private sibling, a qualified call and a new dot member 
         if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" { assert edit.files is .None }
 
         // Both files changed, with exactly the same set of public keys and total
-        // count. Moving an owner still requires full admission.
+        // count. Moving an owner declines checkout_edit; incremental mode reuses
+        // the backed overlay while disabled snapshots or cold mode load std.
         ing_put_text(mut disk, "$root/rows.blood", "namespace app; $other $helper")?
         ing_put_text(mut disk, "$root/use.blood", "$call $rows")?
         let moved = query_std(mut disk, "$dir/sysroot", image)?
-        assert qv2_run(inv, root, mut moved, id, mut off)?.code == 0
-        assert moved.files is .Some
+        let p_moved = qv2_test_profile()
+        assert qv2_run(inv, root, mut moved, id, mut p_moved)?.code == 0
+        let snap_off = blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_STD_SNAPSHOT"))
+        if qv2_cache_mode() is .Cold || snap_off || query_std_verify_full() {
+            assert moved.files is .Some
+        } else {
+            assert p_moved.query is .Some(qm) && !(qm.fallback is .NoFallback)
+            assert moved.files is .None
+            let cache = k2_cache_dir("$dir/db")
+            let .Some(seal) = (try blood.query.read_index(cache, .BranchGreen)).ok() else { assert false; return }
+            let .Some(cat_key) = seal.catalog else { assert false; return }
+            let .Some(cat) = checkout_directory_in(cache, .Accepted, cat_key, query_std_backing(moved)) else { assert false; return }
+            let moved_count = 0u64
+            for d in cat.declarations.view_of() {
+                if d.name.pkg == "app" && (d.name.label == "Row" || d.name.label == "Row.read") {
+                    assert d.path == "use.blood"
+                    moved_count += 1u64
+                }
+            }
+            assert moved_count == 2u64
+            // Moving Row back with snapshots disabled still loads std via full import.
+            let saved_snap = bp_save_env(["BLOOD_STD_SNAPSHOT"])
+            defer { bp_restore_env(saved_snap) }
+            blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
+            ing_put_text(mut disk, "$root/rows.blood", "namespace app; $rows $other $helper")?
+            ing_put_text(mut disk, "$root/use.blood", call)?
+            let full = query_std(mut disk, "$dir/sysroot", image)?
+            assert qv2_run(inv, root, mut full, id, mut off)?.code == 0
+            assert full.files is .Some
+        }
     }
 }
 
@@ -1671,15 +1700,15 @@ test "query root refuses mismatched explicit --db while preferring cwd for impli
 
 test "implicit query root is canonicalized so absolute, parent-bouncing, and mixed targets resolve" {
     provide { std.os.Libc } {
+        let disk = blood.drive_core.system_disk()
+        let .Some(raw_here) = blood.drive_core.pkg_root_above(mut disk, ".") else { std.test.skip("cwd is not inside a Blood package"); return }
         let dir = std.os.temp_dir("/tmp", "b2-qroot-canon")?
         defer { let _ = try std.os.remove_all(dir) }
         let other = "$dir/other"
         let db = "$dir/st"
         std.os.mkdir_all(other)?
-        let disk = blood.drive_core.system_disk()
         blood.drive_core.disk_make_dir_all(mut disk, db)?
         k2_remember_root(mut disk, db, "main", other.clone())
-        let .Some(raw_here) = blood.drive_core.pkg_root_above(mut disk, ".") else { return }
         let want_here = checkout_dir_key(disk, raw_here.clone()) ?? raw_here
         let implicit = query_v2_root_from(mut disk, .Check { names: [] }, db, "main", false, ".")?
         assert implicit == want_here && blood.drive_core.path_is_abs(implicit)
@@ -2293,7 +2322,7 @@ test "explicit --db refuses store verbs on another worktree while load rebinds" 
         blood.dev_x64.enable_test_host_override()
         let quiet = lc_quiet()
         defer { lc_restore(quiet) }
-        let saved_env = bp_save_env(["BLOOD_STD_STORE", "BLOOD_CALLS", "BLOOD_DAEMON"])
+        let saved_env = bp_save_env(["BLOOD_STD_STORE", "BLOOD_CALLS"])
         defer { bp_restore_env(saved_env) }
         let dir = std.os.temp_dir(sse_tmp(), "qv2-db-ws-refuse")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2301,7 +2330,6 @@ test "explicit --db refuses store verbs on another worktree while load rebinds" 
         defer { let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } } }
         blood.drive_core.host_setenv("BLOOD_STD_STORE", "0")
         blood.drive_core.host_setenv("BLOOD_CALLS", "$dir/calls.jsonl")
-        blood.drive_core.host_setenv("BLOOD_DAEMON", "0")
 
         let a = "$dir/a"
         let b = "$dir/b"
@@ -2498,12 +2526,14 @@ test "load hints to run from the workspace root when targeting a declared member
     }
 }
 
-test "load member hint sanitizer replaces ASCII and C1 controls" {
+test "load member hint sanitizer replaces ASCII, C1, separator, and BiDi controls" {
     assert qv2_sanitize_ctrl("plain/path") == "plain/path"
     assert qv2_sanitize_ctrl("a\x1bb\x0dc\x0ad\x7fe") == "a?b?c?d?e"
     assert qv2_sanitize_ctrl("x\u{009b}y") == "x?y"
     assert qv2_sanitize_ctrl("x\u{009b}\u{0085}y") == "x??y"
-    assert qv2_sanitize_ctrl("x\u{00a0}y") == "x\u{00a0}y"
+    assert qv2_sanitize_ctrl("x\u{2028}y\u{2029}z") == "x?y?z"
+    assert qv2_sanitize_ctrl("a\u{061c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}b") == "a???????b"
+    assert qv2_sanitize_ctrl("x\u{00a0}\u{0627}\u{2026}y") == "x\u{00a0}\u{0627}\u{2026}y"
 }
 
 test "load member hint on Mem walks no sibling directories" {
@@ -3605,7 +3635,7 @@ priv fn qv2_probe_checkout_edit(db: str, root: str, lib: QueryStd, id: blood.emi
         mut decls, mut sites,
     ) {
         .Patch(ops) => .Some(move ops)
-        .Rejected | .Fallback => .None
+        .Rejected | .FallbackParseFault | .Fallback => .None
     }
 }
 
@@ -3705,7 +3735,7 @@ priv fn qv2_probe_add_for(db: str, root: str, id: blood.emit.BinaryIdentity, cmd
     let prof = blood.drive_core.RunProfile.off()
     probe.edits = match checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, demand, qv2_source_map(program, capture.digests.clone()), mut probe.changed, mut prof, mut probe.fallback, mut probe.decls, mut probe.sites) {
         .Patch(ops) => .Some(move ops)
-        .Rejected | .Fallback => .None
+        .Rejected | .FallbackParseFault | .Fallback => .None
     }
     probe
 }
@@ -4669,6 +4699,8 @@ priv struct StagedHookState {
     swap_link_how: Option<std.sys.OpenHow> = .None
     // Zero file_id injection
     zero_id: bool = false
+    // Forward host native_fd witness (opt-in for writable builds taking the lane lock)
+    priv allow_native_fd: bool = false
     // Paused acceptance vs newer fence race
     cleanup_race_armed: bool = false
     cleanup_race_skip_opens: u64 = 0u64
@@ -4728,6 +4760,7 @@ priv layer StagedStore(): StagedGate needs { std.sys.Fs } {
                 swap_link_backup: s.swap_link_backup.clone(),
                 swap_link_how: s.swap_link_how,
                 zero_id: s.zero_id,
+                allow_native_fd: s.allow_native_fd,
                 cleanup_race_armed: s.cleanup_race_armed,
                 cleanup_race_skip_opens: s.cleanup_race_skip_opens,
                 cleanup_race_fired: s.cleanup_race_fired,
@@ -4882,7 +4915,9 @@ priv layer StagedStore(): StagedGate needs { std.sys.Fs } {
 }
 
 priv layer StagedFaultFs: std.sys.Fs needs { std.sys.Fs, StagedGate } {
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        if StagedGate.snapshot().allow_native_fd { std.sys.Fs.native_fd(fd) } else { .None }
+    }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         StagedGate.before_stat(path.clone())
         StagedGate.on_stat(path.clone(), std.sys.Fs.stat(path)?)
@@ -6183,6 +6218,7 @@ test "build fails closed with exit 2 without emitting a binary when an untouched
                 seal_path: "$root/src/helper.blood",
                 swap_seal_armed: true,
                 swap_seal_bytes: std.bytes.of_str("namespace app;\npub fn helper() -> u8 { 9u8 }\n"),
+                allow_native_fd: true,
             })
             let res = provide { StagedFaultFs } { qv2_run(bld, root, mut lib, id, mut p1)? }
             assert res.code == 2u8
@@ -6230,6 +6266,7 @@ test "unclean borrowed build resolves untouched diagnostic span from cache_root 
                 swap_seal_armed: true,
                 swap_keep_marker: true,
                 swap_seal_bytes: std.bytes.of_str("namespace app;\n// drifted\npub fn main() -> u8 { leaf() }\n"),
+                allow_native_fd: true,
             })
             let res = provide { StagedFaultFs } { qv2_run(bld, root, mut lib, id, mut p1)? }
             assert res.code == 1u8

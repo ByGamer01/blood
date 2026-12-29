@@ -313,7 +313,7 @@ priv fn csym_link_reads_process(link: LinkInputs) -> bool {
 }
 
 test "k2 c_symbol: runtime @c_symbol resolves against full closure (no duplicate on override, shared when unanimous, exact cohort parity)" {
-    assert blood_core.CACHE_FORMAT == 42
+    assert blood_core.CACHE_FORMAT == 46
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             let rtpkg = csym_pkg("pkg/rtpkg", false)
@@ -971,7 +971,7 @@ impl blood_core.Stage<WaveRecorder> for EmptyGroupsProbeStage {
             assert iters < 8
             iters += 1
             let reqs: Vec<(u64, bool)> = [(u, false) for u in 0..reach.units.len()]
-            cohort_ensure_dev_rows(mut ctx, reach, mut cached, reqs)?
+            let _ = cohort_ensure_dev_rows(mut ctx, reach, mut cached, reqs)?
             let (changed, added) = resolve_c_symbols(mut ctx, reach, cached, target, [[]], mut rt_extra, mut root_extra, mut split_rt_extra)?
             if !changed { break }
             if added.len() != 0 { reach_extend(mut ctx, mut reach, added, target.dev_image)? }
@@ -1192,15 +1192,15 @@ priv fn csym_rows_roundtrip(n: u64) -> bool fails { blood_core.ReadFault } {
     let (reach, tape) = csym_row_fixture(n, .None)?
     let cached = Map.new<(u64, bool), UnitRecord>()
     let reqs: Vec<(u64, bool)> = [(u, false) for u in 0..n]
-    cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?
-    if tape.observed != n || cached.len() != n { return false }
+    let first_bytes = cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?
+    if first_bytes == 0 || tape.observed != n || cached.len() != n { return false }
     for u in 0..n {
         let .Some(rec) = cached.get_view((u, false)) else { return false }
         if blood_core.packed(rec) != blood_core.packed(csym_row_record(u)) { return false }
     }
     // A second ensure finds every row cached and reads nothing.
-    cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?
-    tape.observed == n
+    let second_bytes = cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?
+    second_bytes == 0 && tape.observed == n
 }
 
 /// Ensure an `n`-unit fixture whose row `bad` is `bad_raw`; true when the ensure fails
@@ -1209,7 +1209,10 @@ priv fn csym_rows_reject(n: u64, bad: u64, move bad_raw: Vec<u8>) -> bool fails 
     let (reach, tape) = csym_row_fixture(n, .Some((bad, move bad_raw)))?
     let cached = Map.new<(u64, bool), UnitRecord>()
     let reqs: Vec<(u64, bool)> = [(u, false) for u in 0..n]
-    let rejected = try { cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?; false } catch {
+    let rejected = try {
+        let _ = cohort_ensure_dev_rows(mut tape, reach, mut cached, reqs)?
+        false
+    } catch {
         blood_core.ReadFault.Inconsistent => true
         _ => ?
     }
@@ -1221,7 +1224,7 @@ test "k2 close: cohort_ensure_dev_rows decodes 64+ rows across threads exactly l
     assert csym_rows_roundtrip(COHORT_DECODE_PAR_MIN)?
     assert csym_rows_roundtrip(200)?
     let raws: Vec<Vec<u8>> = [blood_core.packed(csym_row_record(i)) for i in 0..150]
-    let par = cohort_decode_rows(raws.view_of())
+    let par = join_slices(cohort_decode_parts(raws.view_of()), raws.len())
     let one = cohort_decode_slice(raws.view_of(), WorkSlice { lo: 0, hi: raws.len() })
     assert par.len() == 150 && one.len() == 150
     for i in 0..par.len() {
@@ -1711,18 +1714,22 @@ priv extern service C { fn run(n: u32) -> u32 = "wasm_run" }
 priv fn helper(n: u32) -> u32 { n + 1 }
 @c_fn("wasm_cb") priv fn cb(n: u32) -> u32 { helper(n) }
 pub fn pure_entry() -> u32 { 7 }
-pub fn std_only_entry() -> u32 needs { std.StdHost } { std.std_ccall_helper(3) }
 pub fn main() -> u32 { provide { C } { C.run(4) } }
 test "wasm_app_ccall" { provide { C } { let _ = C.run(4); () } }
 test "wasm_std_ccall_only" { provide { std.StdHost } { let _ = std.std_ccall_helper(3); () } }
+"""
+            let std_only_src = """
+namespace app.std_only
+pub fn main() -> u32 { provide { std.StdHost } { std.std_ccall_helper(3) } }
 """
             let (owner, ids) = csym_import(pkgs, [
                 ("std/ffi.blood", "std", CSYM_STD_FFI),
                 ("std/lib.blood", "std", std_src),
                 ("pkg/app/src/main.blood", "app", app_src),
+                ("pkg/app/src/std_only.blood", "app", std_only_src),
             ])?
             let pure_entry = ids.get_cloned("app:app.pure_entry") ?? fail NotFound {}
-            let std_only_entry = ids.get_cloned("app:app.std_only_entry") ?? fail NotFound {}
+            let std_only_entry = ids.get_cloned("app:app.std_only.main") ?? fail NotFound {}
             let ccall_entry = ids.get_cloned("app:app.main") ?? fail NotFound {}
             let t_app = ids.get_cloned("app:app.wasm_app_ccall") ?? fail NotFound {}
             let t_std = ids.get_cloned("app:app.wasm_std_ccall_only") ?? fail NotFound {}
@@ -1775,7 +1782,7 @@ test "wasm_std_ccall_only" { provide { std.StdHost } { let _ = std.std_ccall_hel
             let uv_issues = reported_issues(uv_pin_cs.result.issues.view_of())
             assert uv_issues.len() == 1
             let uv_fault = decode_answer<blood.drive_core.Fault>(uv_issues[0].fault)?
-            assert uv_fault.item == "app.std_only_entry"
+            assert uv_fault.item == "app.std_only.main"
             assert uv_fault.why is .Rejected { diags } && diags.len() == 1 && diags[0].code is blood.Code.UndeclaredDep
             // Leave `std` and `app` unpinned (`QtScope.All`, `std_pkg_trusted == false`) so
             // `stage_link` itself is still exercised end-to-end without a vouched `std`, and
