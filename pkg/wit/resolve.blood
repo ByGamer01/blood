@@ -35,8 +35,8 @@ priv struct RawPkgGroup {
     priv units: Vec<(u64, str, Vec<Document.Item>)>
 }
 
-priv struct Ctx {
-    priv out: Resolve
+priv struct Resolver {
+    priv out: Resolved
     priv options: Options
     priv type_exprs: Vec<Vec<TypeExpr>>
     priv units: Vec<RawUnit>
@@ -112,7 +112,7 @@ priv fn is_active(stability: Stability, options: Options) -> bool {
 }
 
 /// Iterative Kahn topological sort over `0..n`. `deps[i]` lists nodes that `i` depends on.
-/// Returns `.Ok(order)` with dependencies before dependents, or `.Err(node)` for a node in/after a cycle.
+/// Returns `.Ok(order)` with dependencies before dependents, or `.Err(node)` on a cycle.
 priv fn topo_sort(n: u64, deps: Vec<Vec<u64>>) -> Result<Vec<u64>, u64> {
     let indeg: Vec<u64> = Vec.with_capacity(n)
     let rev: Vec<Vec<u64>> = Vec.with_capacity(n)
@@ -155,64 +155,64 @@ priv fn topo_sort(n: u64, deps: Vec<Vec<u64>>) -> Result<Vec<u64>, u64> {
     .Ok(order)
 }
 
-priv fn ctx_alloc_type(mut ctx: Ctx, move def: TypeDef, file: str, span: Span) -> TypeId fails { Error } {
-    check_item_limit(ctx.out.types.len(), ctx.options.max_items, file, span, "resolved type")?
-    let id = make_type_id(ctx.out.types.len().to_u32())
-    ctx.out.types.push(move def)
+priv fn resolver_alloc_type(mut state: Resolver, move def: TypeDef, file: str, span: Span) -> TypeId fails { Error } {
+    check_item_limit(state.out.types.len(), state.options.max_items, file, span, "resolved type")?
+    let id = make_type_id(state.out.types.len().to_u32())
+    state.out.types.push(move def)
     id
 }
 
-priv fn ctx_alloc_anon(mut ctx: Ctx, move kind: TypeDef.Kind, file: str, span: Span) -> TypeId fails { Error } {
-    ctx_alloc_type(
-        mut ctx,
+priv fn resolver_alloc_anon(mut state: Resolver, move kind: TypeDef.Kind, file: str, span: Span) -> TypeId fails { Error } {
+    resolver_alloc_type(
+        mut state,
         TypeDef { name: .None, kind: move kind, owner: .None, stability: .Unknown, docs: .None },
         file,
         span,
     )?
 }
 
-priv fn ctx_alloc_handle(mut ctx: Ctx, handle: Handle, file: str, span: Span) -> TypeId fails { Error } {
+priv fn resolver_alloc_handle(mut state: Resolver, handle: Handle, file: str, span: Span) -> TypeId fails { Error } {
     match handle {
         .Own(target) => {
-            if ctx.own_cache.get_cloned(target) is .Some(id) { return id }
-            let id = ctx_alloc_anon(mut ctx, .Handle(.Own(target)), file, span)?
-            ctx.own_cache.insert(target, id)
+            if state.own_cache.get_cloned(target) is .Some(id) { return id }
+            let id = resolver_alloc_anon(mut state, .Handle(.Own(target)), file, span)?
+            state.own_cache.insert(target, id)
             id
         }
         .Borrow(target) => {
-            if ctx.borrow_cache.get_cloned(target) is .Some(id) { return id }
-            let id = ctx_alloc_anon(mut ctx, .Handle(.Borrow(target)), file, span)?
-            ctx.borrow_cache.insert(target, id)
+            if state.borrow_cache.get_cloned(target) is .Some(id) { return id }
+            let id = resolver_alloc_anon(mut state, .Handle(.Borrow(target)), file, span)?
+            state.borrow_cache.insert(target, id)
             id
         }
     }
 }
 
-priv fn ctx_lookup_foreign_pkg(
-    mut ctx: Ctx,
+priv fn resolver_lookup_foreign_pkg(
+    mut state: Resolver,
     from_pkg: PackageId,
     package: PackageName,
     file: str,
     span: Span,
 ) -> PackageId fails { Error } {
-    let target_pkg = match ctx.out.package_names.get_cloned(package) {
+    let target_pkg = match state.out.package_names.get_cloned(package) {
         .Some(p) => p
         .None => fail make_error(.UndefinedName, file, span, "package '${package.to_str()}' not found")
     }
     if target_pkg == from_pkg {
         fail make_error(.Cycle, file, span, "package '${package.to_str()}' cannot reference itself by qualified path")
     }
-    ctx.pkg_edges.push((from_pkg.index(), target_pkg.index()))
+    state.pkg_edges.push((from_pkg.index(), target_pkg.index()))
     target_pkg
 }
 
-priv fn ctx_lookup_pkg_iface(ctx: Ctx, pkg_id: PackageId, name: Ident, file: str, qualified: bool) -> InterfaceId fails { Error } {
+priv fn resolver_lookup_pkg_iface(state: Resolver, pkg_id: PackageId, name: Ident, file: str, qualified: bool) -> InterfaceId fails { Error } {
     let pidx = pkg_id.index()
-    if ctx.out.packages[pidx].interfaces.get_cloned(name.name) is .Some(iid) {
+    if state.out.packages[pidx].interfaces.get_cloned(name.name) is .Some(iid) {
         return iid
     }
-    let pkg_label = ctx.out.packages[pidx].name.to_str()
-    if ctx.out.packages[pidx].worlds.contains(name.name) {
+    let pkg_label = state.out.packages[pidx].name.to_str()
+    if state.out.packages[pidx].worlds.contains(name.name) {
         if qualified {
             fail make_error(.KindMismatch, file, name.span, "'${name.name}' in '$pkg_label' is a world, not an interface")
         }
@@ -224,8 +224,8 @@ priv fn ctx_lookup_pkg_iface(ctx: Ctx, pkg_id: PackageId, name: Ident, file: str
     fail make_error(.UndefinedName, file, name.span, "interface '${name.name}' not found")
 }
 
-priv fn ctx_resolve_iface_path(
-    mut ctx: Ctx,
+priv fn resolver_resolve_iface_path(
+    mut state: Resolver,
     unit_idx: u64,
     pkg_id: PackageId,
     path: UsePath,
@@ -233,20 +233,20 @@ priv fn ctx_resolve_iface_path(
 ) -> InterfaceId fails { Error } {
     match path {
         .Local(id) => {
-            if ctx.units[unit_idx].resolved_uses.get_cloned(id.name) is .Some(iid) {
+            if state.units[unit_idx].resolved_uses.get_cloned(id.name) is .Some(iid) {
                 return iid
             }
-            ctx_lookup_pkg_iface(ctx, pkg_id, id, file, false)?
+            resolver_lookup_pkg_iface(state, pkg_id, id, file, false)?
         }
         .Package { package, name, span } => {
-            let target_pkg = ctx_lookup_foreign_pkg(mut ctx, pkg_id, package, file, span)?
-            ctx_lookup_pkg_iface(ctx, target_pkg, name, file, true)?
+            let target_pkg = resolver_lookup_foreign_pkg(mut state, pkg_id, package, file, span)?
+            resolver_lookup_pkg_iface(state, target_pkg, name, file, true)?
         }
     }
 }
 
-priv fn ctx_resolve_world_path(
-    mut ctx: Ctx,
+priv fn resolver_resolve_world_path(
+    mut state: Resolver,
     unit_idx: u64,
     pkg_id: PackageId,
     path: UsePath,
@@ -254,25 +254,25 @@ priv fn ctx_resolve_world_path(
 ) -> WorldId fails { Error } {
     match path {
         .Local(id) => {
-            if ctx.units[unit_idx].resolved_uses.contains(id.name) {
+            if state.units[unit_idx].resolved_uses.contains(id.name) {
                 fail make_error(.KindMismatch, file, id.span, "'${id.name}' is an interface, not a world")
             }
             let pidx = pkg_id.index()
-            if ctx.out.packages[pidx].worlds.get_cloned(id.name) is .Some(wid) {
+            if state.out.packages[pidx].worlds.get_cloned(id.name) is .Some(wid) {
                 return wid
             }
-            if ctx.out.packages[pidx].interfaces.contains(id.name) {
+            if state.out.packages[pidx].interfaces.contains(id.name) {
                 fail make_error(.KindMismatch, file, id.span, "'${id.name}' is an interface, not a world")
             }
             fail make_error(.UndefinedName, file, id.span, "world '${id.name}' not found")
         }
         .Package { package, name, span } => {
-            let target_pkg = ctx_lookup_foreign_pkg(mut ctx, pkg_id, package, file, span)?
+            let target_pkg = resolver_lookup_foreign_pkg(mut state, pkg_id, package, file, span)?
             let pidx = target_pkg.index()
-            if ctx.out.packages[pidx].worlds.get_cloned(name.name) is .Some(wid) {
+            if state.out.packages[pidx].worlds.get_cloned(name.name) is .Some(wid) {
                 return wid
             }
-            if ctx.out.packages[pidx].interfaces.contains(name.name) {
+            if state.out.packages[pidx].interfaces.contains(name.name) {
                 fail make_error(.KindMismatch, file, name.span, "'${name.name}' in '${package.to_str()}' is an interface, not a world")
             }
             fail make_error(.UndefinedName, file, name.span, "world '${name.name}' not found in package '${package.to_str()}'")
@@ -280,23 +280,23 @@ priv fn ctx_resolve_world_path(
     }
 }
 
-priv fn resolve_unit_top_uses(mut ctx: Ctx, unit_idx: u64) fails { Error } {
-    let pkg_id = ctx.units[unit_idx].pkg_id
-    let file = ctx.units[unit_idx].file.clone()
-    let uses = ctx.units[unit_idx].top_uses.clone()
+priv fn resolve_unit_top_uses(mut state: Resolver, unit_idx: u64) fails { Error } {
+    let pkg_id = state.units[unit_idx].pkg_id
+    let file = state.units[unit_idx].file.clone()
+    let uses = state.units[unit_idx].top_uses.clone()
     for i in 0..uses.len() {
         let local = match uses[i].alias {
             .Some(a) => a.name.clone()
-            .None => uses[i].path.item_name()
+            .None => uses[i].path.item_name().to_owned()
         }
         let iid = match uses[i].path {
-            .Local(id) => ctx_lookup_pkg_iface(ctx, pkg_id, id, file, false)?
+            .Local(id) => resolver_lookup_pkg_iface(state, pkg_id, id, file, false)?
             .Package { package, name, span } => {
-                let target_pkg = ctx_lookup_foreign_pkg(mut ctx, pkg_id, package, file, span)?
-                ctx_lookup_pkg_iface(ctx, target_pkg, name, file, true)?
+                let target_pkg = resolver_lookup_foreign_pkg(mut state, pkg_id, package, file, span)?
+                resolver_lookup_pkg_iface(state, target_pkg, name, file, true)?
             }
         }
-        ctx.units[unit_idx].resolved_uses.insert(local, iid)
+        state.units[unit_idx].resolved_uses.insert(local, iid)
     }
 }
 
@@ -346,69 +346,69 @@ priv fn lookup_local_type(
     }
 }
 
-priv fn ctx_resolve_value_type(
-    mut ctx: Ctx,
+priv fn resolver_resolve_value_type(
+    mut state: Resolver,
     doc_idx: u64,
     local_types: std.BTreeMap<str, TypeId>,
     expr_id: TypeExprId,
     file: str,
     depth: u64,
 ) -> Type fails { Error } {
-    let expr = ctx.type_exprs[doc_idx][expr_id.index()].clone()
+    let expr = state.type_exprs[doc_idx][expr_id.index()].clone()
     let sp = expr.span
-    if depth >= ctx.options.max_depth {
-        fail make_error(.LimitExceeded, file, sp, "type nesting exceeds limit (${ctx.options.max_depth})")
+    if depth >= state.options.max_depth {
+        fail make_error(.LimitExceeded, file, sp, "type nesting exceeds limit (${state.options.max_depth})")
     }
     match expr.kind {
         .Primitive(p) => .Primitive(p)
         .ErrorContext => .ErrorContext
         .Named(id) => {
             let tid = lookup_local_type(local_types, id, file)?
-            if ctx.out.is_resource(tid) {
-                .Id(ctx_alloc_handle(mut ctx, .Own(tid), file, sp)?)
+            if state.out.is_resource(tid) {
+                .Id(resolver_alloc_handle(mut state, .Own(tid), file, sp)?)
             } else {
                 .Id(tid)
             }
         }
         .Own(id) => {
             let tid = lookup_local_type(local_types, id, file)?
-            if !ctx.out.is_resource(tid) {
+            if !state.out.is_resource(tid) {
                 fail make_error(.InvalidType, file, id.span, "type '${id.name}' used in 'own' must be a resource")
             }
-            .Id(ctx_alloc_handle(mut ctx, .Own(tid), file, sp)?)
+            .Id(resolver_alloc_handle(mut state, .Own(tid), file, sp)?)
         }
         .Borrow(id) => {
             let tid = lookup_local_type(local_types, id, file)?
-            if !ctx.out.is_resource(tid) {
+            if !state.out.is_resource(tid) {
                 fail make_error(.InvalidType, file, id.span, "type '${id.name}' used in 'borrow' must be a resource")
             }
-            .Id(ctx_alloc_handle(mut ctx, .Borrow(tid), file, sp)?)
+            .Id(resolver_alloc_handle(mut state, .Borrow(tid), file, sp)?)
         }
         .List(e) => {
-            let et = ctx_resolve_value_type(mut ctx, doc_idx, local_types, e, file, depth + 1)?
-            .Id(ctx_alloc_anon(mut ctx, .List(et), file, sp)?)
+            let et = resolver_resolve_value_type(mut state, doc_idx, local_types, e, file, depth + 1)?
+            .Id(resolver_alloc_anon(mut state, .List(et), file, sp)?)
         }
         .FixedList { element, len } => {
             if len == 0 {
                 fail make_error(.InvalidType, file, sp, "fixed-length list must have more than zero elements")
             }
-            let et = ctx_resolve_value_type(mut ctx, doc_idx, local_types, element, file, depth + 1)?
-            .Id(ctx_alloc_anon(mut ctx, .FixedList { element: et, len }, file, sp)?)
+            let et = resolver_resolve_value_type(mut state, doc_idx, local_types, element, file, depth + 1)?
+            .Id(resolver_alloc_anon(mut state, .FixedList { element: et, len }, file, sp)?)
         }
         .Option(e) => {
-            let et = ctx_resolve_value_type(mut ctx, doc_idx, local_types, e, file, depth + 1)?
-            .Id(ctx_alloc_anon(mut ctx, .Option(et), file, sp)?)
+            let et = resolver_resolve_value_type(mut state, doc_idx, local_types, e, file, depth + 1)?
+            .Id(resolver_alloc_anon(mut state, .Option(et), file, sp)?)
         }
         .Result { ok, err } => {
             let ok_ty: Option<Type> = match ok {
-                .Some(e) => .Some(ctx_resolve_value_type(mut ctx, doc_idx, local_types, e, file, depth + 1)?)
+                .Some(e) => .Some(resolver_resolve_value_type(mut state, doc_idx, local_types, e, file, depth + 1)?)
                 .None => .None
             }
             let err_ty: Option<Type> = match err {
-                .Some(e) => .Some(ctx_resolve_value_type(mut ctx, doc_idx, local_types, e, file, depth + 1)?)
+                .Some(e) => .Some(resolver_resolve_value_type(mut state, doc_idx, local_types, e, file, depth + 1)?)
                 .None => .None
             }
-            .Id(ctx_alloc_anon(mut ctx, .Result { ok: ok_ty, err: err_ty }, file, sp)?)
+            .Id(resolver_alloc_anon(mut state, .Result { ok: ok_ty, err: err_ty }, file, sp)?)
         }
         .Tuple(elems) => {
             if elems.is_empty() {
@@ -416,51 +416,62 @@ priv fn ctx_resolve_value_type(
             }
             let ts: Vec<Type> = Vec.with_capacity(elems.len())
             for i in 0..elems.len() {
-                ts.push(ctx_resolve_value_type(mut ctx, doc_idx, local_types, elems[i], file, depth + 1)?)
+                ts.push(resolver_resolve_value_type(mut state, doc_idx, local_types, elems[i], file, depth + 1)?)
             }
-            .Id(ctx_alloc_anon(mut ctx, .Tuple(ts), file, sp)?)
+            .Id(resolver_alloc_anon(mut state, .Tuple(ts), file, sp)?)
         }
         .Map { key, value } => {
             if !key.is_map_key() {
                 fail make_error(.InvalidType, file, sp, "invalid map key type")
             }
-            let vt = ctx_resolve_value_type(mut ctx, doc_idx, local_types, value, file, depth + 1)?
-            if ctx.out.contains_handle(vt) {
+            let vt = resolver_resolve_value_type(mut state, doc_idx, local_types, value, file, depth + 1)?
+            if state.out.contains_handle(vt) {
                 fail make_error(.InvalidType, file, sp, "map value type cannot contain a handle")
             }
-            .Id(ctx_alloc_anon(mut ctx, .Map { key, value: vt }, file, sp)?)
+            .Id(resolver_alloc_anon(mut state, .Map { key, value: vt }, file, sp)?)
         }
         .Future(opt) => {
             let inner: Option<Type> = match opt {
                 .Some(e) => {
-                    let t = ctx_resolve_value_type(mut ctx, doc_idx, local_types, e, file, depth + 1)?
-                    if ctx.out.contains_borrow(t) {
+                    let t = resolver_resolve_value_type(mut state, doc_idx, local_types, e, file, depth + 1)?
+                    if state.out.contains_borrow(t) {
                         fail make_error(.InvalidType, file, sp, "future payload cannot contain a 'borrow' type")
                     }
                     .Some(t)
                 }
                 .None => .None
             }
-            .Id(ctx_alloc_anon(mut ctx, .Future(inner), file, sp)?)
+            .Id(resolver_alloc_anon(mut state, .Future(inner), file, sp)?)
         }
         .Stream(opt) => {
             let inner: Option<Type> = match opt {
                 .Some(e) => {
-                    let t = ctx_resolve_value_type(mut ctx, doc_idx, local_types, e, file, depth + 1)?
-                    if ctx.out.contains_borrow(t) {
+                    let t = resolver_resolve_value_type(mut state, doc_idx, local_types, e, file, depth + 1)?
+                    if state.out.contains_borrow(t) {
                         fail make_error(.InvalidType, file, sp, "stream payload cannot contain a 'borrow' type")
+                    }
+                    let is_char: bool = match t {
+                        .Primitive(.Char) => true
+                        .Id(tid) => {
+                            let base = state.out.unalias_type(tid)
+                            state.out.types[base.index()].kind is .Alias(.Primitive(.Char))
+                        }
+                        .Primitive(_) | .ErrorContext => false
+                    }
+                    if is_char {
+                        fail make_error(.InvalidType, file, sp, "'stream<char>' is not valid; use 'stream<u8>' instead")
                     }
                     .Some(t)
                 }
                 .None => .None
             }
-            .Id(ctx_alloc_anon(mut ctx, .Stream(inner), file, sp)?)
+            .Id(resolver_alloc_anon(mut state, .Stream(inner), file, sp)?)
         }
     }
 }
 
-priv fn ctx_resolve_params(
-    mut ctx: Ctx,
+priv fn resolver_resolve_params(
+    mut state: Resolver,
     doc_idx: u64,
     local_types: std.BTreeMap<str, TypeId>,
     raw_params: Vec<Document.Param>,
@@ -472,20 +483,20 @@ priv fn ctx_resolve_params(
     let out: Vec<Param> = Vec.with_capacity(raw_params.len() + 1)
     if self_res is .Some(res_id) {
         canon.insert("self", "self")
-        let borrow_id = ctx_alloc_handle(mut ctx, .Borrow(res_id), file, span)?
+        let borrow_id = resolver_alloc_handle(mut state, .Borrow(res_id), file, span)?
         out.push(Param { name: "self", ty: .Id(borrow_id) })
     }
     for i in 0..raw_params.len() {
         let rp = raw_params[i]
         claim_plain(mut canon, rp.name.name, file, rp.name.span, "parameter")?
-        let ty = ctx_resolve_value_type(mut ctx, doc_idx, local_types, rp.ty, file, 0)?
+        let ty = resolver_resolve_value_type(mut state, doc_idx, local_types, rp.ty, file, 0)?
         out.push(Param { name: rp.name.name.clone(), ty })
     }
     out
 }
 
-priv fn ctx_resolve_function(
-    mut ctx: Ctx,
+priv fn resolver_resolve_function(
+    mut state: Resolver,
     doc_idx: u64,
     local_types: std.BTreeMap<str, TypeId>,
     move fn_name: str,
@@ -498,13 +509,13 @@ priv fn ctx_resolve_function(
 ) -> Function fails { Error } {
     let self_res: Option<TypeId> = match kind {
         .Method(res_id) => .Some(res_id)
-        _ => .None
+        .Freestanding | .Constructor(_) | .Static(_) => .None
     }
-    let params = ctx_resolve_params(mut ctx, doc_idx, local_types, sig.params, self_res, file, span)?
+    let params = resolver_resolve_params(mut state, doc_idx, local_types, sig.params, self_res, file, span)?
     let result: Option<Type> = match sig.result {
         .Some(eid) => {
-            let rt = ctx_resolve_value_type(mut ctx, doc_idx, local_types, eid, file, 0)?
-            if ctx.out.contains_borrow(rt) {
+            let rt = resolver_resolve_value_type(mut state, doc_idx, local_types, eid, file, 0)?
+            if state.out.contains_borrow(rt) {
                 fail make_error(.InvalidType, file, span, "function '$fn_name' cannot return a type containing 'borrow'")
             }
             .Some(rt)
@@ -522,9 +533,9 @@ priv fn ctx_resolve_function(
     }
 }
 
-/// Resolves all `use` and `TypeDef` items (plus desugared resource members) of an interface or world.
-priv fn ctx_resolve_type_scope(
-    mut ctx: Ctx,
+/// Resolves all `use` and `TypeDef` items (plus resource members) of an interface or world.
+priv fn resolver_resolve_type_scope(
+    mut state: Resolver,
     owner: TypeOwner,
     pkg_id: PackageId,
     unit_idx: u64,
@@ -534,7 +545,7 @@ priv fn ctx_resolve_type_scope(
     typedefs: Vec<Document.TypeDef>,
     mut scope_canon: std.BTreeMap<str, str>,
 ) -> ScopeResult fails { Error } {
-    let pkg_name = ctx.out.packages[pkg_id.index()].name.clone()
+    let pkg_name = state.out.packages[pkg_id.index()].name.clone()
     let local_types: std.BTreeMap<str, TypeId> = std.BTreeMap.new()
     let used_ifaces: Vec<InterfaceId> = []
 
@@ -542,8 +553,8 @@ priv fn ctx_resolve_type_scope(
     for i in 0..uses.len() {
         let u = uses[i]
         check_gate(u.stability, pkg_name, file, u.span)?
-        if !is_active(u.stability, ctx.options) { continue }
-        let src_iface = ctx_resolve_iface_path(mut ctx, unit_idx, pkg_id, u.path, file)?
+        if !is_active(u.stability, state.options) { continue }
+        let src_iface = resolver_resolve_iface_path(mut state, unit_idx, pkg_id, u.path, file)?
         if owner is .Interface(self_id) && self_id == src_iface {
             fail make_error(.Cycle, file, u.span, "interface cannot 'use' itself")
         }
@@ -553,10 +564,10 @@ priv fn ctx_resolve_type_scope(
         for j in 0..u.names.len() {
             let un = u.names[j]
             let sidx = src_iface.index()
-            let src_tid = match ctx.out.interfaces[sidx].types.get_cloned(un.name.name) {
+            let src_tid = match state.out.interfaces[sidx].types.get_cloned(un.name.name) {
                 .Some(t) => t
                 .None => {
-                    if ctx.out.interfaces[sidx].functions.contains(un.name.name) {
+                    if state.out.interfaces[sidx].functions.contains(un.name.name) {
                         fail make_error(.KindMismatch, file, un.name.span, "cannot 'use' function '${un.name.name}'; only types may be used")
                     }
                     fail make_error(.UndefinedName, file, un.name.span, "type '${un.name.name}' not found in target interface")
@@ -567,8 +578,8 @@ priv fn ctx_resolve_type_scope(
                 .None => un.name.clone()
             }
             claim_plain(mut scope_canon, local_id.name, file, local_id.span, "name")?
-            let new_tid = ctx_alloc_type(
-                mut ctx,
+            let new_tid = resolver_alloc_type(
+                mut state,
                 TypeDef {
                     name: .Some(local_id.name.clone()),
                     kind: .Alias(.Id(src_tid)),
@@ -590,15 +601,15 @@ priv fn ctx_resolve_type_scope(
     for i in 0..typedefs.len() {
         let td = typedefs[i]
         check_gate(td.stability, pkg_name, file, td.span)?
-        if !is_active(td.stability, ctx.options) { continue }
+        if !is_active(td.stability, state.options) { continue }
         claim_plain(mut scope_canon, td.name.name, file, td.name.span, "name")?
         let init_kind: TypeDef.Kind = if td.kind is .Resource(_) {
             .Resource
         } else {
             .Alias(.Primitive(.Bool))
         }
-        let tid = ctx_alloc_type(
-            mut ctx,
+        let tid = resolver_alloc_type(
+            mut state,
             TypeDef {
                 name: .Some(td.name.name.clone()),
                 kind: init_kind,
@@ -620,16 +631,16 @@ priv fn ctx_resolve_type_scope(
     for i in 0..active_defs.len() {
         let d: Vec<u64> = []
         match active_defs[i].kind {
-            .Alias(eid) => collect_expr_local_deps(ctx.type_exprs[doc_idx], eid, local_def_idx, mut d)
+            .Alias(eid) => collect_expr_local_deps(state.type_exprs[doc_idx], eid, local_def_idx, mut d)
             .Record(fields) => {
                 for j in 0..fields.len() {
-                    collect_expr_local_deps(ctx.type_exprs[doc_idx], fields[j].ty, local_def_idx, mut d)
+                    collect_expr_local_deps(state.type_exprs[doc_idx], fields[j].ty, local_def_idx, mut d)
                 }
             }
             .Variant(cases) => {
                 for j in 0..cases.len() {
                     if cases[j].ty is .Some(eid) {
-                        collect_expr_local_deps(ctx.type_exprs[doc_idx], eid, local_def_idx, mut d)
+                        collect_expr_local_deps(state.type_exprs[doc_idx], eid, local_def_idx, mut d)
                     }
                 }
             }
@@ -645,20 +656,20 @@ priv fn ctx_resolve_type_scope(
         }
     }
 
-    // 4. Resolve type bodies in topological order.
+    // 4. Resolved type bodies in topological order.
     for oi in 0..order.len() {
         let idx = order[oi]
         let td = active_defs[idx]
         let tid = active_ids[idx]
         let resolved_kind: TypeDef.Kind = match td.kind {
             .Alias(eid) => {
-                let expr = ctx.type_exprs[doc_idx][eid.index()].clone()
+                let expr = state.type_exprs[doc_idx][eid.index()].clone()
                 if expr.kind is .Named(id) {
-                    // Keep bare resource aliases as `Alias(.Id(target))` so `own`/`borrow` accept them.
+                    // Keep bare resource aliases unwrapped so `own`/`borrow` accept them.
                     let target = lookup_local_type(local_types, id, file)?
                     .Alias(.Id(target))
                 } else {
-                    .Alias(ctx_resolve_value_type(mut ctx, doc_idx, local_types, eid, file, 0)?)
+                    .Alias(resolver_resolve_value_type(mut state, doc_idx, local_types, eid, file, 0)?)
                 }
             }
             .Record(fields) => {
@@ -667,7 +678,7 @@ priv fn ctx_resolve_type_scope(
                 for j in 0..fields.len() {
                     let f = fields[j]
                     claim_plain(mut fc, f.name.name, file, f.name.span, "field")?
-                    let ty = ctx_resolve_value_type(mut ctx, doc_idx, local_types, f.ty, file, 0)?
+                    let ty = resolver_resolve_value_type(mut state, doc_idx, local_types, f.ty, file, 0)?
                     out_fields.push(Field { name: f.name.name.clone(), ty, docs: f.docs.clone() })
                 }
                 .Record(out_fields)
@@ -699,7 +710,7 @@ priv fn ctx_resolve_type_scope(
                     let c = cases[j]
                     claim_plain(mut vc, c.name.name, file, c.name.span, "variant case")?
                     let ty: Option<Type> = match c.ty {
-                        .Some(eid) => .Some(ctx_resolve_value_type(mut ctx, doc_idx, local_types, eid, file, 0)?)
+                        .Some(eid) => .Some(resolver_resolve_value_type(mut state, doc_idx, local_types, eid, file, 0)?)
                         .None => .None
                     }
                     out_cases.push(Case { name: c.name.name.clone(), ty, docs: c.docs.clone() })
@@ -708,10 +719,10 @@ priv fn ctx_resolve_type_scope(
             }
             .Resource(_) => .Resource
         }
-        ctx.out.types[tid.index()].kind = resolved_kind
+        state.out.types[tid.index()].kind = resolved_kind
     }
 
-    // 5. Resolve resource constructors, methods, and static functions after all types exist.
+    // 5. Resolved resource constructors, methods, and static functions after all types exist.
     let resource_funcs: Vec<Function> = []
     for i in 0..active_defs.len() {
         let td = active_defs[i]
@@ -722,22 +733,22 @@ priv fn ctx_resolve_type_scope(
                 match members[j] {
                     .Constructor { params, result, stability, docs, span } => {
                         check_gate(stability, pkg_name, file, span)?
-                        if !is_active(stability, ctx.options) { continue }
+                        if !is_active(stability, state.options) { continue }
                         let fn_name = "[constructor]$res_name"
                         claim_plain(mut scope_canon, fn_name, file, span, "name")?
-                        let rparams = ctx_resolve_params(mut ctx, doc_idx, local_types, params, .None, file, span)?
+                        let rparams = resolver_resolve_params(mut state, doc_idx, local_types, params, .None, file, span)?
                         let ret_ty: Type = match result {
-                            .None => .Id(ctx_alloc_handle(mut ctx, .Own(res_id), file, span)?)
+                            .None => .Id(resolver_alloc_handle(mut state, .Own(res_id), file, span)?)
                             .Some(eid) => {
-                                let rt = ctx_resolve_value_type(mut ctx, doc_idx, local_types, eid, file, 0)?
-                                if ctx.out.contains_borrow(rt) {
+                                let rt = resolver_resolve_value_type(mut state, doc_idx, local_types, eid, file, 0)?
+                                if state.out.contains_borrow(rt) {
                                     fail make_error(.InvalidType, file, span, "constructor of '$res_name' cannot return a type containing 'borrow'")
                                 }
                                 let ok_matches: bool = if rt is .Id(rt_id) {
-                                    let base_id = ctx.out.unalias_type(rt_id)
-                                    if ctx.out.types[base_id.index()].kind is .Result { ok, .. } {
+                                    let base_id = state.out.unalias_type(rt_id)
+                                    if state.out.types[base_id.index()].kind is .Result { ok, .. } {
                                         if ok is .Some(.Id(ok_id)) {
-                                            if ctx.out.types[ok_id.index()].kind is .Handle(.Own(target)) {
+                                            if state.out.types[ok_id.index()].kind is .Handle(.Own(target)) {
                                                 target == res_id
                                             } else {
                                                 false
@@ -769,11 +780,11 @@ priv fn ctx_resolve_type_scope(
                     }
                     .Method(f) => {
                         check_gate(f.stability, pkg_name, file, f.span)?
-                        if !is_active(f.stability, ctx.options) { continue }
+                        if !is_active(f.stability, state.options) { continue }
                         let fn_name = "[method]$res_name.${f.name.name}"
                         claim_plain(mut scope_canon, fn_name, file, f.name.span, "name")?
-                        let rf = ctx_resolve_function(
-                            mut ctx,
+                        let rf = resolver_resolve_function(
+                            mut state,
                             doc_idx,
                             local_types,
                             move fn_name,
@@ -788,11 +799,11 @@ priv fn ctx_resolve_type_scope(
                     }
                     .Static(f) => {
                         check_gate(f.stability, pkg_name, file, f.span)?
-                        if !is_active(f.stability, ctx.options) { continue }
+                        if !is_active(f.stability, state.options) { continue }
                         let fn_name = "[static]$res_name.${f.name.name}"
                         claim_plain(mut scope_canon, fn_name, file, f.name.span, "name")?
-                        let rf = ctx_resolve_function(
-                            mut ctx,
+                        let rf = resolver_resolve_function(
+                            mut state,
                             doc_idx,
                             local_types,
                             move fn_name,
@@ -813,8 +824,8 @@ priv fn ctx_resolve_type_scope(
     ScopeResult { local_types, resource_funcs, used_ifaces }
 }
 
-priv fn ctx_resolve_interface_body(
-    mut ctx: Ctx,
+priv fn resolver_resolve_interface_body(
+    mut state: Resolver,
     iface_id: InterfaceId,
     pkg_id: PackageId,
     unit_idx: u64,
@@ -834,8 +845,8 @@ priv fn ctx_resolve_interface_body(
     }
 
     let scope_canon: std.BTreeMap<str, str> = std.BTreeMap.new()
-    let sr = ctx_resolve_type_scope(
-        mut ctx,
+    let sr = resolver_resolve_type_scope(
+        mut state,
         .Interface(iface_id),
         pkg_id,
         unit_idx,
@@ -850,23 +861,23 @@ priv fn ctx_resolve_interface_body(
     let type_entries = sr.local_types.entries_cloned()
     for i in 0..type_entries.len() {
         let (k, v) = type_entries[i].clone()
-        ctx.out.interfaces[iidx].types.insert(k, v)
+        state.out.interfaces[iidx].types.insert(k, v)
     }
     for i in 0..sr.resource_funcs.len() {
         let rf = sr.resource_funcs[i].clone()
         let key = rf.name.clone()
-        ctx.out.interfaces[iidx].functions.insert(key, rf)
+        state.out.interfaces[iidx].functions.insert(key, rf)
     }
 
-    let pkg_name = ctx.out.packages[pkg_id.index()].name.clone()
+    let pkg_name = state.out.packages[pkg_id.index()].name.clone()
     for i in 0..funcs.len() {
         let f = funcs[i]
         check_gate(f.stability, pkg_name, file, f.span)?
-        if !is_active(f.stability, ctx.options) { continue }
+        if !is_active(f.stability, state.options) { continue }
         claim_plain(mut scope_canon, f.name.name, file, f.name.span, "name")?
         let key = f.name.name.clone()
-        let rf = ctx_resolve_function(
-            mut ctx,
+        let rf = resolver_resolve_function(
+            mut state,
             doc_idx,
             sr.local_types,
             f.name.name.clone(),
@@ -877,7 +888,7 @@ priv fn ctx_resolve_interface_body(
             file,
             f.span,
         )?
-        ctx.out.interfaces[iidx].functions.insert(key, rf)
+        state.out.interfaces[iidx].functions.insert(key, rf)
     }
 }
 
@@ -915,7 +926,7 @@ priv fn apply_include_rename(
 }
 
 priv fn insert_world_iface(
-    ctx: Ctx,
+    state: Resolver,
     mut map: std.BTreeMap<WorldKey, WorldItem>,
     mut canon: std.BTreeMap<str, str>,
     iface_id: InterfaceId,
@@ -928,17 +939,17 @@ priv fn insert_world_iface(
     let key = WorldKey.Interface(iface_id)
     if map.contains(key) {
         if allow_dedup { return }
-        let label = ctx.out.interface_name(iface_id) ?? "<inline>"
+        let label = state.out.interface_name(iface_id) ?? "<inline>"
         fail make_error(.DuplicateName, file, span, "interface '$label' cannot be ${what}ed more than once")
     }
-    check_item_limit(map.len(), ctx.options.max_items, file, span, "world $what")?
-    let qual = ctx.out.interface_name(iface_id) ?? ""
+    check_item_limit(map.len(), state.options.max_items, file, span, "world $what")?
+    let qual = state.out.interface_name(iface_id) ?? ""
     claim_name(mut canon, canonical_interface_name(qual), qual, file, span, what)?
     map.insert(key, .Interface { id: iface_id, stability: move stability })
 }
 
-priv fn ctx_resolve_world_extern(
-    mut ctx: Ctx,
+priv fn resolver_resolve_world_extern(
+    mut state: Resolver,
     pkg_id: PackageId,
     unit_idx: u64,
     doc_idx: u64,
@@ -949,25 +960,25 @@ priv fn ctx_resolve_world_extern(
     mut canon: std.BTreeMap<str, str>,
     what: str,
 ) fails { Error } {
-    let pkg_name = ctx.out.packages[pkg_id.index()].name.clone()
+    let pkg_name = state.out.packages[pkg_id.index()].name.clone()
     check_gate(ext.stability, pkg_name, file, ext.span)?
-    if !is_active(ext.stability, ctx.options) { return }
+    if !is_active(ext.stability, state.options) { return }
     match ext.kind {
         .Path(path) => {
-            let iid = ctx_resolve_iface_path(mut ctx, unit_idx, pkg_id, path, file)?
-            insert_world_iface(ctx, mut map, mut canon, iid, ext.stability.clone(), false, file, ext.span, what)?
+            let iid = resolver_resolve_iface_path(mut state, unit_idx, pkg_id, path, file)?
+            insert_world_iface(state, mut map, mut canon, iid, ext.stability.clone(), false, file, ext.span, what)?
         }
         .NamedPath { name, path } => {
-            let iid = ctx_resolve_iface_path(mut ctx, unit_idx, pkg_id, path, file)?
-            check_item_limit(map.len(), ctx.options.max_items, file, name.span, "world $what")?
+            let iid = resolver_resolve_iface_path(mut state, unit_idx, pkg_id, path, file)?
+            check_item_limit(map.len(), state.options.max_items, file, name.span, "world $what")?
             claim_plain(mut canon, name.name, file, name.span, what)?
             map.insert(.Name(name.name.clone()), .Interface { id: iid, stability: ext.stability.clone() })
         }
         .Function { name, signature } => {
-            check_item_limit(map.len(), ctx.options.max_items, file, name.span, "world $what")?
+            check_item_limit(map.len(), state.options.max_items, file, name.span, "world $what")?
             claim_plain(mut canon, name.name, file, name.span, what)?
-            let rf = ctx_resolve_function(
-                mut ctx,
+            let rf = resolver_resolve_function(
+                mut state,
                 doc_idx,
                 local_types,
                 name.name.clone(),
@@ -981,11 +992,11 @@ priv fn ctx_resolve_world_extern(
             map.insert(.Name(name.name.clone()), .Function(rf))
         }
         .Interface { name, items } => {
-            check_item_limit(map.len(), ctx.options.max_items, file, name.span, "world $what")?
-            check_item_limit(ctx.out.interfaces.len(), ctx.options.max_items, file, name.span, "interface")?
+            check_item_limit(map.len(), state.options.max_items, file, name.span, "world $what")?
+            check_item_limit(state.out.interfaces.len(), state.options.max_items, file, name.span, "interface")?
             claim_plain(mut canon, name.name, file, name.span, what)?
-            let anon_id = make_interface_id(ctx.out.interfaces.len().to_u32())
-            ctx.out.interfaces.push(Interface {
+            let anon_id = make_interface_id(state.out.interfaces.len().to_u32())
+            state.out.interfaces.push(Interface {
                 name: .None,
                 package: pkg_id,
                 types: std.BTreeMap.new(),
@@ -993,14 +1004,14 @@ priv fn ctx_resolve_world_extern(
                 stability: ext.stability.clone(),
                 docs: ext.docs.clone(),
             })
-            ctx_resolve_interface_body(mut ctx, anon_id, pkg_id, unit_idx, doc_idx, file, items)?
+            resolver_resolve_interface_body(mut state, anon_id, pkg_id, unit_idx, doc_idx, file, items)?
             map.insert(.Name(name.name.clone()), .Interface { id: anon_id, stability: ext.stability.clone() })
         }
     }
 }
 
 priv fn merge_included_side(
-    ctx: Ctx,
+    state: Resolver,
     entries: Vec<(WorldKey, WorldItem)>,
     renames: std.BTreeMap<str, str>,
     renamed_resources: std.BTreeMap<str, str>,
@@ -1016,13 +1027,13 @@ priv fn merge_included_side(
             .Interface(iid) => {
                 let stab: Stability = match item {
                     .Interface { stability, .. } => stability
-                    _ => .Unknown
+                    .Function(_) | .Type(_) => .Unknown
                 }
-                insert_world_iface(ctx, mut dst, mut canon, iid, move stab, true, file, span, what)?
+                insert_world_iface(state, mut dst, mut canon, iid, move stab, true, file, span, what)?
             }
             .Name(orig) => {
                 let new_name = apply_include_rename(orig, renames, renamed_resources)
-                check_item_limit(dst.len(), ctx.options.max_items, file, span, "world $what")?
+                check_item_limit(dst.len(), state.options.max_items, file, span, "world $what")?
                 claim_plain(mut canon, new_name, file, span, what)?
                 let updated: WorldItem = match item {
                     .Function(f) => {
@@ -1038,7 +1049,7 @@ priv fn merge_included_side(
     }
 }
 
-priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
+priv fn resolver_resolve_world(mut state: Resolver, rw: RawWorld) fails { Error } {
     let uses: Vec<Document.Use> = []
     let typedefs: Vec<Document.TypeDef> = []
     let raw_imports: Vec<Document.Extern> = []
@@ -1060,8 +1071,8 @@ priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
     let exp_canon: std.BTreeMap<str, str> = std.BTreeMap.new()
 
     // 1. World-scoped `use` and type definitions (including resource members) live in imports.
-    let sr = ctx_resolve_type_scope(
-        mut ctx,
+    let sr = resolver_resolve_type_scope(
+        mut state,
         .World(rw.id),
         rw.pkg_id,
         rw.unit_idx,
@@ -1074,20 +1085,20 @@ priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
     let type_entries = sr.local_types.entries_cloned()
     for i in 0..type_entries.len() {
         let (name, tid) = type_entries[i].clone()
-        check_item_limit(imports.len(), ctx.options.max_items, rw.file, rw.def.span, "world import")?
+        check_item_limit(imports.len(), state.options.max_items, rw.file, rw.def.span, "world import")?
         imports.insert(.Name(name), .Type(tid))
     }
     for i in 0..sr.resource_funcs.len() {
         let rf = sr.resource_funcs[i].clone()
         let key = rf.name.clone()
-        check_item_limit(imports.len(), ctx.options.max_items, rw.file, rw.def.span, "world import")?
+        check_item_limit(imports.len(), state.options.max_items, rw.file, rw.def.span, "world import")?
         imports.insert(.Name(key), .Function(rf))
     }
 
     // 2. Direct imports and exports.
     for i in 0..raw_imports.len() {
-        ctx_resolve_world_extern(
-            mut ctx,
+        resolver_resolve_world_extern(
+            mut state,
             rw.pkg_id,
             rw.unit_idx,
             rw.doc_idx,
@@ -1100,8 +1111,8 @@ priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
         )?
     }
     for i in 0..raw_exports.len() {
-        ctx_resolve_world_extern(
-            mut ctx,
+        resolver_resolve_world_extern(
+            mut state,
             rw.pkg_id,
             rw.unit_idx,
             rw.doc_idx,
@@ -1115,41 +1126,41 @@ priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
     }
 
     // 3. `include` directives (with optional `with { from as to }` renames).
-    let pkg_name = ctx.out.packages[rw.pkg_id.index()].name.clone()
+    let pkg_name = state.out.packages[rw.pkg_id.index()].name.clone()
     for i in 0..includes.len() {
         let inc = includes[i]
         check_gate(inc.stability, pkg_name, rw.file, inc.span)?
-        if !is_active(inc.stability, ctx.options) { continue }
-        let src_wid = ctx_resolve_world_path(mut ctx, rw.unit_idx, rw.pkg_id, inc.path, rw.file)?
+        if !is_active(inc.stability, state.options) { continue }
+        let src_wid = resolver_resolve_world_path(mut state, rw.unit_idx, rw.pkg_id, inc.path, rw.file)?
         let sidx = src_wid.index()
         let renames: std.BTreeMap<str, str> = std.BTreeMap.new()
         let renamed_resources: std.BTreeMap<str, str> = std.BTreeMap.new()
         for j in 0..inc.renames.len() {
             let rn = inc.renames[j]
             let key = WorldKey.Name(rn.from.name.clone())
-            let in_imp = ctx.out.worlds[sidx].imports.contains(key)
-            let in_exp = ctx.out.worlds[sidx].exports.contains(key)
+            let in_imp = state.out.worlds[sidx].imports.contains(key)
+            let in_exp = state.out.worlds[sidx].exports.contains(key)
             if !in_imp && !in_exp {
                 fail make_error(
                     .UndefinedName,
                     rw.file,
                     rn.from.span,
-                    "no import or export named '${rn.from.name}' in included world '${ctx.out.worlds[sidx].name}'",
+                    "no import or export named '${rn.from.name}' in included world '${state.out.worlds[sidx].name}'",
                 )
             }
             if !renames.contains(rn.from.name) {
                 renames.insert(rn.from.name.clone(), rn.to.name.clone())
-                if ctx.out.worlds[sidx].imports.get_cloned(key) is .Some(.Type(tid)) {
-                    if ctx.out.is_resource(tid) {
+                if state.out.worlds[sidx].imports.get_cloned(key) is .Some(.Type(tid)) {
+                    if state.out.is_resource(tid) {
                         renamed_resources.insert(rn.from.name.clone(), rn.to.name.clone())
                     }
                 }
             }
         }
-        let src_imps = ctx.out.worlds[sidx].imports.entries_cloned()
-        let src_exps = ctx.out.worlds[sidx].exports.entries_cloned()
-        merge_included_side(ctx, src_imps, renames, renamed_resources, mut imports, mut imp_canon, rw.file, inc.span, "import")?
-        merge_included_side(ctx, src_exps, renames, renamed_resources, mut exports, mut exp_canon, rw.file, inc.span, "export")?
+        let src_imps = state.out.worlds[sidx].imports.entries_cloned()
+        let src_exps = state.out.worlds[sidx].exports.entries_cloned()
+        merge_included_side(state, src_imps, renames, renamed_resources, mut imports, mut imp_canon, rw.file, inc.span, "import")?
+        merge_included_side(state, src_exps, renames, renamed_resources, mut exports, mut exp_canon, rw.file, inc.span, "export")?
     }
 
     // 4. Elaborate transitive interface imports.
@@ -1161,7 +1172,7 @@ priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
     for i in 0..imp_entries.len() {
         let (_, item) = imp_entries[i]
         if item is .Interface { id, .. } {
-            let deps = ctx.out.interface_deps(id)
+            let deps = state.out.interface_deps(id)
             for j in 0..deps.len() { queue.push(deps[j]) }
         }
     }
@@ -1169,7 +1180,7 @@ priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
     for i in 0..exp_entries.len() {
         let (_, item) = exp_entries[i]
         if item is .Interface { id, .. } {
-            let deps = ctx.out.interface_deps(id)
+            let deps = state.out.interface_deps(id)
             for j in 0..deps.len() {
                 if !exports.contains(.Interface(deps[j])) {
                     queue.push(deps[j])
@@ -1182,14 +1193,14 @@ priv fn ctx_resolve_world(mut ctx: Ctx, rw: RawWorld) fails { Error } {
         let dep = queue[head]
         head += 1
         if imports.contains(.Interface(dep)) { continue }
-        insert_world_iface(ctx, mut imports, mut imp_canon, dep, .Unknown, true, rw.file, rw.def.span, "import")?
-        let more = ctx.out.interface_deps(dep)
+        insert_world_iface(state, mut imports, mut imp_canon, dep, .Unknown, true, rw.file, rw.def.span, "import")?
+        let more = state.out.interface_deps(dep)
         for j in 0..more.len() { queue.push(more[j]) }
     }
 
     let widx = rw.id.index()
-    ctx.out.worlds[widx].imports = imports
-    ctx.out.worlds[widx].exports = exports
+    state.out.worlds[widx].imports = imports
+    state.out.worlds[widx].exports = exports
 }
 
 priv fn parse_package_source(
@@ -1261,7 +1272,7 @@ priv fn parse_package_source(
 
 /// Parses, resolves, and validates a single WIT source string (including any inline nested
 /// `package ns:name { ... }` dependency blocks).
-pub fn resolve_str(source: str, file: str = "", options: Options = Options {}) -> Resolve fails { Error } {
+pub fn resolve_str(source: str, file: str = "", options: Options = Options {}) -> Resolved fails { Error } {
     let root = PackageSource {
         files: [SourceFile { path: file.clone(), source: source.clone() }],
     }
@@ -1271,12 +1282,12 @@ pub fn resolve_str(source: str, file: str = "", options: Options = Options {}) -
 /// Parses, resolves, and validates a root WIT package together with optional dependency packages.
 ///
 /// Each `PackageSource` may span multiple `.wit` files and may contain inline nested
-/// `package ns:name { ... }` blocks. The returned `Resolve.root` identifies `root`.
+/// `package ns:name { ... }` blocks. The returned `Resolved.root` identifies `root`.
 pub fn resolve(
     root: PackageSource,
     deps: [PackageSource] = [],
     options: Options = Options {},
-) -> Resolve fails { Error } {
+) -> Resolved fails { Error } {
     let total_files: u64 = root.files.len()
     for i in 0..deps.len() {
         if deps[i].files.len() > options.max_files || total_files > options.max_files - deps[i].files.len() {
@@ -1295,8 +1306,8 @@ pub fn resolve(
         parse_package_source(deps[i], options, mut type_exprs, mut groups)?
     }
 
-    let ctx = Ctx {
-        out: Resolve {
+    let state = Resolver {
+        out: Resolved {
             root: make_package_id(0),
             packages: [],
             package_names: std.BTreeMap.new(),
@@ -1318,13 +1329,13 @@ pub fn resolve(
 
     for gi in 0..groups.len() {
         let g = groups[gi]
-        if ctx.out.package_names.contains(g.name) {
+        if state.out.package_names.contains(g.name) {
             fail make_error(.InvalidPackage, g.file, g.span, "duplicate package '${g.name.to_str()}'")
         }
-        check_item_limit(ctx.out.packages.len(), options.max_items, g.file, g.span, "package")?
-        let pkg_id = make_package_id(ctx.out.packages.len().to_u32())
-        ctx.out.package_names.insert(g.name.clone(), pkg_id)
-        ctx.out.packages.push(Package {
+        check_item_limit(state.out.packages.len(), options.max_items, g.file, g.span, "package")?
+        let pkg_id = make_package_id(state.out.packages.len().to_u32())
+        state.out.package_names.insert(g.name.clone(), pkg_id)
+        state.out.packages.push(Package {
             name: g.name.clone(),
             interfaces: std.BTreeMap.new(),
             worlds: std.BTreeMap.new(),
@@ -1333,7 +1344,7 @@ pub fn resolve(
         let pkg_canon: std.BTreeMap<str, str> = std.BTreeMap.new()
         for ui in 0..g.units.len() {
             let (doc_idx, file, items) = g.units[ui]
-            let unit_idx = ctx.units.len()
+            let unit_idx = state.units.len()
             let unit_names: std.BTreeMap<str, str> = std.BTreeMap.new()
             let top_uses: Vec<Document.TopUse> = []
 
@@ -1342,7 +1353,7 @@ pub fn resolve(
                     .Use(tu) => {
                         let local = match tu.alias {
                             .Some(a) => a.name.clone()
-                            .None => tu.path.item_name()
+                            .None => tu.path.item_name().to_owned()
                         }
                         claim_name(mut unit_names, local.clone(), local, file, tu.span, "name in file")?
                         top_uses.push(tu.clone())
@@ -1352,9 +1363,9 @@ pub fn resolve(
                         if !is_active(iface.stability, options) { continue }
                         claim_name(mut unit_names, iface.name.name.clone(), iface.name.name, file, iface.name.span, "name in file")?
                         claim_plain(mut pkg_canon, iface.name.name, file, iface.name.span, "package item")?
-                        check_item_limit(ctx.out.interfaces.len(), options.max_items, file, iface.span, "interface")?
-                        let iid = make_interface_id(ctx.out.interfaces.len().to_u32())
-                        ctx.out.interfaces.push(Interface {
+                        check_item_limit(state.out.interfaces.len(), options.max_items, file, iface.span, "interface")?
+                        let iid = make_interface_id(state.out.interfaces.len().to_u32())
+                        state.out.interfaces.push(Interface {
                             name: .Some(iface.name.name.clone()),
                             package: pkg_id,
                             types: std.BTreeMap.new(),
@@ -1362,7 +1373,7 @@ pub fn resolve(
                             stability: iface.stability.clone(),
                             docs: iface.docs.clone(),
                         })
-                        ctx.out.packages[pkg_id.index()].interfaces.insert(iface.name.name.clone(), iid)
+                        state.out.packages[pkg_id.index()].interfaces.insert(iface.name.name.clone(), iid)
                         raw_ifaces.push(RawIface {
                             id: iid,
                             pkg_id,
@@ -1377,9 +1388,9 @@ pub fn resolve(
                         if !is_active(world.stability, options) { continue }
                         claim_name(mut unit_names, world.name.name.clone(), world.name.name, file, world.name.span, "name in file")?
                         claim_plain(mut pkg_canon, world.name.name, file, world.name.span, "package item")?
-                        check_item_limit(ctx.out.worlds.len(), options.max_items, file, world.span, "world")?
-                        let wid = make_world_id(ctx.out.worlds.len().to_u32())
-                        ctx.out.worlds.push(World {
+                        check_item_limit(state.out.worlds.len(), options.max_items, file, world.span, "world")?
+                        let wid = make_world_id(state.out.worlds.len().to_u32())
+                        state.out.worlds.push(World {
                             name: world.name.name.clone(),
                             package: pkg_id,
                             imports: std.BTreeMap.new(),
@@ -1387,7 +1398,7 @@ pub fn resolve(
                             stability: world.stability.clone(),
                             docs: world.docs.clone(),
                         })
-                        ctx.out.packages[pkg_id.index()].worlds.insert(world.name.name.clone(), wid)
+                        state.out.packages[pkg_id.index()].worlds.insert(world.name.name.clone(), wid)
                         raw_worlds.push(RawWorld {
                             id: wid,
                             pkg_id,
@@ -1400,7 +1411,7 @@ pub fn resolve(
                 }
             }
 
-            ctx.units.push(RawUnit {
+            state.units.push(RawUnit {
                 pkg_id,
                 doc_idx,
                 file: file.clone(),
@@ -1410,22 +1421,22 @@ pub fn resolve(
         }
     }
 
-    // Phase 2: Resolve file-scoped top-level `use` bindings.
-    for ui in 0..ctx.units.len() {
-        resolve_unit_top_uses(mut ctx, ui)?
+    // Phase 2: Resolved file-scoped top-level `use` bindings.
+    for ui in 0..state.units.len() {
+        resolve_unit_top_uses(mut state, ui)?
     }
 
     // Phase 3: Topologically sort named interfaces by `use` edges.
     let iface_deps: Vec<Vec<u64>> = Vec.with_capacity(raw_ifaces.len())
     for i in 0..raw_ifaces.len() {
         let ri = raw_ifaces[i]
-        let pkg_name = ctx.out.packages[ri.pkg_id.index()].name.clone()
+        let pkg_name = state.out.packages[ri.pkg_id.index()].name.clone()
         let d: Vec<u64> = []
         for j in 0..ri.def.items.len() {
             if ri.def.items[j] is .Use(u) {
                 check_gate(u.stability, pkg_name, ri.file, u.span)?
                 if !is_active(u.stability, options) { continue }
-                let target = ctx_resolve_iface_path(mut ctx, ri.unit_idx, ri.pkg_id, u.path, ri.file)?
+                let target = resolver_resolve_iface_path(mut state, ri.unit_idx, ri.pkg_id, u.path, ri.file)?
                 d.push(target.index())
             }
         }
@@ -1439,23 +1450,23 @@ pub fn resolve(
         }
     }
 
-    // Phase 4: Resolve named interface bodies in topological order.
+    // Phase 4: Resolved named interface bodies in topological order.
     for oi in 0..iface_order.len() {
         let ri = raw_ifaces[iface_order[oi]]
-        ctx_resolve_interface_body(mut ctx, ri.id, ri.pkg_id, ri.unit_idx, ri.doc_idx, ri.file, ri.def.items)?
+        resolver_resolve_interface_body(mut state, ri.id, ri.pkg_id, ri.unit_idx, ri.doc_idx, ri.file, ri.def.items)?
     }
 
     // Phase 5: Topologically sort worlds by `include` edges.
     let world_deps: Vec<Vec<u64>> = Vec.with_capacity(raw_worlds.len())
     for i in 0..raw_worlds.len() {
         let rw = raw_worlds[i]
-        let pkg_name = ctx.out.packages[rw.pkg_id.index()].name.clone()
+        let pkg_name = state.out.packages[rw.pkg_id.index()].name.clone()
         let d: Vec<u64> = []
         for j in 0..rw.def.items.len() {
             if rw.def.items[j] is .Include(inc) {
                 check_gate(inc.stability, pkg_name, rw.file, inc.span)?
                 if !is_active(inc.stability, options) { continue }
-                let target = ctx_resolve_world_path(mut ctx, rw.unit_idx, rw.pkg_id, inc.path, rw.file)?
+                let target = resolver_resolve_world_path(mut state, rw.unit_idx, rw.pkg_id, inc.path, rw.file)?
                 d.push(target.index())
             }
         }
@@ -1469,17 +1480,17 @@ pub fn resolve(
         }
     }
 
-    // Phase 6: Resolve worlds in topological order.
+    // Phase 6: Resolved worlds in topological order.
     for oi in 0..world_order.len() {
-        ctx_resolve_world(mut ctx, raw_worlds[world_order[oi]])?
+        resolver_resolve_world(mut state, raw_worlds[world_order[oi]])?
     }
 
     // Phase 7: Reject package-level dependency cycles across all qualified foreign references.
-    let npkgs = ctx.out.packages.len()
+    let npkgs = state.out.packages.len()
     let pkg_deps: Vec<Vec<u64>> = Vec.with_capacity(npkgs)
     for _ in 0..npkgs { pkg_deps.push([]) }
-    for i in 0..ctx.pkg_edges.len() {
-        let (from_p, to_p) = ctx.pkg_edges[i]
+    for i in 0..state.pkg_edges.len() {
+        let (from_p, to_p) = state.pkg_edges[i]
         pkg_deps[from_p].push(to_p)
     }
     if topo_sort(npkgs, pkg_deps) is .Err(bad_pkg) {
@@ -1487,5 +1498,5 @@ pub fn resolve(
         fail make_error(.Cycle, g.file, g.span, "package '${g.name.to_str()}' creates a dependency cycle")
     }
 
-    ctx.out
+    state.out
 }

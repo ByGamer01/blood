@@ -52,7 +52,7 @@ pub fn PackageName.to_str(p: PackageName) -> str {
 }
 
 /// Formats a qualified interface or world name `ns:name/item` or `ns:name/item@version`.
-pub fn PackageName.interface_id(p: PackageName, item: str) -> str {
+pub fn PackageName.format_item(p: PackageName, item: str) -> str {
     let out: str = "${p.ns}:${p.name}/$item"
     if p.version is .Some(v) {
         out.push("@")
@@ -113,10 +113,10 @@ pub fn UsePath.span(p: UsePath) -> Span {
 }
 
 /// Returns the trailing item name of `p`.
-pub fn UsePath.item_name(p: UsePath) -> str {
+pub fn UsePath.item_name(p: UsePath) -> view str from { p } {
     match p {
-        .Local(id) => id.name.clone()
-        .Package { name, .. } => name.name.clone()
+        .Local(id) => id.name
+        .Package { name, .. } => name.name
     }
 }
 

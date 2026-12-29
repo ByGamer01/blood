@@ -21,15 +21,15 @@ let resolved = wit.resolve(root_pkg, [dep_pkg], wit.Options { features: .StableO
 
 ## Entry points
 
-- `wit.lex(source, file = "", options = Options {})` — tokenizes WIT source, preserving `///` and
+- `wit.lex(source, file = "", options = Options {})`: tokenizes WIT source, preserving `///` and
   `/** ... */` doc comments and ending with `Token.Kind.Eof`.
-- `wit.parse(source, file = "", options = Options {})` — parses one `.wit` file into an unresolved
+- `wit.parse(source, file = "", options = Options {})`: parses one `.wit` file into an unresolved
   `Document` with a flat `type_exprs` arena indexed by `TypeExprId`.
-- `wit.resolve_str(source, file = "", options = Options {})` — parses, resolves, and validates a
+- `wit.resolve_str(source, file = "", options = Options {})`: parses, resolves, and validates a
   single WIT source string (including inline nested `package ns:name { ... }` blocks).
-- `wit.resolve(root, deps = [], options = Options {})` — parses, resolves, and validates a
-  multi-file root package and its dependency packages into an arena-indexed `Resolve`.
-- `wit.is_valid_ident(name)` / `wit.is_valid_package_segment(name)` — checks Component Model
+- `wit.resolve(root, deps = [], options = Options {})`: parses, resolves, and validates a
+  multi-file root package and its dependency packages into an arena-indexed `Resolved`.
+- `wit.is_valid_ident(name)` / `wit.is_valid_package_segment(name)`: checks Component Model
   kebab-case `label` and lowercase package `words` rules.
 
 ## Scope and validation notes
@@ -44,7 +44,7 @@ let resolved = wit.resolve(root_pkg, [dep_pkg], wit.Options { features: .StableO
   `@unstable` / `@deprecated` feature gates.
 - Enforces Component Model strong name uniqueness (case- and hyphen-folded, including
   `[method]`/`[static]` and `r.r` collisions), lowercase package segments, cycle detection across
-  types/interfaces/worlds, no `borrow` in function results or `future`/`stream` payloads, and no
+  types, interfaces, worlds, and packages (including qualified self-references), no `borrow` in function results or `future`/`stream` payloads, no `stream<char>`, and no
   handles in `map` values.
 - Rejects control codes (except `\t`, `\n`, `\r`), bidirectional controls (`std.text.is_term_hazard`
   excluding `U+2028`/`U+2029`), Unicode-deprecated scalars (`U+0149`, `U+0673`, `U+0F77`, `U+0F79`,

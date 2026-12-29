@@ -71,9 +71,10 @@ pub enum Error.Kind {
     DuplicateName
     /// Reference to an unknown package, interface, world, type, or `include ... with` item.
     UndefinedName
-    /// Cycle in type definitions, interface `use` edges, or world `include` edges.
+    /// Cycle in type definitions, interface `use`, world `include`, or package dependencies.
     Cycle
-    /// Invalid type construct (empty aggregate, >32 flags, bad handle/borrow/map/stream/constructor).
+    /// Invalid type construct (empty aggregate, >32 flags, or bad handle, borrow, map, stream,
+    /// or constructor).
     InvalidType
     /// Wrong item kind (for example, `use` of a function or `include` of an interface).
     KindMismatch
@@ -100,7 +101,7 @@ impl std.Show for Error {
         s.push(":")
         std.text.push_u64(mut s, e.span.column)
         s.push(": ")
-        s.push(e.message)
+        s.push(std.text.escape_term_hazards(e.message))
     }
 }
 

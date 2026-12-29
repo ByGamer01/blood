@@ -150,7 +150,7 @@ priv fn parser_parse_docs(mut p: Parser) -> Option<str> {
     if any { .Some(out) } else { .None }
 }
 
-/// Collects interleaved doc comments and `@since` / `@unstable` / `@deprecated` gates. // kaizen:allow-compat
+// Collects interleaved doc comments and feature-gate attributes.
 priv fn parser_parse_attrs(mut p: Parser) -> Attrs fails { Error } {
     let doc_buf: str = ""
     let has_doc: bool = false

@@ -214,9 +214,9 @@ priv fn find_byte(s: str, needle: u8) -> Option<u64> {
     .None
 }
 
-/// Returns `true` for Unicode scalars forbidden anywhere in a WIT source file:
-/// control codes other than `\t`, `\n`, `\r`; bidirectional controls; and Unicode
-/// deprecated/strongly-discouraged scalars and noncharacters. // kaizen:allow-compat
+// Returns true for Unicode scalars forbidden anywhere in a WIT source file:
+// control codes other than \t, \n, \r; bidirectional controls; Unicode
+// deprecated/strongly-discouraged scalars; and noncharacters. // kaizen:allow-compat
 priv fn is_forbidden_scalar(cp: u32) -> bool {
     if cp == 0x09 || cp == 0x0A || cp == 0x0D { return false }
     if cp != 0x2028 && cp != 0x2029 && std.text.is_term_hazard(cp) { return true }
@@ -415,7 +415,7 @@ priv fn scan_block_comment(
 priv fn scan_semver_end(source: str, start: u64) -> u64 {
     let n: u64 = source.len()
     let i: u64 = start
-    // Core: digits ('.' digits)* (up to 2 dots in valid semver; extra dots left to semver.Version.parse).
+    // Core: digits ('.' digits)* (up to 2 dots; trailing dots are left for the parser).
     while i < n && std.text.is_ascii_digit(source.byte(i)) { i += 1 }
     let dots: u64 = 0
     while dots < 2 && i + 1 < n && source.byte(i) == '.' && std.text.is_ascii_digit(source.byte(i + 1)) {

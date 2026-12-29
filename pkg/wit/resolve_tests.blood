@@ -1,7 +1,7 @@
 /// Semantic resolution and validation tests for `pkg/wit`.
 namespace wit.tests
 
-priv fn res_ok(src: str) -> wit.Resolve needs { std.test.Asserts } {
+priv fn res_ok(src: str) -> wit.Resolved needs { std.test.Asserts } {
     let assert .Ok(r) = try wit.resolve_str(src, "test.wit")
     r
 }
@@ -93,6 +93,8 @@ test "rejects invalid handles, borrows, map values, and constructors" {
     assert res_err("package a:b; interface i { resource r; type h = own<r>; f: func(x: borrow<h>); }").kind == .InvalidType
     assert res_err("package a:b; interface i { resource r; f: func(x: future<borrow<r>>); }").kind == .InvalidType
     assert res_err("package a:b; interface i { resource r; f: func(x: stream<borrow<r>>); }").kind == .InvalidType
+    assert res_err("package a:b; interface i { f: func(x: stream<char>); }").kind == .InvalidType
+    assert res_err("package a:b; interface i { type c = char; f: func(x: stream<c>); }").kind == .InvalidType
     assert res_err("package a:b; interface i { resource r; type t = map<string, r>; }").kind == .InvalidType
     assert res_err("package a:b; interface i { type t = map<string, future<u32>>; }").kind == .InvalidType
     assert res_err("package a:b; interface i { type t = map<string, stream<u8>>; }").kind == .InvalidType

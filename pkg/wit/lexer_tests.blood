@@ -138,7 +138,7 @@ test "parser handles docs, gates, nested packages, and syntax errors" {
     )
     let assert .Some(pkg) = doc.package
     assert pkg.to_str() == "acme:demo@0.2.0"
-    assert pkg.interface_id("api") == "acme:demo/api@0.2.0"
+    assert pkg.format_item("api") == "acme:demo/api@0.2.0"
     assert doc.items.len() == 1
     assert doc.nested_packages.len() == 1
     let assert .Interface(iface) = doc.items[0]
