@@ -1,0 +1,37 @@
+/// Unit tests for [[std.sys.raise_nofile_limit]] and its clamping helper.
+namespace std
+
+test "raise_nofile_limit returns None under Process.Test" {
+    provide { std.sys.Process.Test } {
+        assert std.sys.raise_nofile_limit(0u64) is .None
+        assert std.sys.raise_nofile_limit(65_536u64) is .None
+    }
+}
+
+test "raise_nofile_limit reports the soft limit and never lowers it" {
+    provide { std.sys.SystemProcess } {
+        let got = std.sys.raise_nofile_limit(0u64)
+        if std.os.target() is .Windows | .Wasm {
+            assert got is .None
+            return
+        }
+        let .Some(before) = got else {
+            assert false
+            return
+        }
+        assert before > 0u64
+        assert std.sys.raise_nofile_limit(0u64) == .Some(before)
+        assert std.sys.raise_nofile_limit(1u64) == .Some(before)
+        assert std.sys.raise_nofile_limit(before) == .Some(before)
+    }
+}
+
+test "nofile_target clamps to hard and OS cap and never lowers cur" {
+    assert nofile_target(1024u64, 65_536u64, 0u64, .None) == 1024u64
+    assert nofile_target(1024u64, 65_536u64, 512u64, .None) == 1024u64
+    assert nofile_target(1024u64, 65_536u64, 16_384u64, .None) == 16_384u64
+    assert nofile_target(1024u64, 65_536u64, 262_144u64, .None) == 65_536u64
+    assert nofile_target(256u64, std.u64.MAX, 262_144u64, .Some(10_240u64)) == 10_240u64
+    assert nofile_target(256u64, 4096u64, 262_144u64, .Some(10_240u64)) == 4096u64
+    assert nofile_target(20_000u64, std.u64.MAX, 262_144u64, .Some(10_240u64)) == 20_000u64
+}
