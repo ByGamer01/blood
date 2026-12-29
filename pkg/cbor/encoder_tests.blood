@@ -1,0 +1,30 @@
+namespace cbor
+
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn encode_payload_once(mut encoder: Encoder, mode: u8, payload: str) fails { Error } {
+    match mode {
+        0 => encoder.bytes(payload),
+        1 => encoder.text(payload),
+        _ => encoder.text_bytes(payload)?,
+    }
+}
+
+test "Encoder allocates once for definite bytes, text, and text_bytes across header widths" {
+    let cases: [(u64, u64); 6] = [(0, 1), (5, 1), (24, 2), (63, 2), (300, 3), (70_000, 5)]
+    for (len, header_len) in cases {
+        let payload = std.text.repeat("a", len)
+        for mode in 0u8..3u8 {
+            let encoder = Encoder.new()
+            encode_payload_once(mut encoder, mode, payload)?
+            let out = encoder.finish()
+            let major: u8 = if mode == 0 { 0x40 } else { 0x60 }
+            assert out.len() == header_len + len && (out[0] & 0xe0) == major
+            assert std.bytes.eq(out.view_of()[header_len..header_len + len], payload)
+        }
+    }
+    let full = Encoder.with_capacity(64)
+    full.raw(std.text.repeat("x", 64))
+    let large = std.text.repeat("a", 65_536)
+    encode_payload_once(mut full, 2, large)?
+    assert full.len() == 64 + 5 + 65_536
+}
