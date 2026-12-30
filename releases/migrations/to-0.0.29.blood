@@ -63,6 +63,13 @@
 //   The renamed `arrow.NullBuffer.from_buffer` and `arrow.NullView.from_slice`
 //   also target 4-argument `from_parts` (defaulted `null_count: Option<u64> =
 //   .None`), so 3-argument function-value references need adapters.
+// - Incoming foreign `bool` values greater than `1` now trap `assertion_failed`
+//   across all FFI crossings (`@export`/`@c_fn`, `extern service` returns and
+//   `mut bool` out-parameters, C callbacks, Objective-C blocks, and Wasm32
+//   by-value single-leaf `bool` records) instead of reading bit 0 or
+//   normalizing any nonzero value to `true`. Pass strictly `0` or `1` from C
+//   and WebAssembly callers, and bind C functions returning arbitrary nonzero
+//   values (such as Win32 `BOOL`) as an integer instead of `bool`.
 
 Migration {
     schema_version: 1
