@@ -176,8 +176,11 @@ typedef struct LinuxShell {
     bool                  frame_skipped;
     bool                  configured;
     int32_t               pending_w, pending_h;
+    int32_t               acked_w, acked_h;   // last acked bounded surface size (0 = client choice)
     bool                  pending_full;
-    bool                  acked_full; // the last acked configure was fullscreen
+    bool                  acked_full;         // the last acked configure was fullscreen
+    bool                  pending_fixed;      // maximized, fullscreen, resizing, or tiled
+    bool                  acked_fixed;        // the last acked configure bounds window geometry
     double                ptr_x, ptr_y;
     bool                  axis_fine;
     int32_t               axis_discrete_y;
@@ -199,6 +202,9 @@ typedef struct LinuxShell {
     xcb_connection_t *xcb;
     xcb_window_t      xwin;
     xcb_window_t      xroot;
+    xcb_window_t      xroot0;             // screen 0 root window (holds RESOURCE_MANAGER)
+    float             x11_env_scale;      // GDK_SCALE / QT_SCALE_FACTOR fallback sampled at open
+    uint16_t          x11_w_px, x11_h_px; // last created or ConfigureNotify drawable size in px
     bool              x11_positioned;
     uint16_t          xscr_w, xscr_h;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
@@ -331,6 +337,7 @@ UI_LINUX_INTERNAL void     ui_linux_ti_clear_pending_locked(LinuxShell *s);
 
 // Wayland backend (wayland_linux.c).
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
+UI_LINUX_INTERNAL bool     sync_wayland_ui_scale(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);

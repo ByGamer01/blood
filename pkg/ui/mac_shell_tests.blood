@@ -453,7 +453,7 @@ test "DisplayMetrics derives an exact 64-byte align-16 zero-padding C ABI matchi
 }
 
 test "all 10 macOS host hooks, ShaderReloadStatus packing, atomic CATransaction resize, and async PSO reload stay handle-safe without Cap.Unsafe leaks" {
-    assert ui.UI_SCALE_MIN_MILLI == 750u64 && ui.UI_SCALE_MAX_MILLI == 1600u64
+    assert ui.UI_SCALE_MIN_MILLI == 750u64 && ui.UI_SCALE_PANEL_MAX_MILLI == 1600u64 && ui.UI_SCALE_MAX_MILLI == 2000u64
     assert ui.SHADER_RELOAD_IDLE == 0u32 && ui.SHADER_RELOAD_BUSY == 1u32
     assert ui.SHADER_RELOAD_OK == 2u32 && ui.SHADER_RELOAD_ERROR == 3u32
 

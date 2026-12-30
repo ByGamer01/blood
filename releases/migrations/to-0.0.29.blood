@@ -148,6 +148,7 @@ Migration {
         .Note { symbol: "trie.IpNet.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv4Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv6Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
+        .Note { symbol: "ui.UI_SCALE_MAX_MILLI", message: "raised from 1600 to 2000 to match document-window clamping across macOS, Linux, and Windows; use ui.UI_SCALE_PANEL_MAX_MILLI (1600) for floating panels and overlays", origin: .Blood }
         .Note { symbol: "ui.View.editor", message: "now takes spec: ui.EditorSpec = ui.EditorSpec {} and send: (move ui.EditorChange) -> Msg; apply changes with SharedDocument.apply_change", origin: .Blood }
         .Note { symbol: "ui.View.editor_in", message: "removed; call v.editor(key, label, s, owner, ui.EditorSpec { w, h, font: .Some(font) }, send)", origin: .Blood }
         .Note { symbol: "ui.View.editor_in_styled", message: "removed; call v.editor(key, label, s, owner, ui.EditorSpec { w, h, style }, send)", origin: .Blood }
