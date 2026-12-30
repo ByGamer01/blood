@@ -723,13 +723,34 @@ priv fn check_thm_worker(
     let ov = arena_overlay(base_store, wk, max_exprs)
     let wb = Budget { max_steps: rem_steps, max_depth, max_exprs, max_nat_bits }
     let cap = if max_nat_bits > MAX_NAT_BITS_HARD { MAX_NAT_BITS_HARD } else { max_nat_bits }
+    // Bounds-check `name`, `lparams`, and `ty` strictly against the immutable
+    // `base_store` BEFORE `decode_scoped_expr` allocates overlay IDs; otherwise a
+    // caller-supplied `ty` at `base_exprs + k` could alias a proof-local node in
+    // `ov` and a different node later decoded into `env.arena` at commit time.
+    let base_names = base_store.names.len()
+    let base_exprs = base_store.exprs.len()
+    if name.raw.to_u64() >= base_names {
+        fail kerr(rec_no, "<invalid-name:${name.raw}>", .InvalidId { what: "name id ${name.raw} oob (base $base_names)" })
+    }
     let dn = ov.format_name(name)
+    if name == NAME_ANON {
+        fail kerr(rec_no, dn, .InvalidId { what: "anonymous declaration name" })
+    }
+    for lp in lparams {
+        if lp.raw.to_u64() >= base_names {
+            fail kerr(rec_no, dn, .InvalidId { what: "lparam name id ${lp.raw} oob (base $base_names)" })
+        }
+    }
+    check_dup_lparams(ov, name, lparams) catch { e => fail kerr(rec_no, dn, e) }
+    if ty.raw.to_u64() >= base_exprs {
+        fail kerr(rec_no, dn, .InvalidId { what: "thm type expr id ${ty.raw} oob (base $base_exprs)" })
+    }
+    check_closed(ov, name, ty) catch { e => fail kerr(rec_no, dn, e) }
     let value = decode_scoped_expr(mut ov, pbytes, shared_names, shared_levels, shared_exprs, root_ei, rec_no, cap, mut wb)?
     check_closed(ov, name, value) catch { e => fail kerr(rec_no, dn, e) }
     let lps: Vec<NameId> = [x for x in lparams]
     let tc = checker_new_scoped(move lps, .All, scope)
     if check_ty_too {
-        check_closed(ov, name, ty) catch { e => fail kerr(rec_no, dn, e) }
         let sort = tc.check(ct, mut ov, mut wb, ty) catch { e => fail kerr(rec_no, dn, e) }
         let _ = tc.ensure_sort(ct, mut ov, mut wb, sort, dn) catch { e => fail kerr(rec_no, dn, e) }
         let is_p = tc.is_prop(ct, mut ov, mut wb, ty) catch { e => fail kerr(rec_no, dn, e) }
@@ -763,24 +784,27 @@ priv fn check_thm_worker(
     }
 }
 
-priv fn collect_axioms_from_ty_and_ids(ct: ConstTable, a: Arena, ty: ExprId, extra_cids: [u32]) -> Vec<NameId> {
+priv fn collect_deps_from_ty_and_ids(ct: ConstTable, a: Arena, ty: ExprId, extra_cids: [u32]) -> (Vec<NameId>, bool) {
     let seen_e: Set<u32> = Set.new()
     let used: Set<u32> = Set.new()
     a.collect_consts(ty, mut seen_e, mut used)
     let ax_set: Set<u32> = Set.new()
+    let unpinned = false
     for cid in used.items_view() {
         if ct.find_idx(NameId { raw: cid }) is .Some(i) {
+            if ct.entries[i].used_unpinned_nat { unpinned = true }
             for ax in ct.entries[i].axioms { let _ = ax_set.insert(ax.raw) }
         }
     }
     for cid in extra_cids {
         if ct.find_idx(NameId { raw: cid }) is .Some(i) {
+            if ct.entries[i].used_unpinned_nat { unpinned = true }
             for ax in ct.entries[i].axioms { let _ = ax_set.insert(ax.raw) }
         }
     }
     let out: Vec<NameId> = [NameId { raw: id } for id in ax_set.items_view()]
     out.sort_by(|x, y| std.Ord.cmp(x.raw, y.raw))
-    out
+    (move out, unpinned)
 }
 
 priv fn placeholder_receipt(name: NameId, td: [u8; 32]) -> Receipt {
@@ -818,13 +842,16 @@ priv fn check_and_reserve_thm_ty(
     let td = compute_decl_digest(env.arena, 3u8, name, lparams.view_of(), ty_ed, .None)
     let const_idx = env.consts.len()
     let rec_idx = env.receipts.len()
+    let (_, ty_dep_uup) = collect_transitive_deps(env.consts, env.arena, [ty], .None)
+    let ty_uup = tc.used_unpinned_nat || ty_dep_uup
     ct_push_raw(mut env.consts, ConstInfo {
         name, lparams: move lparams, ty, kind: .Thm { value: .None },
         type_digest: td, full_digest: [0u8; 32], axioms: [],
+        used_unpinned_nat: ty_uup,
     })
     env.receipts.push(placeholder_receipt(name, td))
     let unf: Vec<u32> = [x for x in tc.unfolded.items_view()]
-    (const_idx, rec_idx, scope, ty_ed, budget.steps - s0, move unf, tc.used_nat_reduce, tc.used_unpinned_nat)
+    (const_idx, rec_idx, scope, ty_ed, budget.steps - s0, move unf, tc.used_nat_reduce, ty_uup)
 }
 
 /// Mint a fresh non-zero process-unique batch nonce without requiring any capability.
@@ -982,7 +1009,7 @@ priv fn commit_pending_thms(
     for res in move ordered {
         let pt = pending[k]
         let ok = match move res { .Ok(v) => v, .Err(e) => fail e }
-        if ok.steps > budget.max_steps - budget.steps {
+        if budget.steps > budget.max_steps || ok.steps > budget.max_steps - budget.steps {
             let dn = env.arena.format_name(env.consts.entries[pt.const_idx].name)
             fail kerr(pt.rec_no, dn, .BudgetExceeded { what: "max_steps (${budget.max_steps})" })
         }
@@ -1001,18 +1028,19 @@ priv fn commit_pending_thms(
             let ty = env.consts.entries[ci].ty
             let td = env.consts.entries[ci].type_digest
             let lps = env.consts.entries[ci].lparams.clone()
-            let axs = collect_axioms_from_ty_and_ids(env.consts, env.arena, ty, ok.direct_consts.view_of())
+            let (axs, dep_uup) = collect_deps_from_ty_and_ids(env.consts, env.arena, ty, ok.direct_consts.view_of())
             let fd = compute_decl_digest(env.arena, 3u8, nm, lps.view_of(), pt.ty_ed, .Some(ok.val_ed))
             let unf: Set<u32> = Set.new()
             for u in pt.ty_unfolded { let _ = unf.insert(u) }
             for u in ok.unfolded { let _ = unf.insert(u) }
             let unr = pt.ty_nat || ok.used_nat_reduce
-            let uup = pt.ty_unpinned || ok.used_unpinned_nat
+            let uup = pt.ty_unpinned || ok.used_unpinned_nat || dep_uup
             if unr { rep.used_nat_reduce = true }
             if uup { rep.used_unpinned_nat = true }
             let rec = mint_receipt(env.consts, env.arena, nm, td, fd, axs.view_of(), unf, unr, uup, pt.ty_steps + ok.steps)
             env.consts.entries[ci].full_digest = fd
             env.consts.entries[ci].axioms = move axs
+            env.consts.entries[ci].used_unpinned_nat = uup
             env.receipts[pt.rec_idx] = move rec
             p_at += 1u64
         } else {
@@ -1021,17 +1049,20 @@ priv fn commit_pending_thms(
             let kind_c = env.consts.entries[ci].kind.clone()
             match kind_c {
                 .Def { value, .. } | .Opaque { value } => {
-                    let new_axs = collect_transitive_axioms(env.consts, env.arena, [ty, value], .None)
-                    if new_axs != env.consts.entries[ci].axioms {
+                    let (new_axs, dep_uup) = collect_transitive_deps(env.consts, env.arena, [ty, value], .None)
+                    let new_uup = env.consts.entries[ci].used_unpinned_nat || dep_uup
+                    if new_uup { rep.used_unpinned_nat = true }
+                    if new_axs != env.consts.entries[ci].axioms || new_uup != env.consts.entries[ci].used_unpinned_nat {
                         let td = env.consts.entries[ci].type_digest
                         let fd = env.consts.entries[ci].full_digest
                         if rec_of_const.lookup(ci) is .Some(ri) {
                             let old = env.receipts[ri].clone()
                             let unf: Set<u32> = Set.new()
                             for u in old.unfolded { let _ = unf.insert(u.raw) }
-                            env.receipts[ri] = mint_receipt(env.consts, env.arena, nm, td, fd, new_axs.view_of(), unf, old.used_nat_reduce, old.used_unpinned_nat, old.steps)
+                            env.receipts[ri] = mint_receipt(env.consts, env.arena, nm, td, fd, new_axs.view_of(), unf, old.used_nat_reduce, new_uup, old.steps)
                         }
                         env.consts.entries[ci].axioms = move new_axs
+                        env.consts.entries[ci].used_unpinned_nat = new_uup
                     }
                 }
                 .Inductive { all, .. } => {
@@ -1052,24 +1083,34 @@ priv fn commit_pending_thms(
                                 }
                             }
                         }
-                        let baxs = collect_transitive_axioms(env.consts, env.arena, es.view_of(), .None)
-                        for mi in members { env.consts.entries[mi].axioms = baxs.clone() }
+                        let (baxs, dep_uup) = collect_transitive_deps(env.consts, env.arena, es.view_of(), .None)
+                        let buup = dep_uup
+                        for mi in members { if env.consts.entries[mi].used_unpinned_nat { buup = true } }
+                        if buup { rep.used_unpinned_nat = true }
+                        for mi in members {
+                            env.consts.entries[mi].axioms = baxs.clone()
+                            env.consts.entries[mi].used_unpinned_nat = buup
+                        }
                     }
                 }
                 .Rec { all, rules, .. } => {
                     let es: Vec<ExprId> = [ty]
                     for rl in rules { es.push(rl.rhs) }
-                    let raxs = collect_transitive_axioms(env.consts, env.arena, es.view_of(), .None)
+                    let (raxs, dep_uup) = collect_transitive_deps(env.consts, env.arena, es.view_of(), .None)
+                    let ruup = env.consts.entries[ci].used_unpinned_nat || dep_uup
                     let ax_set: Set<u32> = Set.new()
                     for ax in raxs { let _ = ax_set.insert(ax.raw) }
                     if all.len() > 0 {
                         if env.consts.find_idx(all[0]) is .Some(ti) {
+                            if env.consts.entries[ti].used_unpinned_nat { ruup = true }
                             for ax in env.consts.entries[ti].axioms { let _ = ax_set.insert(ax.raw) }
                         }
                     }
+                    if ruup { rep.used_unpinned_nat = true }
                     let merged: Vec<NameId> = [NameId { raw: id } for id in ax_set.items_view()]
                     merged.sort_by(|x, y| std.Ord.cmp(x.raw, y.raw))
                     env.consts.entries[ci].axioms = move merged
+                    env.consts.entries[ci].used_unpinned_nat = ruup
                 }
                 .Axiom | .Thm { .. } | .Ctor { .. } | .Quot { .. } => ()
             }
@@ -1183,8 +1224,12 @@ priv fn bproof_advance(
                 else if ht == 1u8 { .Abbrev }
                 else if ht == 2u8 { .Regular { height: r_u32(body, mut cur.pos)? } }
                 else { fail .BadFrame { msg: "bad hints tag" } }
-            // `check_canonical_string` requires 0 transitive axioms on `String.ofList`/`Char.ofNat`.
-            if cur.pending.len() > 0 && !env.consts.str_ok && (nm == wk.string_of_list || nm == wk.char_of_nat) {
+            // `check_canonical_string` and `is_verified_type_annot` inspect finalized
+            // transitive axioms and `used_unpinned_nat` on these builtin defs.
+            let is_str_def = !env.consts.str_ok && (nm == wk.string_of_list || nm == wk.char_of_nat)
+            let is_annot_def = nm == wk.out_param || nm == wk.semi_out_param || nm == wk.opt_param || nm == wk.auto_param
+            let is_nat_def = nat_op_bit(wk, nm) < 14u8 && env.has_unpinned_nat()
+            if cur.pending.len() > 0 && (is_str_def || is_annot_def || is_nat_def) {
                 cur.pos = rec_start
                 return true
             }
@@ -1257,7 +1302,11 @@ priv fn bproof_advance(
                 return true
             }
             let dn = env.arena.format_name(specs[0].name)
+            let prev_len = env.consts.len()
             env.add_inductive(move lps, np, specs.view_of(), false, .All, mut budget) catch { e => fail kerr(rec_no, dn, e) }
+            for i in prev_len..env.consts.len() {
+                if env.consts.entries[i].used_unpinned_nat { cur.rep.used_unpinned_nat = true }
+            }
             cur.rep.inductives += 1
         } else {
             fail .BadFrame { msg: "unknown .bproof record tag $tag" }
@@ -1490,6 +1539,8 @@ priv fn commit_indep_thms(
     mut budget: Budget,
 ) -> Vec<Result<Receipt, WireErr>> {
     let n = jobs.len()
+    let base_names = env.arena.name_len()
+    let base_exprs = env.arena.expr_len()
     let max_depth = budget.max_depth
     let max_exprs = budget.max_exprs
     let max_nat_bits = budget.max_nat_bits
@@ -1497,15 +1548,24 @@ priv fn commit_indep_thms(
     let k: u64 = 0u64
     for res in move ordered {
         let jb = jobs[k]
-        let dn = env.arena.format_name(jb.name)
         let ok = match move res {
             .Ok(v) => v
             .Err(e) => { out.push(.Err(e)); k += 1u64; continue }
         }
+        if jb.name.raw.to_u64() >= base_names {
+            out.push(.Err(kerr(k + 1u64, "<invalid-name:${jb.name.raw}>", .InvalidId { what: "name id ${jb.name.raw} oob (base $base_names)" }))); k += 1u64; continue
+        }
+        let dn = env.arena.format_name(jb.name)
+        if jb.ty.raw.to_u64() >= base_exprs {
+            out.push(.Err(kerr(k + 1u64, dn, .InvalidId { what: "thm type expr id ${jb.ty.raw} oob (base $base_exprs)" }))); k += 1u64; continue
+        }
         if (try check_fresh_name(env.consts, env.arena, jb.name)) is .Err(ke) {
             out.push(.Err(kerr(k + 1u64, dn, ke))); k += 1u64; continue
         }
-        if ok.steps > budget.max_steps - budget.steps {
+        if (try check_closed(env.arena, jb.name, jb.ty)) is .Err(ke) {
+            out.push(.Err(kerr(k + 1u64, dn, ke))); k += 1u64; continue
+        }
+        if budget.steps > budget.max_steps || ok.steps > budget.max_steps - budget.steps {
             out.push(.Err(kerr(k + 1u64, dn, .BudgetExceeded { what: "max_steps (${budget.max_steps})" }))); k += 1u64; continue
         }
         let val_opt: Option<ExprId> = if keep_proofs {
@@ -1519,13 +1579,15 @@ priv fn commit_indep_thms(
         let ty_ed = env.consts.expr_digest(env.arena, jb.ty)
         let td = compute_decl_digest(env.arena, 3u8, jb.name, [], ty_ed, .None)
         let fd = compute_decl_digest(env.arena, 3u8, jb.name, [], ty_ed, .Some(ok.val_ed))
-        let axs = collect_axioms_from_ty_and_ids(env.consts, env.arena, jb.ty, ok.direct_consts.view_of())
+        let (axs, dep_uup) = collect_deps_from_ty_and_ids(env.consts, env.arena, jb.ty, ok.direct_consts.view_of())
+        let uup = ok.used_unpinned_nat || dep_uup
         let unf: Set<u32> = Set.new()
         for u in ok.unfolded { let _ = unf.insert(u) }
-        let rec = mint_receipt(env.consts, env.arena, jb.name, td, fd, axs.view_of(), unf, ok.used_nat_reduce, ok.used_unpinned_nat, ok.steps)
+        let rec = mint_receipt(env.consts, env.arena, jb.name, td, fd, axs.view_of(), unf, ok.used_nat_reduce, uup, ok.steps)
         ct_push_raw(mut env.consts, ConstInfo {
             name: jb.name, lparams: [], ty: jb.ty, kind: .Thm { value: val_opt },
             type_digest: td, full_digest: fd, axioms: move axs,
+            used_unpinned_nat: uup,
         })
         env.receipts.push(rec.clone())
         out.push(.Ok(rec))
@@ -1648,10 +1710,18 @@ priv fn reserve_chain_pending(
     mut budget: Budget,
 ) -> Vec<PendingThm> fails { WireErr } {
     let n = jobs.len()
+    let base_names = env.arena.name_len()
+    let base_exprs = env.arena.expr_len()
     let pending: Vec<PendingThm> = Vec.with_capacity(n)
     for k in 0..n {
         let jb = jobs[k]
+        if jb.name.raw.to_u64() >= base_names {
+            fail kerr(k + 1u64, "<invalid-name:${jb.name.raw}>", .InvalidId { what: "name id ${jb.name.raw} oob (base $base_names)" })
+        }
         let dn = env.arena.format_name(jb.name)
+        if jb.ty.raw.to_u64() >= base_exprs {
+            fail kerr(k + 1u64, dn, .InvalidId { what: "thm type expr id ${jb.ty.raw} oob (base $base_exprs)" })
+        }
         let (const_idx, rec_idx, scope, ty_ed, ty_steps, ty_unfolded, ty_nat, ty_unpinned) =
             check_and_reserve_thm_ty(mut env, jb.name, [], jb.ty, mut budget) catch { e => fail kerr(k + 1u64, dn, e) }
         pending.push(PendingThm {
@@ -1701,7 +1771,7 @@ priv fn commit_chain_thms(
         let jb = jobs[k]
         let dn = env.arena.format_name(jb.name)
         let ok = match move r { .Ok(v) => v, .Err(e) => fail e }
-        if ok.steps > budget.max_steps - budget.steps {
+        if budget.steps > budget.max_steps || ok.steps > budget.max_steps - budget.steps {
             fail kerr(pt.rec_no, dn, .BudgetExceeded { what: "max_steps (${budget.max_steps})" })
         }
         budget.steps += ok.steps
@@ -1712,14 +1782,16 @@ priv fn commit_chain_thms(
         let ci = pt.const_idx
         let td = env.consts.entries[ci].type_digest
         let fd = compute_decl_digest(env.arena, 3u8, jb.name, [], pt.ty_ed, .Some(ok.val_ed))
-        let axs = collect_axioms_from_ty_and_ids(env.consts, env.arena, jb.ty, ok.direct_consts.view_of())
+        let (axs, dep_uup) = collect_deps_from_ty_and_ids(env.consts, env.arena, jb.ty, ok.direct_consts.view_of())
+        let uup = pt.ty_unpinned || ok.used_unpinned_nat || dep_uup
         let unf: Set<u32> = Set.new()
         for u in pt.ty_unfolded { let _ = unf.insert(u) }
         for u in ok.unfolded { let _ = unf.insert(u) }
-        let rec = mint_receipt(env.consts, env.arena, jb.name, td, fd, axs.view_of(), unf, pt.ty_nat || ok.used_nat_reduce, pt.ty_unpinned || ok.used_unpinned_nat, pt.ty_steps + ok.steps)
+        let rec = mint_receipt(env.consts, env.arena, jb.name, td, fd, axs.view_of(), unf, pt.ty_nat || ok.used_nat_reduce, uup, pt.ty_steps + ok.steps)
         env.consts.entries[ci].kind = .Thm { value: val_opt }
         env.consts.entries[ci].full_digest = fd
         env.consts.entries[ci].axioms = move axs
+        env.consts.entries[ci].used_unpinned_nat = uup
         env.receipts[pt.rec_idx] = rec.clone()
         recs.push(move rec)
         k += 1u64

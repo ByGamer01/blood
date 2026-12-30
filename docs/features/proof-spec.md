@@ -9,7 +9,7 @@ scale from bounds elision to functional correctness and constant-time bytes.
 ## Current status vs. target
 
 - **Built (M1):** `pkg/proof` is a pure-Blood, `caps: []`, Lean-4-compatible pCIC
-  kernel (Lean-4 `infer_implicit` recursors for unmodified `nanoda_bin`)
+  kernel (Lean-4 `infer_implicit` + verified `consume_type_annotations` recursors, strict `alpha_eq` NDJSON recursor check, non-transitive unordered-pair defeq cache)
   with `lean4export` v3.1.0 NDJSON, sealed `.bproof` v2 (scoped thm DAGs, pure serial `decode_bproof_into`, sealed `BproofBatch`/`ThmIndepBatch`/`ThmChainBatch` handles for caller-scheduled parallel checking, `keep_proofs`, `encode_bproof_from`), DAG-memoized universe ops, Merkle `level_digest`,
   batched `infer_app`, `Env.save_mark`/`rollback_to`, and `check_boundary`. `apps/blood-check-proof` rechecks bundles standalone
   (`--import`, `--serial`, `--headlines-file`, 500M steps/16M exprs).
@@ -48,20 +48,17 @@ unchecked inner entry only to callers proving `requires`, else a checked wrapper
   derived recursors, `Quot`). No cubical TT, no Z3/SMT, and no
   `Lean.reduceBool`/`Lean.reduceNat`.
 - **Sealed LCF boundary:** `Env`, `EnvMark`, `ConstTable`, `Receipt`, `ThmOutcome`, and the batch handles (`BproofBatch`, `ThmIndepBatch`, `ThmChainBatch`) hide
-  mutable fields/constructors. No shadowing; `unsafe`/`partial` refused.
+  mutable fields/constructors; batch workers bounds-check `name`/`lparams`/`ty` against immutable `base_store` before decoding overlay DAGs. No shadowing; `unsafe`/`partial` refused.
   `Env.rollback_to` reverts only to a saved prefix, evicting post-mark
   `expr_digest_cache` and rejecting stale/foreign marks.
 - **Never trust wire metadata:** `add_quot` verifies canonical `Eq` and derives
   `Quot*`; `add_inductive` checks strict positivity, index non-occurrence,
-  universe bounds, large elimination, and K-like eligibility, derives recursors
-  from scratch, and rolls back atomically on failure.
+  universe bounds, large elimination, and K-like eligibility, strips `outParam`/`semiOutParam`/`optParam`/`autoParam` only on verified safe zero-axiom identity `Def`s, derives recursors from scratch, and rolls back atomically on failure. The `Bool.true` fast path requires scoped canonical `Bool` and zero universe levels.
 - **Normalized `Prop` checks:** `Prop` tests normalize universes to zero so
-  `imax 1 0` cannot leak non-`Prop` data via projections or struct eta.
+  `imax 1 0` cannot leak non-`Prop` data via projections or struct eta, and fail closed (`ExpectedSort`/`InvalidProj`) when a type does not reduce to a `Sort` (e.g. under `UnfoldPolicy.Explicit` or cheap reduction).
 - **Pinned `Nat`/`String`:** Fast `BigInt` `Nat.*` reduction and `StrLit`
   (`String.ofList`, `Char.ofNat`, 0 axioms, canonical `List`) require matching
-  transitive BLAKE3 `full_digest` pins (recomputed on mode/pin change).
-  `--unpinned-nat-reduce` is non-certifying (`PROOF_UNPINNED`, exit 1,
-  disallowed with `--write-bproof`/`--export-lean`).
+  built-in transitive BLAKE3 `full_digest` pins (`NatReduceMode` is `Disabled | Pinned`; no caller-supplied pins). `Env.new_unpinned_bootstrap` (`--unpinned-nat-reduce`) stamps `used_unpinned_nat` transitively on `ConstInfo` and `Receipt` (`PROOF_UNPINNED`, exit 1, rejected by `check_boundary`, disallowed with `--write-bproof`/`--export-lean`).
 - **Unfolding & determinism:** `UnfoldPolicy.Explicit` keeps defs opaque unless
   named. Theorems hash by `type_digest`. No wall-clock timeouts; `Budget` caps
   steps (incl. wire DAG nodes), expr/level depth, names/levels/exprs, and `Nat`
@@ -80,13 +77,16 @@ unchecked inner entry only to callers proving `requires`, else a checked wrapper
    `sorryAx`, `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler` are
    always rejected. `propext`, `Quot.sound`, `Classical.choice` are pinned to
    `LEAN4_AXIOM_PINS` (non-overridable); custom `--allow-axiom` requires
-   `NAME=HEX64`.
+   `NAME=HEX64` in `blood-check-proof` (or `--anchor-module MOD` in `CheckExport.lean`).
 4. **Closed headlines & non-vacuity:** 0-lparam `def : Prop` proved by a
    0-lparam `theorem`. Paired `sat_prop` for
    `Contracts.<sym>.{bir_valid,verified}` must positively assert
-   `Specs.<sym>.pre` and `Specs.<sym>.post` on matching inputs (outer
-   `Exists`/`And` only); generic headlines reject `True` and require a shared
-   non-logical constant.
+   `Specs.<sym>.pre` and `Specs.<sym>.post` on matching inputs under canonical
+   outer `Exists`/`And` (rejecting orphan `pre`/`post`, and requiring a matched
+   `Except.ok` witness for `Except`-returning contracts); generic headlines
+   reject `True`, reflexive `Eq`, and `Or`/`Pi`/`Not`/`Iff`, and require a
+   substantive positive conjunct sharing a non-foundation/non-`Init` constant
+   (and a `spec_prefixes` constant whenever the headline reaches one).
 5. **Anti-weak-spec & CT:** `blood-check-proof --show` escapes `Name` segments
    and prints `@Const.{u}` + `#depth` binders. BIR taint tracks may-alias origin
    sets, sibling aliases, secret slice lengths, and whole-slot drops (not

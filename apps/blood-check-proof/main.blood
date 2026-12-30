@@ -212,9 +212,13 @@ priv fn run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
         max_steps: o.max_steps, max_depth: o.max_depth,
         max_exprs: o.max_exprs, max_nat_bits: o.max_nat_bits,
     }
-    let env = proof.Env.new(o.max_exprs)
-    if o.no_nat_reduce { env.set_nat_mode(.Disabled) }
-    else if o.unpinned_nat { env.set_nat_mode(.UnpinnedByType) }
+    let env = if o.unpinned_nat && !o.no_nat_reduce {
+        proof.Env.new_unpinned_bootstrap(o.max_exprs)
+    } else {
+        let e = proof.Env.new(o.max_exprs)
+        if o.no_nat_reduce { e.set_nat_mode(.Disabled) }
+        e
+    }
 
     let keep_proofs = o.write_bproof is .Some(_) || o.export_lean is .Some(_)
     let bp_opts = proof.BproofOptions { keep_proofs }
@@ -270,7 +274,7 @@ priv fn run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
     let violations = br.violations.clone()
     if env.len() == 0 { violations.push("empty proof bundle (0 declarations)") }
     let spec_lock_hex = proof.digest_hex(br.spec_lock)
-    let strict = !rep.used_unpinned_nat && !o.unpinned_nat
+    let strict = !rep.used_unpinned_nat && !env.has_unpinned_nat() && !o.unpinned_nat
     let bnd_ok = br.ok && env.len() > 0
     let ok = bnd_ok && strict
 
@@ -317,7 +321,10 @@ priv fn run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
         out.push("}")
         out_println(out)
     } else {
-        let tag = if ok { "OK" } else if bnd_ok && !strict { "UNPINNED" } else { "FAIL" }
+        let only_unpinned = env.len() > 0 && (for v in violations {
+            if !v.ends_with("unpinned Nat/String reduction") { break false }
+        } else { true })
+        let tag = if ok { "OK" } else if !strict && only_unpinned { "UNPINNED" } else { "FAIL" }
         let ax_s = std.text.join(br.axioms_seen, ", ")
         out_println("PROOF_$tag format=${rep.format_version} strict=$strict consts=${env.len()} ind=${rep.inductives} def=${rep.defs} thm=${rep.thms} opaque=${rep.opaques} quot=${rep.quot_decls} nat_reduce=${rep.used_nat_reduce} unpinned_nat=${rep.used_unpinned_nat} steps=${rep.steps} exprs=${env.expr_count()} axioms=[$ax_s] spec_consts=${br.spec_consts} contract_consts=${br.contract_consts} headlines=${br.headlines_checked} spec_lock=$spec_lock_hex")
         for v in violations {

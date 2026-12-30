@@ -41,6 +41,61 @@ priv struct RecBuild {
     pub minor_exprs: Vec<ExprId>,
 }
 
+/// Verify that `name` is a kernel-checked, safe, zero-axiom, pinned-builtin
+/// `Def` matching one of Lean 4's identity type-annotation gadgets (`outParam` /
+/// `semiOutParam` of arity 1, `optParam` / `autoParam` of arity 2, each taking
+/// `α : Sort u` and returning `α`), and that `policy` allows unfolding it.
+/// Never strips by name alone, so a forged `outParam` cannot alter a recursor.
+priv fn is_verified_type_annot(ct: ConstTable, a: Arena, policy: UnfoldPolicy, name: NameId, levels_len: u32, arity: u32) -> bool {
+    if levels_len != 1u32 || !policy.allows(name) { return false }
+    let .Some(idx) = ct.find_idx(name) else { return false }
+    let ci = ct.entries[idx]
+    if ci.lparams.len() != 1u64 || ci.axioms.len() != 0u64 || ci.used_unpinned_nat { return false }
+    let .Def { value, .. } = ci.kind else { return false }
+    let .Lam { ty: d0, body: b1, .. } = a.node(value) else { return false }
+    let .Sort { lvl: d0_l } = a.node(d0) else { return false }
+    if !(a.level_at(d0_l) is .Param { name: pn } && pn == ci.lparams[0]) { return false }
+    if arity == 1u32 {
+        a.node(b1) is .BVar { idx: 0 }
+    } else if arity == 2u32 {
+        let .Lam { body: b2, .. } = a.node(b1) else { return false }
+        a.node(b2) is .BVar { idx: 1 }
+    } else {
+        false
+    }
+}
+
+/// Mirror Lean 4.34's `Expr.consumeTypeAnnotations` (used in `inductive.cpp`'s
+/// `add_inductive_fn::mk_local_decl{,_for}`), gated on [[is_verified_type_annot]].
+priv fn consume_type_annotations(ct: ConstTable, a: Arena, policy: UnfoldPolicy, e0: ExprId) -> ExprId {
+    let e = e0
+    loop () {
+        let .App { fn_e: f1, arg: a1 } = a.node(e) else { return e }
+        if a.node(f1) is .Const { name, levels_len, .. }
+            && (name == a.wk.out_param || name == a.wk.semi_out_param)
+            && is_verified_type_annot(ct, a, policy, name, levels_len, 1u32) {
+            e = a1
+            continue
+        }
+        if a.node(f1) is .App { fn_e: f2, arg: a0 }
+            && a.node(f2) is .Const { name, levels_len, .. }
+            && (name == a.wk.opt_param || name == a.wk.auto_param)
+            && is_verified_type_annot(ct, a, policy, name, levels_len, 2u32) {
+            e = a0
+            continue
+        }
+        return e
+    }
+}
+
+priv fn ind_push_local(
+    mut tc: Checker, ct: ConstTable, mut a: Arena, name: NameId, ty: ExprId, bi: BinderInfo,
+) -> (u32, ExprId, ExprId) fails { KernelErr } {
+    let sty = consume_type_annotations(ct, a, tc.policy, ty)
+    let (id, fe) = tc.lctx.push_decl(mut a, name, sty, .None, bi)?
+    (id, fe, sty)
+}
+
 priv fn is_valid_ind_app_i(
     a: Arena,
     t: ExprId,
@@ -90,7 +145,7 @@ priv fn is_rec_arg(
     let mark = tc.lctx.save()
     let t = tc.whnf(ct, mut a, mut b, t0)?
     while a.node(t) is .Pi { name, ty, body, bi } {
-        let (_, fe) = tc.lctx.push_decl(mut a, name, ty, .None, bi)?
+        let (_, fe, _) = ind_push_local(mut tc, ct, mut a, name, ty, bi)?
         let inst = a.instantiate_one(body, fe)?
         t = tc.whnf(ct, mut a, mut b, inst)?
     }
@@ -126,7 +181,7 @@ priv fn check_positivity(
                 tc.lctx.restore(mark)
                 fail .InvalidInductive { ctx: "arg #${arg_idx + 1} of `${a.format_name(ctor_name)}` has a non-positive occurrence" }
             }
-            let (_, fe) = tc.lctx.push_decl(mut a, name, dom, .None, bi)?
+            let (_, fe, _) = ind_push_local(mut tc, ct, mut a, name, dom, bi)?
             t = a.instantiate_one(body, fe)?
         } else if is_valid_ind_app(a, t, ind_consts, ind_names, params, nindices) is .Some(_) {
             tc.lctx.restore(mark)
@@ -210,8 +265,8 @@ priv fn add_inductive_inner(
     let ind_names: Vec<NameId> = []
     let rec_names: Vec<NameId> = []
     for it in types {
-        let rn = env.arena.name_str(it.name, "rec")
         check_fresh_name(env.consts, env.arena, it.name)?
+        let rn = env.arena.name_str(it.name, "rec")
         check_fresh_name(env.consts, env.arena, rn)?
         if !all_new.insert(it.name.raw) { fail .AlreadyDeclared { name: env.arena.format_name(it.name) } }
         if !all_new.insert(rn.raw) { fail .AlreadyDeclared { name: env.arena.format_name(rn) } }
@@ -246,8 +301,8 @@ priv fn add_inductive_inner(
         while env.arena.node(t) is .Pi { name, ty: dom, body, bi } {
             if i < num_params {
                 if ti == 0 {
-                    let (pid, pe) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
-                    param_ids.push(pid); param_exprs.push(pe); param_tys.push(dom)
+                    let (pid, pe, pty) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
+                    param_ids.push(pid); param_exprs.push(pe); param_tys.push(pty)
                     t = env.arena.instantiate_one(body, pe)?
                 } else {
                     if !tc.is_def_eq(env.consts, mut env.arena, mut budget, dom, param_tys[i.to_u64()])? {
@@ -258,7 +313,7 @@ priv fn add_inductive_inner(
                 i += 1
             } else {
                 if ti == 0 && saved_after_params is .None { saved_after_params = .Some(tc.lctx.save()) }
-                let (_, le) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+                let (_, le, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
                 t = env.arena.instantiate_one(body, le)?
                 nidx += 1
             }
@@ -302,9 +357,10 @@ priv fn add_inductive_inner(
         }
     }
     let block_digest = compute_ind_block_digest(env.consts, env.arena, lparams.view_of(), num_params, types, ind_names.view_of())
-    let block_axioms = collect_transitive_axioms(env.consts, env.arena, all_exprs.view_of(), .None)
+    let (block_axioms, dep_uup) = collect_transitive_deps(env.consts, env.arena, all_exprs.view_of(), .None)
 
     // 3. Tentatively insert inductive type constants so constructors can reference them.
+    let block_start = env.consts.len()
     for ti in 0..types.len() {
         let it = types[ti]
         let cnames: Vec<NameId> = [c.name for c in it.ctors]
@@ -313,6 +369,7 @@ priv fn add_inductive_inner(
             name: it.name, lparams: lparams.clone(), ty: it.ty,
             kind: .Inductive { num_params, num_indices: nindices[ti], num_nested, all: ind_names.clone(), ctors: move cnames, is_rec, is_reflexive },
             type_digest: md, full_digest: md, axioms: block_axioms.clone(),
+            used_unpinned_nat: dep_uup || tc.used_unpinned_nat,
         })
     }
 
@@ -338,7 +395,7 @@ priv fn add_inductive_inner(
                     }
                     check_positivity(mut tc, env.consts, mut env.arena, mut budget, dom, c.name, i,
                         ind_consts.view_of(), ind_names.view_of(), param_exprs.view_of(), nindices.view_of())?
-                    let (_, le) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+                    let (_, le, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
                     t = env.arena.instantiate_one(body, le)?
                 }
                 i += 1
@@ -364,6 +421,7 @@ priv fn add_inductive_inner(
                 name: c.name, lparams: lparams.clone(), ty: c.ty,
                 kind: .Ctor { induct: it.name, cidx: ci.to_u32(), num_params, num_fields: nfields },
                 type_digest: md, full_digest: md, axioms: block_axioms.clone(),
+                used_unpinned_nat: dep_uup || tc.used_unpinned_nat,
             })
         }
     }
@@ -383,7 +441,7 @@ priv fn add_inductive_inner(
         let i: u64 = 0
         let to_check: Vec<ExprId> = []
         while env.arena.node(t) is .Pi { name, ty: dom, body, bi } {
-            let (_, fe) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+            let (_, fe, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
             if i >= num_params.to_u64() {
                 let sl = tc.ensure_type(env.consts, mut env.arena, mut budget, dom)?
                 if !env.arena.level_norm_zero(sl) { to_check.push(fe) }
@@ -440,7 +498,7 @@ priv fn add_inductive_inner(
             if i < num_params.to_u64() {
                 t = env.arena.instantiate_one(body, param_exprs[i])?
             } else {
-                let (iid, ie) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+                let (iid, ie, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
                 idx_ids.push(iid); idx_exprs.push(ie)
                 t = env.arena.instantiate_one(body, ie)?
             }
@@ -449,11 +507,11 @@ priv fn add_inductive_inner(
         }
         let maj_ty0 = env.arena.mk_app_slice(ind_consts[ti], param_exprs.view_of())?
         let maj_ty = env.arena.mk_app_slice(maj_ty0, idx_exprs.view_of())?
-        let (maj_id, maj_e) = tc.lctx.push_decl(mut env.arena, env.arena.wk.t_name, maj_ty, .None, .Default)?
+        let (maj_id, maj_e, _) = ind_push_local(mut tc, env.consts, mut env.arena, env.arena.wk.t_name, maj_ty, .Default)?
         let c_ty0 = lc_mk_binding(tc.lctx, mut env.arena, [maj_id], sort_elim, false, false)?
         let c_ty = lc_mk_binding(tc.lctx, mut env.arena, idx_ids.view_of(), c_ty0, false, false)?
         let c_name = if types.len() > 1 { env.arena.name_append_after(env.arena.wk.motive, "_${ti + 1}") } else { env.arena.wk.motive }
-        let (cid, ce) = tc.lctx.push_decl(mut env.arena, c_name, c_ty, .None, .Default)?
+        let (cid, ce, _) = ind_push_local(mut tc, env.consts, mut env.arena, c_name, c_ty, .Default)?
         infos.push(RecBuild {
             c_id: cid, c_expr: ce, idx_ids: move idx_ids, idx_exprs: move idx_exprs,
             major_id: maj_id, major_expr: maj_e, minor_ids: [], minor_exprs: [],
@@ -471,7 +529,7 @@ priv fn add_inductive_inner(
                 if i < num_params.to_u64() {
                     t = env.arena.instantiate_one(body, param_exprs[i])?
                 } else {
-                    let (lid, le) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+                    let (lid, le, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
                     bu_ids.push(lid); bu_exprs.push(le)
                     if is_rec_arg(mut tc, env.consts, mut env.arena, mut budget, dom,
                         ind_consts.view_of(), ind_names.view_of(), param_exprs.view_of(), nindices.view_of())? is .Some(_) {
@@ -496,7 +554,7 @@ priv fn add_inductive_inner(
                 let ut = tc.whnf(env.consts, mut env.arena, mut budget, ut0)?
                 let x_ids: Vec<u32> = []; let x_exprs: Vec<ExprId> = []
                 while env.arena.node(ut) is .Pi { name, ty: dom, body, bi } {
-                    let (xid, xe) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+                    let (xid, xe, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
                     x_ids.push(xid); x_exprs.push(xe)
                     let inst = env.arena.instantiate_one(body, xe)?
                     ut = tc.whnf(env.consts, mut env.arena, mut budget, inst)?
@@ -510,13 +568,13 @@ priv fn add_inductive_inner(
                 let vc = env.arena.mk_app(vc0, u_app)?
                 let v_ty = lc_mk_binding(tc.lctx, mut env.arena, x_ids.view_of(), vc, false, false)?
                 let ih_name = env.arena.name_append_after(u_names[ui], "_ih")
-                let (vid, _) = tc.lctx.push_decl(mut env.arena, ih_name, v_ty, .None, .Default)?
+                let (vid, _, _) = ind_push_local(mut tc, env.consts, mut env.arena, ih_name, v_ty, .Default)?
                 v_ids.push(vid)
             }
             let m_ty0 = lc_mk_binding(tc.lctx, mut env.arena, v_ids.view_of(), c_app, false, false)?
             let m_ty = lc_mk_binding(tc.lctx, mut env.arena, bu_ids.view_of(), m_ty0, false, false)?
             let m_name = env.arena.name_replace_prefix(c.name, it.name, NAME_ANON)
-            let (mid, me) = tc.lctx.push_decl(mut env.arena, m_name, m_ty, .None, .Default)?
+            let (mid, me, _) = ind_push_local(mut tc, env.consts, mut env.arena, m_name, m_ty, .Default)?
             infos[ti].minor_ids.push(mid)
             infos[ti].minor_exprs.push(me)
         }
@@ -555,7 +613,7 @@ priv fn add_inductive_inner(
                 if i < num_params.to_u64() {
                     t = env.arena.instantiate_one(body, param_exprs[i])?
                 } else {
-                    let (lid, le) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+                    let (lid, le, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
                     bu_ids.push(lid); bu_exprs.push(le)
                     if is_rec_arg(mut tc, env.consts, mut env.arena, mut budget, dom,
                         ind_consts.view_of(), ind_names.view_of(), param_exprs.view_of(), nindices.view_of())? is .Some(_) {
@@ -571,7 +629,7 @@ priv fn add_inductive_inner(
                 let ut = tc.whnf(env.consts, mut env.arena, mut budget, ut0)?
                 let x_ids: Vec<u32> = []; let x_exprs: Vec<ExprId> = []
                 while env.arena.node(ut) is .Pi { name, ty: dom, body, bi } {
-                    let (xid, xe) = tc.lctx.push_decl(mut env.arena, name, dom, .None, bi)?
+                    let (xid, xe, _) = ind_push_local(mut tc, env.consts, mut env.arena, name, dom, bi)?
                     x_ids.push(xid); x_exprs.push(xe)
                     let inst = env.arena.instantiate_one(body, xe)?
                     ut = tc.whnf(env.consts, mut env.arena, mut budget, inst)?
@@ -608,7 +666,13 @@ priv fn add_inductive_inner(
                 is_k, major_induct: it.name,
             },
             type_digest: md, full_digest: md, axioms: block_axioms.clone(),
+            used_unpinned_nat: dep_uup || tc.used_unpinned_nat,
         })
+    }
+    if dep_uup || tc.used_unpinned_nat {
+        for bi in block_start..env.consts.len() {
+            env.consts.entries[bi].used_unpinned_nat = true
+        }
     }
     ind_names
 }
@@ -625,14 +689,19 @@ pub fn Env.add_inductive(
     mut budget: Budget,
 ) fails { KernelErr } {
     if is_unsafe {
-        let nm = if types.len() > 0 { env.arena.format_name(types[0].name) } else { "<inductive>" }
+        let nm = if types.len() > 0 {
+            chk_name(env.arena, types[0].name)?
+            env.arena.format_name(types[0].name)
+        } else {
+            "<inductive>"
+        }
         fail .UnsafeOrPartial { name: nm }
     }
     let saved = env.consts.entries.len()
     let res = try add_inductive_dispatch(mut env, move lparams, num_params, types, policy, mut budget)
     match res {
         .Ok(added) => {
-            for nm in added { env.refresh_builtins(nm) }
+            for nm in added { env_refresh_builtins(mut env, nm) }
         }
         .Err(e) => {
             ct_rollback_to(mut env.consts, saved)

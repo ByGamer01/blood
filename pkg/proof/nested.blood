@@ -366,6 +366,7 @@ priv fn add_inductive_dispatch(
     mut budget: Budget,
 ) -> Vec<NameId> fails { KernelErr } {
     if types.len() == 0 { fail .InvalidInductive { ctx: "empty inductive declaration" } }
+    check_dup_lparams(env.arena, types[0].name, lparams.view_of())?
     let nested_pref = env.arena.name_str(NAME_ANON, "_nested")
     for it in types {
         check_closed(env.arena, it.name, it.ty)?
@@ -411,8 +412,10 @@ priv fn add_inductive_dispatch(
     let all_aux_names = add_inductive_inner(mut env, lparams.clone(), num_params, nnested.to_u32(), ne.new_types.view_of(), policy, mut budget)?
     let aux_entries: Vec<ConstInfo> = []
     let aux_idx: Map<u32, u64> = Map.new()
+    let aux_uup = false
     for i in saved..env.consts.len() {
         let ci = env.consts.entry(i).to_owned()
+        if ci.used_unpinned_nat { aux_uup = true }
         aux_idx.insert(ci.name.raw, aux_entries.len())
         aux_entries.push(move ci)
     }
@@ -443,7 +446,9 @@ priv fn add_inductive_dispatch(
     let block_digest = compute_ind_block_digest(env.consts, env.arena, lparams.view_of(), num_params, types, orig_names.view_of())
     let all_orig_exprs: Vec<ExprId> = []
     for it in types { all_orig_exprs.push(it.ty); for c in it.ctors { all_orig_exprs.push(c.ty) } }
-    let block_axioms = collect_transitive_axioms(env.consts, env.arena, all_orig_exprs.view_of(), .None)
+    let (block_axioms, dep_uup) = collect_transitive_deps(env.consts, env.arena, all_orig_exprs.view_of(), .None)
+    let block_uup = aux_uup || dep_uup
+    let block_start = env.consts.len()
 
     let nf = ne.next_fvar
     let empty_rm: Map<u32, NameId> = Map.new()
@@ -461,6 +466,7 @@ priv fn add_inductive_dispatch(
             name: it.name, lparams: lparams.clone(), ty: ici.ty,
             kind: .Inductive { num_params, num_indices, num_nested: nnested.to_u32(), all: orig_names.clone(), ctors: ctors.clone(), is_rec, is_reflexive },
             type_digest: md, full_digest: md, axioms: block_axioms.clone(),
+            used_unpinned_nat: block_uup,
         })
         for cn in ctors {
             let .Some(ci_i) = aux_idx.lookup(cn.raw) else { fail .InvalidInductive { ctx: "missing aux ctor" } }
@@ -473,6 +479,7 @@ priv fn add_inductive_dispatch(
                 name: cn, lparams: lparams.clone(), ty: nty,
                 kind: .Ctor { induct, cidx, num_params, num_fields },
                 type_digest: cmd, full_digest: cmd, axioms: block_axioms.clone(),
+                used_unpinned_nat: block_uup,
             })
         }
         recs_to_process.push(env.arena.name_str(it.name, "rec"))
@@ -513,6 +520,7 @@ priv fn add_inductive_dispatch(
                 rules: move nrules, is_k, major_induct: maj_ind,
             },
             type_digest: rmd, full_digest: rmd, axioms: block_axioms.clone(),
+            used_unpinned_nat: block_uup,
         })
         new_rec_names.push(new_rn)
     }
@@ -524,6 +532,7 @@ priv fn add_inductive_dispatch(
     for (nested_e, _) in ne.nested_aux {
         let _ = ptc.check(env.consts, mut env.arena, mut budget, nested_e)?
     }
+    if ptc.used_unpinned_nat { block_uup = true }
     let rtc = Checker.new(lparams.clone(), policy)
     for it in types {
         for c in it.ctors {
@@ -532,6 +541,7 @@ priv fn add_inductive_dispatch(
             let _ = rtc.check(env.consts, mut env.arena, mut budget, cty)?
         }
     }
+    if rtc.used_unpinned_nat { block_uup = true }
     for rn in new_rec_names {
         let .Some(ri) = env.consts.find_idx(rn) else { continue }
         let rci = env.consts.entries[ri].clone()
@@ -541,6 +551,12 @@ priv fn add_inductive_dispatch(
             for rl in rules {
                 let _ = rt.check(env.consts, mut env.arena, mut budget, rl.rhs)?
             }
+        }
+        if rt.used_unpinned_nat { block_uup = true }
+    }
+    if block_uup {
+        for bi in block_start..env.consts.len() {
+            env.consts.entries[bi].used_unpinned_nat = true
         }
     }
     orig_names

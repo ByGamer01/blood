@@ -85,44 +85,22 @@ priv fn lc_mk_binding(lc: LocalCtx, mut a: Arena, fvar_ids: [u32], body: ExprId,
     r
 }
 
-/// Union-find cache of proved-defeq `ExprId`s (scoped to one `Checker`).
-priv struct EqvMgr {
-    pub parent: Map<u32, u32>,
-}
-
-priv fn EqvMgr.new() -> EqvMgr { EqvMgr { parent: Map.new() } }
-
-priv fn EqvMgr.root(mut m: EqvMgr, x: u32) -> u32 {
-    let cur = x
-    loop () {
-        let .Some(p) = m.parent.lookup(cur) else { break }
-        if p == cur { break }
-        cur = p
-    }
-    let r = cur
-    let c2 = x
-    while c2 != r {
-        let .Some(p) = m.parent.lookup(c2) else { break }
-        m.parent.insert(c2, r)
-        c2 = p
-    }
-    r
-}
-
-priv fn EqvMgr.is_equiv(mut m: EqvMgr, a: Arena, x: ExprId, y: ExprId) -> bool {
+/// Exact unordered-pair cache of proved-defeq `ExprId`s (scoped to one `Checker`).
+/// Deliberately non-transitive (no union-find) so cached equality never
+/// synthesizes an unchecked transitive step across `is_def_eq` queries.
+priv fn eqv_is_equiv(mut pairs: Set<u64>, a: Arena, x: ExprId, y: ExprId) -> bool {
     if x == y { return true }
-    if m.root(x.raw) == m.root(y.raw) { return true }
+    let k = pair_key(x.raw, y.raw)
+    if pairs.contains(k) { return true }
     if a.alpha_eq(x, y) {
-        m.union(x, y)
+        let _ = pairs.insert(k)
         return true
     }
     false
 }
 
-priv fn EqvMgr.union(mut m: EqvMgr, x: ExprId, y: ExprId) {
-    let rx = m.root(x.raw)
-    let ry = m.root(y.raw)
-    if rx != ry { m.parent.insert(rx, ry) }
+priv fn eqv_insert(mut pairs: Set<u64>, x: ExprId, y: ExprId) {
+    if x != y { let _ = pairs.insert(pair_key(x.raw, y.raw)) }
 }
 
 @derive(Copy, Eq)
@@ -137,15 +115,22 @@ priv fn pair_key(x: u32, y: u32) -> u64 {
     if x <= y { (x.to_u64() << 32) | y.to_u64() } else { (y.to_u64() << 32) | x.to_u64() }
 }
 
+@inline
+priv fn is_const_named_0(a: Arena, e: ExprId, name: NameId) -> bool {
+    a.node(e) is .Const { name: cn, levels_len: 0, .. } && cn == name
+}
+
 /// Immutable snapshot of the `ConstTable` prefix and builtin-reduction flags visible
 /// at a single declaration index. Prevents forward references, cycles, or premature
-/// `Nat`/`String`/`Quot` reduction during parallel theorem-body checking.
+/// `Nat`/`Bool`/`String`/`Quot` reduction during parallel theorem-body checking.
 @derive(Copy, Eq)
 priv struct ConstScope {
     pub max_idx: u64,
     pub quot_init: bool,
     pub nat_ok: bool,
+    pub bool_ok: bool,
     pub str_ok: bool,
+    pub str_unpinned: bool,
     pub nat_op_mask: u32,
     pub nat_op_unpinned_mask: u32,
 }
@@ -165,7 +150,7 @@ pub struct Checker {
     priv whnf_cache: Map<u32, u32>,
     priv whnf_core_cache: Map<u32, u32>,
     priv unfold_cache: Map<u32, u32>,
-    priv eqv: EqvMgr,
+    priv eqv: Set<u64>,
     priv fail_cache: Set<u64>,
     priv scope: Option<ConstScope>,
 }
@@ -188,7 +173,7 @@ pub fn Checker.new(move lparams: Vec<NameId>, policy: UnfoldPolicy) -> Checker {
         whnf_cache: Map.new(),
         whnf_core_cache: Map.new(),
         unfold_cache: Map.new(),
-        eqv: EqvMgr.new(),
+        eqv: Set.new(),
         fail_cache: Set.new(),
         scope: .None,
     }
@@ -211,8 +196,16 @@ priv fn Checker.ct_nat_ok(tc: Checker, ct: ConstTable) -> bool {
     match tc.scope { .Some(sc) => sc.nat_ok, .None => ct.nat_ok }
 }
 @inline
+priv fn Checker.ct_bool_ok(tc: Checker, ct: ConstTable) -> bool {
+    match tc.scope { .Some(sc) => sc.bool_ok, .None => ct.bool_ok }
+}
+@inline
 priv fn Checker.ct_str_ok(tc: Checker, ct: ConstTable) -> bool {
     match tc.scope { .Some(sc) => sc.str_ok, .None => ct.str_ok }
+}
+@inline
+priv fn Checker.ct_str_unpinned(tc: Checker, ct: ConstTable) -> bool {
+    match tc.scope { .Some(sc) => sc.str_unpinned, .None => ct.str_unpinned }
 }
 @inline
 priv fn Checker.ct_quot_init(tc: Checker, ct: ConstTable) -> bool {
@@ -275,10 +268,23 @@ pub fn Checker.infer(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budge
     tc.infer_core(ct, mut a, mut b, e, true)?
 }
 
-pub fn Checker.is_prop(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> bool fails { KernelErr } {
+/// Three-valued `Prop` test: returns `.Undef` when `e`'s type does not reduce
+/// to a `Sort` (for example, when stuck behind an unallowed `Def` under
+/// `UnfoldPolicy.Explicit`), so negative callers can fail closed.
+priv fn Checker.try_is_prop(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> LBool fails { KernelErr } {
     let t = tc.infer_core(ct, mut a, mut b, e, true)?
     let s = tc.whnf(ct, mut a, mut b, t)?
-    if a.node(s) is .Sort { lvl } { a.level_norm_zero(lvl) } else { false }
+    if a.node(s) is .Sort { lvl } { to_lbool(a.level_norm_zero(lvl)) } else { .Undef }
+}
+
+/// Return whether `e` is a `Prop`. Fails closed with `KernelErr.ExpectedSort`
+/// if `e`'s inferred type does not reduce to a `Sort` under `tc.policy`.
+pub fn Checker.is_prop(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, e: ExprId) -> bool fails { KernelErr } {
+    match tc.try_is_prop(ct, mut a, mut b, e)? {
+        .True => true
+        .False => false
+        .Undef => fail .ExpectedSort { ctx: "is_prop" }
+    }
 }
 
 priv fn is_eager_reduce(a: Arena, e: ExprId) -> bool {
@@ -318,6 +324,7 @@ priv fn Checker.infer_uncached(mut tc: Checker, ct: ConstTable, mut a: Arena, mu
         }
         .StrLit { .. } => {
             if !tc.ct_str_ok(ct) { fail .InvalidLiteral { ctx: "String literal before canonical `String` is declared" } }
+            if tc.ct_str_unpinned(ct) { tc.used_unpinned_nat = true }
             a.mk_const(a.wk.string_ty, [])?
         }
         .Const { name, levels_len, .. } => {
@@ -536,12 +543,16 @@ priv fn Checker.infer_proj(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b:
         let .Pi { body, .. } = a.node(r) else { fail .InvalidProj { ctx: "ctor param pi" } }
         r = a.instantiate_one(body, args[i])?
     }
-    let is_prop_ty = tc.is_prop(ct, mut a, mut b, ty)?
+    let is_prop_ty = match tc.try_is_prop(ct, mut a, mut b, ty)? {
+        .True => true
+        .False => false
+        .Undef => fail .InvalidProj { ctx: "cannot determine whether `${a.format_name(sname)}` is Prop under current unfold policy" }
+    }
     for i in 0..idx.to_u64() {
         r = tc.whnf(ct, mut a, mut b, r)?
         let .Pi { ty: dom, body, .. } = a.node(r) else { fail .InvalidProj { ctx: "proj idx $idx out of range" } }
         if a.has_loose_bvars(body) {
-            if is_prop_ty && !tc.is_prop(ct, mut a, mut b, dom)? {
+            if is_prop_ty && !(tc.try_is_prop(ct, mut a, mut b, dom)? is .True) {
                 fail .InvalidProj { ctx: "cannot project dependent non-Prop field from Prop `${a.format_name(sname)}`" }
             }
             let pi_e = a.mk_proj(i_name, i.to_u32(), struct_e)?
@@ -552,7 +563,7 @@ priv fn Checker.infer_proj(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b:
     }
     r = tc.whnf(ct, mut a, mut b, r)?
     let .Pi { ty: dom, .. } = a.node(r) else { fail .InvalidProj { ctx: "proj idx $idx out of range" } }
-    if is_prop_ty && !tc.is_prop(ct, mut a, mut b, dom)? {
+    if is_prop_ty && !(tc.try_is_prop(ct, mut a, mut b, dom)? is .True) {
         fail .InvalidProj { ctx: "cannot project non-Prop field $idx from Prop `${a.format_name(sname)}`" }
     }
     dom
@@ -727,6 +738,7 @@ priv fn Checker.reduce_recursor(mut tc: Checker, ct: ConstTable, mut a: Arena, m
         major = nat_lit_to_ctor(mut a, major)?
     } else if a.node(major) is .StrLit { .. } {
         if !tc.ct_str_ok(ct) { return .None }
+        if tc.ct_str_unpinned(ct) { tc.used_unpinned_nat = true }
         let sc = str_lit_to_ctor(mut a, major)?
         major = tc.whnf_for_rec(ct, mut a, mut b, sc, cheap_rec, cheap_proj)?
     } else if tc.ct_is_non_rec_struct(ct, major_induct) && is_ctor_app(tc, ct, a, major) is .None {
@@ -735,8 +747,7 @@ priv fn Checker.reduce_recursor(mut tc: Checker, ct: ConstTable, mut a: Arena, m
         if a.is_const_named(a.get_app_fn(et), major_induct) {
             let s0 = tc.infer_core(ct, mut a, mut b, et, true)?
             let s = tc.whnf_for_rec(ct, mut a, mut b, s0, cheap_rec, cheap_proj)?
-            let is_p = a.node(s) is .Sort { lvl } && a.level_norm_zero(lvl)
-            if !is_p {
+            if a.node(s) is .Sort { lvl } && !a.level_norm_zero(lvl) {
                 if expand_eta_struct(tc, ct, mut a, et, major)? is .Some(ex) { major = ex }
             }
         }
@@ -763,6 +774,7 @@ priv fn Checker.reduce_recursor(mut tc: Checker, ct: ConstTable, mut a: Arena, m
 priv fn Checker.reduce_proj_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, c0: ExprId, sname: NameId, idx: u32) -> Option<ExprId> fails { KernelErr } {
     let c = if a.node(c0) is .StrLit { .. } {
         if !tc.ct_str_ok(ct) { return .None }
+        if tc.ct_str_unpinned(ct) { tc.used_unpinned_nat = true }
         let sc = str_lit_to_ctor(mut a, c0)?
         tc.whnf(ct, mut a, mut b, sc)?
     } else { c0 }
@@ -1078,7 +1090,7 @@ priv fn Checker.is_def_eq_binding_inner(mut tc: Checker, ct: ConstTable, mut a: 
 }
 
 priv fn Checker.quick_is_def_eq(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> LBool fails { KernelErr } {
-    if tc.eqv.is_equiv(a, t, s) { return .True }
+    if eqv_is_equiv(mut tc.eqv, a, t, s) { return .True }
     match (a.node(t), a.node(s)) {
         (.Lam { .. }, .Lam { .. }) => to_lbool(tc.is_def_eq_binding(ct, mut a, mut b, t, s, true)?)
         (.Pi { .. }, .Pi { .. }) => to_lbool(tc.is_def_eq_binding(ct, mut a, mut b, t, s, false)?)
@@ -1130,7 +1142,7 @@ priv fn Checker.try_eta_struct_core(mut tc: Checker, ct: ConstTable, mut a: Aren
     if a.get_app_num_args(s) != num_params.to_u64() + num_fields.to_u64() { return false }
     if !tc.ct_is_non_rec_struct(ct, induct) { return false }
     let tt = tc.infer_core(ct, mut a, mut b, t, true)?
-    if tc.is_prop(ct, mut a, mut b, tt)? { return false }
+    if !(tc.try_is_prop(ct, mut a, mut b, tt)? is .False) { return false }
     let st = tc.infer_core(ct, mut a, mut b, s, true)?
     if !tc.is_def_eq(ct, mut a, mut b, tt, st)? { return false }
     let sa: Vec<ExprId> = []
@@ -1144,7 +1156,7 @@ priv fn Checker.try_eta_struct_core(mut tc: Checker, ct: ConstTable, mut a: Aren
 
 priv fn Checker.is_def_eq_proof_irrel(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> LBool fails { KernelErr } {
     let tt = tc.infer_core(ct, mut a, mut b, t, true)?
-    if !tc.is_prop(ct, mut a, mut b, tt)? { return .Undef }
+    if !(tc.try_is_prop(ct, mut a, mut b, tt)? is .True) { return .Undef }
     let st = tc.infer_core(ct, mut a, mut b, s, true)?
     to_lbool(tc.is_def_eq(ct, mut a, mut b, tt, st)?)
 }
@@ -1302,7 +1314,8 @@ priv fn Checker.lazy_delta_proj(mut tc: Checker, ct: ConstTable, mut a: Arena, m
 
 priv fn Checker.try_str_lit_exp_core(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> LBool fails { KernelErr } {
     if !tc.ct_str_ok(ct) { return .Undef }
-    if (a.node(t) is .StrLit { .. }) && (a.node(s) is .App { fn_e, .. }) && a.is_const_named(fn_e, a.wk.string_of_list) {
+    if (a.node(t) is .StrLit { .. }) && (a.node(s) is .App { fn_e, .. }) && is_const_named_0(a, fn_e, a.wk.string_of_list) {
+        if tc.ct_str_unpinned(ct) { tc.used_unpinned_nat = true }
         let sc = str_lit_to_ctor(mut a, t)?
         let w = tc.whnf(ct, mut a, mut b, sc)?
         return to_lbool(tc.is_def_eq_core(ct, mut a, mut b, w, s)?)
@@ -1338,12 +1351,15 @@ priv fn Checker.is_def_eq_core_inner(mut tc: Checker, ct: ConstTable, mut a: Are
         if !(q0 is .Undef) { return q0 is .True }
 
         // Fast path for `decide` / proof by reflection (`t =?= Bool.true`).
-        if (!a.has_fvar(t) || tc.eager_reduce) && a.is_const_named(s, a.wk.bool_true) {
-            let wt = tc.whnf(ct, mut a, mut b, t)?
-            if a.is_const_named(wt, a.wk.bool_true) { return true }
-        } else if (!a.has_fvar(s) || tc.eager_reduce) && a.is_const_named(t, a.wk.bool_true) {
-            let ws = tc.whnf(ct, mut a, mut b, s)?
-            if a.is_const_named(ws, a.wk.bool_true) { return true }
+        // Requires canonical 0-universe `Bool` in scope and 0 universe levels on both sides.
+        if tc.ct_bool_ok(ct) {
+            if (!a.has_fvar(t) || tc.eager_reduce) && is_const_named_0(a, s, a.wk.bool_true) {
+                let wt = tc.whnf(ct, mut a, mut b, t)?
+                if wt == s || is_const_named_0(a, wt, a.wk.bool_true) { return true }
+            } else if (!a.has_fvar(s) || tc.eager_reduce) && is_const_named_0(a, t, a.wk.bool_true) {
+                let ws = tc.whnf(ct, mut a, mut b, s)?
+                if ws == t || is_const_named_0(a, ws, a.wk.bool_true) { return true }
+            }
         }
 
         let t_n = tc.whnf_core(ct, mut a, mut b, t, false, true)?
@@ -1395,6 +1411,6 @@ priv fn Checker.is_def_eq_core_inner(mut tc: Checker, ct: ConstTable, mut a: Are
 
 pub fn Checker.is_def_eq(mut tc: Checker, ct: ConstTable, mut a: Arena, mut b: Budget, t: ExprId, s: ExprId) -> bool fails { KernelErr } {
     let r = tc.is_def_eq_core(ct, mut a, mut b, t, s)?
-    if r { tc.eqv.union(t, s) }
+    if r { eqv_insert(mut tc.eqv, t, s) }
     r
 }

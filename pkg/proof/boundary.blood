@@ -26,11 +26,15 @@
 ///    `prop_name`, and (when present) the paired `sat_prop_name` /
 ///    `sat_proof_name` is a genuine positive witness: for
 ///    `Contracts.<sym>.{bir_valid,verified}` with `Specs.<sym>.{pre,post}` in
-///    `env`, `sat_prop` must contain (under outer `Exists` and `And` only) both
+///    `env`, `sat_prop` must contain (under canonical outer `Exists` and `And` only) both
 ///    `Specs.<sym>.pre a_0..a_{n-1}` and `Specs.<sym>.post a_0..a_{n-1} ...`
-///    with alpha-equal input arguments; for generic headlines, `sat_prop` must
-///    not be `True` and must share at least one non-logical constant with
-///    `prop_name`.
+///    with alpha-equal input arguments (and when `post`'s final return parameter
+///    is `Except _ _`, at least one matched pair must witness `Except.ok`; an
+///    orphan `pre` without `post` or vice versa is rejected). For generic
+///    headlines, `sat_prop` must not be defeq to `True` and must contain at
+///    least one substantive, strictly positive, non-reflexive conjunct sharing a
+///    non-foundation constant (or a `spec_prefixes` constant whenever `prop_name`
+///    reaches one) with `prop_name` (rejects e.g. `Eq Nat 0 0`, `Or`, `Pi`, `Not`).
 /// 6. **Deterministic `SPEC_LOCK`:** BLAKE3 over sorted structural `(Name, digest)`
 ///    of every constant in `spec_prefixes` and `contract_prefixes` (independent
 ///    of `proofs/` and `Thm` proof bodies).
@@ -215,6 +219,9 @@ priv fn check_headline_pair(
     let tc2 = Checker.new([], .All)
     let matches = tc2.is_def_eq(env.consts, mut env.arena, mut budget, tci.ty, pc) ?? false
     if !matches { violations.push("theorem `$proof_s` does not prove headline `$prop_s`") }
+    if pci.used_unpinned_nat || tci.used_unpinned_nat || tc.used_unpinned_nat || tc2.used_unpinned_nat {
+        violations.push("headline `$prop_s` / `$proof_s` relies on unpinned Nat/String reduction")
+    }
     for ax in tci.axioms {
         if check_axiom_allowed(env.consts, env.arena, ax, allowed) is .Some(why) {
             violations.push("headline proof `$proof_s` depends on $why")
@@ -222,27 +229,108 @@ priv fn check_headline_pair(
     }
 }
 
-priv fn contract_spec_stem(prop_s: str) -> Option<str> {
-    if !prop_s.starts_with("Contracts.") { return .None }
-    let rest = prop_s[10..prop_s.len()]
-    if rest.ends_with(".bir_valid") && rest.len() > 10 {
-        return .Some(rest[0..(rest.len() - 10)].clone())
+/// Structurally match `Contracts.<sym>.{bir_valid,verified}` on `pn` and return
+/// the paired `(Specs.<sym>.pre, Specs.<sym>.post)` `NameId`s (never via strings).
+priv fn contract_spec_pair(mut a: Arena, pn: NameId) -> Option<(NameId, NameId)> {
+    let .Str { pre: mid, s: suf } = a.name_at(pn) else { return .None }
+    if suf != "bir_valid" && suf != "verified" { return .None }
+    let segs: Vec<u32> = []
+    let cur = mid
+    while cur != NAME_ANON {
+        segs.push(cur.raw)
+        cur = match a.name_at(cur) {
+            .Anon => NAME_ANON
+            .Str { pre, .. } | .Num { pre, .. } => pre
+        }
     }
-    if rest.ends_with(".verified") && rest.len() > 9 {
-        return .Some(rest[0..(rest.len() - 9)].clone())
+    if segs.len() < 2u64 { return .None }
+    let root_id = NameId { raw: segs[segs.len() - 1] }
+    if !(a.name_at(root_id) is .Str { s: rs, .. } && rs == "Contracts") { return .None }
+    let acc = a.name_str(NAME_ANON, "Specs")
+    let i = segs.len() - 1
+    while i > 0 {
+        i -= 1
+        let node = a.name_at(NameId { raw: segs[i] }).to_owned()
+        acc = match node {
+            .Str { s, .. } => a.name_str(acc, s)
+            .Num { n, .. } => a.name_num(acc, n)
+            .Anon => return .None
+        }
     }
-    .None
+    .Some((a.name_str(acc, "pre"), a.name_str(acc, "post")))
 }
 
-priv fn collect_positive_conjuncts(a: Arena, root: ExprId, and_n: NameId, exists_n: NameId) -> Vec<ExprId> {
-    // Peel outer `Exists (fun x => ...)` binders (keeping one shared binder depth for alpha_eq),
-    // then flatten strictly positive `And` trees. Never descend into `Or`, `Pi`/`Not`, or `Iff`.
+/// Verify `And` is Lean 4's canonical 0-lparam, 2-param, 1-ctor `Prop` conjunction
+/// (so a forged `def And _ _ := True` cannot bypass `check_sat_pairing`).
+priv fn is_canonical_and(ct: ConstTable, mut a: Arena, and_n: NameId) -> bool {
+    let .Some(ai) = ct.find_idx(and_n) else { return false }
+    let aci = ct.entry(ai)
+    if aci.lparams.len() != 0 { return false }
+    let .Inductive { num_params: 2, num_indices: 0, ctors, .. } = aci.kind else { return false }
+    if ctors.len() != 1 { return false }
+    let .Some(ci) = ct.find_idx(ctors[0]) else { return false }
+    let cci = ct.entry(ci)
+    if cci.lparams.len() != 0 { return false }
+    let mark = arena_save(a)
+    let res: Result<bool, KernelErr> = try {
+        let prop = a.wk.prop_expr
+        let want_ty = a.mk_arrow(prop, a.mk_arrow(prop, prop)?)?
+        let b1 = a.mk_bvar(1)?; let b2 = a.mk_bvar(2)?; let b3 = a.mk_bvar(3)?
+        let ac = a.mk_const(and_n, [])?
+        let ret = a.mk_app_slice(ac, [b3, b2])?
+        let c3 = a.mk_pi(NAME_ANON, b1, ret, .Default)?
+        let c2 = a.mk_pi(NAME_ANON, b1, c3, .Default)?
+        let c1 = a.mk_pi(NAME_ANON, prop, c2, .Implicit)?
+        let c0 = a.mk_pi(NAME_ANON, prop, c1, .Implicit)?
+        a.alpha_eq(aci.ty, want_ty) && a.alpha_eq(cci.ty, c0)
+    }
+    arena_rollback(mut a, mark)
+    res is .Ok(true)
+}
+
+/// Verify `Exists` is Lean 4's canonical 1-lparam, 2-param, 1-ctor `Prop` existential.
+priv fn is_canonical_exists(ct: ConstTable, mut a: Arena, exists_n: NameId) -> bool {
+    let .Some(ei) = ct.find_idx(exists_n) else { return false }
+    let eci = ct.entry(ei)
+    if eci.lparams.len() != 1 { return false }
+    let .Inductive { num_params: 2, num_indices: 0, ctors, .. } = eci.kind else { return false }
+    if ctors.len() != 1 { return false }
+    let .Some(ci) = ct.find_idx(ctors[0]) else { return false }
+    let cci = ct.entry(ci)
+    if cci.lparams.len() != 1 { return false }
+    let mark = arena_save(a)
+    let res: Result<bool, KernelErr> = try {
+        let prop = a.wk.prop_expr
+        let u = a.mk_param(eci.lparams[0])
+        let su = a.mk_sort(u)?
+        let b0 = a.mk_bvar(0)?; let b1 = a.mk_bvar(1)?; let b2 = a.mk_bvar(2)?; let b3 = a.mk_bvar(3)?
+        let p_ty = a.mk_arrow(b0, prop)?
+        let want_ty = a.mk_pi(NAME_ANON, su, a.mk_pi(NAME_ANON, p_ty, prop, .Default)?, .Implicit)?
+        let cu = a.mk_param(cci.lparams[0])
+        let csu = a.mk_sort(cu)?
+        let ec = a.mk_const(exists_n, [cu])?
+        let ret = a.mk_app_slice(ec, [b3, b2])?
+        let pw = a.mk_app(b1, b0)?
+        let c3 = a.mk_pi(NAME_ANON, pw, ret, .Default)?
+        let c2 = a.mk_pi(NAME_ANON, b1, c3, .Default)?
+        let c1 = a.mk_pi(NAME_ANON, p_ty, c2, .Implicit)?
+        let c0 = a.mk_pi(NAME_ANON, csu, c1, .Implicit)?
+        a.alpha_eq(eci.ty, want_ty) && a.alpha_eq(cci.ty, c0)
+    }
+    arena_rollback(mut a, mark)
+    res is .Ok(true)
+}
+
+priv fn collect_positive_conjuncts(a: Arena, root: ExprId, and_n: Option<NameId>, exists_n: Option<NameId>) -> Vec<ExprId> {
+    // Peel canonical outer `Exists (fun x => ...)` binders (keeping one shared binder depth
+    // for alpha_eq), then flatten strictly positive canonical `And` trees. Never descend into
+    // `Or`, `Pi`/`Not`, or `Iff`.
     let cur = root
     let peeled: u32 = 0
-    while peeled < 64u32 {
+    while peeled < 64u32 && exists_n is .Some(en) {
         let args: Vec<ExprId> = []
         let fn_e = a.get_app_args(cur, mut args)
-        if a.is_const_named(fn_e, exists_n) && args.len() == 2 {
+        if a.node(fn_e) is .Const { name: cn, levels_len: 1, .. } && cn == en && args.len() == 2 {
             if a.node(args[1]) is .Lam { body, .. } {
                 cur = body; peeled += 1; continue
             }
@@ -255,7 +343,7 @@ priv fn collect_positive_conjuncts(a: Arena, root: ExprId, and_n: NameId, exists
         let e = stack.pop() catch { std.NotFound => break }
         let args: Vec<ExprId> = []
         let fn_e = a.get_app_args(e, mut args)
-        if a.is_const_named(fn_e, and_n) && args.len() == 2 {
+        if and_n is .Some(an) && is_const_named_0(a, fn_e, an) && args.len() == 2 {
             stack.push(args[1]); stack.push(args[0])
         } else {
             out.push(e)
@@ -264,25 +352,72 @@ priv fn collect_positive_conjuncts(a: Arena, root: ExprId, and_n: NameId, exists
     out
 }
 
-priv fn count_pi_arity(a: Arena, ty0: ExprId) -> u64 {
+priv fn pi_arity_and_last_dom(a: Arena, ty0: ExprId) -> (u64, Option<ExprId>) {
     let cur = ty0
     let n: u64 = 0
-    while a.node(cur) is .Pi { body, .. } {
-        n += 1; cur = body
+    let last: Option<ExprId> = .None
+    while a.node(cur) is .Pi { ty, body, .. } {
+        n += 1; last = .Some(ty); cur = body
     }
-    n
+    (n, last)
 }
 
-priv fn is_logical_connective(a: Arena, n: NameId) -> bool {
-    let s = a.format_name(n)
-    s == "True" || s == "False" || s == "And" || s == "Or" || s == "Not"
-        || s == "Exists" || s == "Eq" || s == "Iff" || s == "True.intro" || s == "Eq.refl"
+priv fn name_root_str(a: Arena, n: NameId) -> Option<str> {
+    if n == NAME_ANON { return .None }
+    let cur = n
+    loop () {
+        match a.name_at(cur) {
+            .Anon => return .None
+            .Str { pre, s } => if pre == NAME_ANON { return .Some(s.clone()) } else { cur = pre }
+            .Num { pre, .. } => if pre == NAME_ANON { return .None } else { cur = pre }
+        }
+    }
+}
+
+/// Structural root-segment filter for logical connectives and standard `Init`
+/// foundation types/ops so generic `sat_prop` cannot pass via `Eq Nat 0 0` or
+/// `Nat.le 0 0` without referencing a genuine domain/spec constant.
+priv fn is_foundation_const(a: Arena, n: NameId) -> bool {
+    let .Some(r) = name_root_str(a, n) else { return true }
+    r == "True" || r == "False" || r == "And" || r == "Or" || r == "Not"
+        || r == "Exists" || r == "Eq" || r == "HEq" || r == "Ne" || r == "Iff"
+        || r == "Nat" || r == "Int" || r == "Bool" || r == "List" || r == "Array"
+        || r == "ByteArray" || r == "Option" || r == "Prod" || r == "PProd"
+        || r == "PUnit" || r == "Unit" || r == "Empty" || r == "PEmpty"
+        || r == "Sum" || r == "PSum" || r == "Except" || r == "String" || r == "Char"
+        || r == "Fin" || r == "BitVec" || r == "UInt8" || r == "UInt16"
+        || r == "UInt32" || r == "UInt64" || r == "USize" || r == "Int8"
+        || r == "Int16" || r == "Int32" || r == "Int64" || r == "ISize"
+        || r == "Subtype" || r == "Sigma" || r == "PSigma" || r == "PLift"
+        || r == "ULift" || r == "Nonempty" || r == "Quot" || r == "Decidable"
+        || r == "OfNat" || r == "LE" || r == "LT" || r == "GE" || r == "GT"
+        || r == "BEq" || r == "Ord" || r == "Ordering" || r == "HAdd" || r == "HSub"
+        || r == "HMul" || r == "HDiv" || r == "HMod" || r == "HPow" || r == "Add"
+        || r == "Sub" || r == "Mul" || r == "Div" || r == "Mod" || r == "Pow"
+        || r == "Neg" || r == "ite" || r == "dite" || r == "cond" || r == "id"
+        || r == "Function" || r == "rfl" || r == "trivial"
+}
+
+priv fn is_top_name(a: Arena, n: NameId, want: str) -> bool {
+    a.name_at(n) is .Str { pre, s } && pre == NAME_ANON && s == want
+}
+
+priv fn is_except_ok_app(ct: ConstTable, a: Arena, e: ExprId, except_n: NameId, except_ok_n: NameId) -> bool {
+    let args: Vec<ExprId> = []
+    let fn_e = a.get_app_args(e, mut args)
+    if !(a.is_const_named(fn_e, except_ok_n) && args.len() == 3u64) { return false }
+    let .Some(ci) = ct.find_idx(except_ok_n) else { return false }
+    match ct.entry(ci).kind {
+        .Ctor { induct, .. } => induct == except_n
+        _ => false
+    }
 }
 
 priv fn check_sat_pairing(
     mut env: Env,
     prop_s: str,
     sat_s: str,
+    spec_prefs: [NameId],
     mut budget: Budget,
     mut violations: Vec<str>,
 ) {
@@ -291,46 +426,73 @@ priv fn check_sat_pairing(
     if env.consts.find_idx(pn) is .None { return }
     let .Some(si) = env.consts.find_idx(sn) else { return }
     let .Def { value: sval, .. } = env.consts.entry(si).kind else { return }
-    let and_n = env.arena.name_from_dotted("And")
-    let exists_n = env.arena.name_from_dotted("Exists")
+    let and_raw = env.arena.name_str(NAME_ANON, "And")
+    let exists_raw = env.arena.name_str(NAME_ANON, "Exists")
+    let and_opt: Option<NameId> = if is_canonical_and(env.consts, mut env.arena, and_raw) { .Some(and_raw) } else { .None }
+    let exists_opt: Option<NameId> = if is_canonical_exists(env.consts, mut env.arena, exists_raw) { .Some(exists_raw) } else { .None }
 
-    if contract_spec_stem(prop_s) is .Some(sym) {
-        let pre_n = env.arena.name_from_dotted("Specs.$sym.pre")
-        let post_n = env.arena.name_from_dotted("Specs.$sym.post")
-        if env.consts.find_idx(pre_n) is .Some(pre_i) && env.consts.find_idx(post_n) is .Some(post_i) {
-            let pre_ar = count_pi_arity(env.arena, env.consts.entry(pre_i).ty)
-            let post_ar = count_pi_arity(env.arena, env.consts.entry(post_i).ty)
-            let conjs = collect_positive_conjuncts(env.arena, sval, and_n, exists_n)
+    if contract_spec_pair(mut env.arena, pn) is .Some((pre_n, post_n)) {
+        let pre_o = env.consts.find_idx(pre_n)
+        let post_o = env.consts.find_idx(post_n)
+        if pre_o is .Some(_) || post_o is .Some(_) {
+            let (.Some(pre_i), .Some(post_i)) = (pre_o, post_o) else {
+                violations.push("satisfiable Prop `$sat_s` for `$prop_s`: missing paired `${env.arena.format_name(pre_n)}` or `${env.arena.format_name(post_n)}`")
+                return
+            }
+            let pre_ci = env.consts.entry(pre_i)
+            let post_ci = env.consts.entry(post_i)
+            if !pre_ci.is_def() || !post_ci.is_def() || pre_ci.lparams.len() != 0 || post_ci.lparams.len() != 0 {
+                violations.push("satisfiable Prop `$sat_s` for `$prop_s`: paired `pre`/`post` must be 0-lparam `def`s")
+                return
+            }
+            let (pre_ar, _) = pi_arity_and_last_dom(env.arena, pre_ci.ty)
+            let (post_ar, post_ret_dom) = pi_arity_and_last_dom(env.arena, post_ci.ty)
+            let except_n = env.arena.name_str(NAME_ANON, "Except")
+            let except_ok_n = env.arena.name_str(except_n, "ok")
+            let wants_ok = if post_ar > pre_ar && post_ret_dom is .Some(rd) {
+                env.arena.is_const_named(env.arena.get_app_fn(rd), except_n) && env.arena.get_app_num_args(rd) == 2u64
+            } else { false }
+            let conjs = collect_positive_conjuncts(env.arena, sval, and_opt, exists_opt)
             let pre_calls: Vec<Vec<ExprId>> = []
             let post_calls: Vec<Vec<ExprId>> = []
             for c in conjs {
                 let args: Vec<ExprId> = []
                 let fn_e = env.arena.get_app_args(c, mut args)
-                if env.arena.is_const_named(fn_e, pre_n) && args.len() == pre_ar {
+                if is_const_named_0(env.arena, fn_e, pre_n) && args.len() == pre_ar {
                     pre_calls.push(move args)
-                } else if env.arena.is_const_named(fn_e, post_n) && args.len() == post_ar && post_ar >= pre_ar {
+                } else if is_const_named_0(env.arena, fn_e, post_n) && args.len() == post_ar && post_ar >= pre_ar {
                     post_calls.push(move args)
                 }
             }
-            let matched = for pa in pre_calls {
-                let hit = for qa in post_calls {
+            let matched = false
+            let matched_ok = false
+            for pa in pre_calls {
+                for qa in post_calls {
                     let same = for k in 0..pre_ar {
                         if !env.arena.alpha_eq(pa[k], qa[k]) { break false }
                     } else { true }
-                    if same { break true }
-                } else { false }
-                if hit { break true }
-            } else { false }
+                    if same {
+                        matched = true
+                        if !wants_ok || is_except_ok_app(env.consts, env.arena, qa[post_ar - 1], except_n, except_ok_n) {
+                            matched_ok = true
+                        }
+                    }
+                }
+            }
             if !matched {
-                violations.push("satisfiable Prop `$sat_s` for `$prop_s` must positively assert both `Specs.$sym.pre` and `Specs.$sym.post` on matching input arguments")
+                violations.push("satisfiable Prop `$sat_s` for `$prop_s` must positively assert both `${env.arena.format_name(pre_n)}` and `${env.arena.format_name(post_n)}` on matching input arguments")
+            } else if !matched_ok {
+                violations.push("satisfiable Prop `$sat_s` for `$prop_s` returns `Except` and must include a matched positive `Except.ok` witness (not `Except.error`-only)")
             }
             return
         }
     }
 
-    // Generic headline pairing (e.g. external Lean specs): reject trivial `True` and
-    // require sharing at least one non-logical constant with `prop_s`.
-    let true_n = env.arena.name_from_dotted("True")
+    // Generic headline pairing (e.g. external Lean specs): reject trivial `True` /
+    // reflexive `Eq` / `Or` / `Pi` / `Not` / `Iff` and require at least one strictly
+    // positive conjunct referencing a shared non-foundation constant (and a shared
+    // `spec_prefixes` constant whenever `prop_s` reaches one).
+    let true_n = env.arena.name_str(NAME_ANON, "True")
     if env.consts.contains(true_n) {
         if (try env.arena.mk_const(true_n, [])) is .Ok(te) {
             let tc = Checker.new([], .All)
@@ -342,24 +504,54 @@ priv fn check_sat_pairing(
     }
     let p_refs: Set<u32> = Set.new()
     let p_stk: Vec<NameId> = [pn]
+    let p_has_spec = false
     while p_stk.len() > 0 && p_refs.len() < 4096 {
         let cur = p_stk.pop() catch { std.NotFound => break }
         if !p_refs.insert(cur.raw) { continue }
+        if cur != pn && has_any_name_prefix(env.arena, cur, spec_prefs) { p_has_spec = true }
         if env.consts.find_idx(cur) is .Some(ci_i) {
             for d in direct_refs(env.consts, env.arena, env.consts.entry(ci_i)) {
                 if !p_refs.contains(d.raw) { p_stk.push(d) }
             }
         }
     }
-    let s_seen: Set<u32> = Set.new()
-    let s_used: Set<u32> = Set.new()
-    env.arena.collect_consts(sval, mut s_seen, mut s_used)
-    let shared = for id in s_used.items_view() {
-        let nid = NameId { raw: id }
-        if !is_logical_connective(env.arena, nid) && p_refs.contains(id) { break true }
+    let conjs = collect_positive_conjuncts(env.arena, sval, and_opt, exists_opt)
+    let substantive = for c in conjs {
+        let args: Vec<ExprId> = []
+        let fn_e = env.arena.get_app_args(c, mut args)
+        let .Const { name: hn, .. } = env.arena.node(fn_e) else { continue }
+        if is_top_name(env.arena, hn, "True") || is_top_name(env.arena, hn, "False")
+            || is_top_name(env.arena, hn, "Or") || is_top_name(env.arena, hn, "Not")
+            || is_top_name(env.arena, hn, "Iff") || is_top_name(env.arena, hn, "And")
+            || is_top_name(env.arena, hn, "Exists") {
+            continue
+        }
+        let c_seen: Set<u32> = Set.new()
+        let c_used: Set<u32> = Set.new()
+        if (is_top_name(env.arena, hn, "Eq") || is_top_name(env.arena, hn, "Ne")) && args.len() == 3u64 {
+            if env.arena.alpha_eq(args[1], args[2]) { continue }
+            env.arena.collect_consts(args[1], mut c_seen, mut c_used)
+            env.arena.collect_consts(args[2], mut c_seen, mut c_used)
+        } else if is_top_name(env.arena, hn, "HEq") && args.len() == 4u64 {
+            if env.arena.alpha_eq(args[1], args[3]) { continue }
+            env.arena.collect_consts(args[1], mut c_seen, mut c_used)
+            env.arena.collect_consts(args[3], mut c_seen, mut c_used)
+        } else if is_top_name(env.arena, hn, "Eq") || is_top_name(env.arena, hn, "Ne") || is_top_name(env.arena, hn, "HEq") {
+            continue
+        } else {
+            env.arena.collect_consts(c, mut c_seen, mut c_used)
+        }
+        let hit = for id in c_used.items_view() {
+            let nid = NameId { raw: id }
+            if nid == pn || !p_refs.contains(id) { continue }
+            if is_foundation_const(env.arena, nid) { continue }
+            if p_has_spec && !has_any_name_prefix(env.arena, nid, spec_prefs) { continue }
+            break true
+        } else { false }
+        if hit { break true }
     } else { false }
-    if !shared {
-        violations.push("satisfiable Prop `$sat_s` shares no non-logical constant with headline `$prop_s`")
+    if !substantive {
+        violations.push("satisfiable Prop `$sat_s` has no substantive, strictly positive, non-reflexive witness sharing a domain/spec constant with headline `$prop_s`")
     }
 }
 
@@ -373,9 +565,11 @@ pub fn check_boundary(mut env: Env, policy: BoundaryPolicy, mut budget: Budget) 
     let contract_prefs = intern_prefixes(mut env.arena, policy.contract_prefixes.view_of())
     let forbid_prefs = intern_prefixes(mut env.arena, policy.forbidden_prefixes.view_of())
 
-    // 1. Scan all declared axioms (structural NameId + pinned full_digest).
+    // 1. Scan all declared axioms (structural NameId + pinned full_digest) and unpinned builtins.
+    let unpinned_count: u64 = 0u64
     for i in 0..env.consts.len() {
         let ci = env.consts.entry(i)
+        if ci.used_unpinned_nat { unpinned_count += 1u64 }
         if ci.is_axiom() {
             let nm = env.arena.format_name(ci.name)
             axioms_seen.push(nm.clone())
@@ -387,6 +581,9 @@ pub fn check_boundary(mut env: Env, policy: BoundaryPolicy, mut budget: Budget) 
                 }
             }
         }
+    }
+    if policy.check_all_env_axioms && unpinned_count > 0u64 {
+        violations.push("environment contains $unpinned_count declaration(s) using unpinned Nat/String reduction")
     }
     axioms_seen.sort_by(|x, y| std.Ord.cmp(x, y))
 
@@ -502,7 +699,7 @@ pub fn check_boundary(mut env: Env, policy: BoundaryPolicy, mut budget: Budget) 
         match (hl.sat_prop_name.clone(), hl.sat_proof_name.clone()) {
             (.Some(sp), .Some(st)) => {
                 check_headline_pair(mut env, sp, st, allowed, mut budget, mut violations)
-                check_sat_pairing(mut env, hl.prop_name, sp, mut budget, mut violations)
+                check_sat_pairing(mut env, hl.prop_name, sp, spec_prefs.view_of(), mut budget, mut violations)
             }
             (.Some(sp), .None) => violations.push("headline `${hl.prop_name}` specifies satisfiable Prop `$sp` without proof")
             (.None, .Some(_)) => violations.push("headline `${hl.prop_name}` specifies satisfiable proof without Prop")

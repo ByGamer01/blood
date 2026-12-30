@@ -201,6 +201,10 @@ pub struct WellKnown {
     pub quot_lift: NameId,
     pub quot_ind: NameId,
     pub eager_reduce: NameId,
+    pub out_param: NameId,
+    pub semi_out_param: NameId,
+    pub opt_param: NameId,
+    pub auto_param: NameId,
     pub propext: NameId,
     pub quot_sound: NameId,
     pub classical_choice: NameId,
@@ -429,6 +433,7 @@ priv fn dummy_wk() -> WellKnown {
         list_ty: z, list_nil: z, list_cons: z,
         eq: z, quot: z, quot_mk: z, quot_lift: z, quot_ind: z,
         eager_reduce: z, propext: z, quot_sound: z, classical_choice: z,
+        out_param: z, semi_out_param: z, opt_param: z, auto_param: z,
         sorry_ax: z, of_reduce_bool: z, of_reduce_nat: z, trust_compiler: z,
         u_name: z, v_name: z, motive: z, t_name: z,
         prop_expr: ez, dont_care: ez,
@@ -499,6 +504,10 @@ pub fn Arena.new(max_exprs: u32) -> Arena {
         quot_lift: a.name_str(quot, "lift"),
         quot_ind: a.name_str(quot, "ind"),
         eager_reduce: a.name_str(NAME_ANON, "eagerReduce"),
+        out_param: a.name_str(NAME_ANON, "outParam"),
+        semi_out_param: a.name_str(NAME_ANON, "semiOutParam"),
+        opt_param: a.name_str(NAME_ANON, "optParam"),
+        auto_param: a.name_str(NAME_ANON, "autoParam"),
         propext: a.name_str(NAME_ANON, "propext"),
         quot_sound: a.name_str(quot, "sound"),
         classical_choice: a.name_str(classical, "choice"),
@@ -657,6 +666,7 @@ priv fn push_escaped_name_seg(mut out: str, s: str) {
 
 pub fn Arena.format_name(a: Arena, n: NameId) -> str {
     if n == NAME_ANON { return "[anonymous]" }
+    if n.raw.to_u64() >= a.name_len() { return "<invalid-name:${n.raw}>" }
     let segs: Vec<u32> = []
     let cur = n
     while cur != NAME_ANON {

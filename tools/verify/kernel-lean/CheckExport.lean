@@ -19,22 +19,32 @@ Security invariants:
    since `lean4export` v3.1.0 emits `nondep: false`). With `--strict-anchor`,
    any declaration not matching a caller-supplied `--allow-unanchored-prefix P`
    must exist in the reference `.olean` environment.
-3. **Structural axiom gate:** matches allowed axioms by structural `Lean.Name`
-   (never `Name.toString`), unconditionally rejects `sorryAx`,
-   `Lean.ofReduceBool`, `Lean.ofReduceNat`, and `Lean.trustCompiler`, and
-   requires every standard axiom to match `Init`'s exact type and `levelParams`.
-4. **Strict framing:** requires `meta` on line 1 (only once, format `3.1.0` or
-   `3.0.0`), rejects unknown top-level record keys, validates uniform
+3. **Structural, type-pinned axiom gate:** matches allowed axioms by structural
+   `Lean.Name` (never `Name.toString`), unconditionally rejects `sorryAx`,
+   `Lean.ofReduceBool`, `Lean.ofReduceNat`, and `Lean.trustCompiler`, requires
+   every standard axiom to match `Init`'s exact type and `levelParams`, and
+   requires every custom `--allow-axiom NAME` to be anchored as an `axiom` in a
+   reference `.olean` loaded via `--anchor-module MOD` (transitively pinning its
+   exact `levelParams`, `type`, and referenced constants).
+4. **Strict framing & bounds checks:** requires `meta` on line 1 (only once,
+   format `3.1.0` or `3.0.0`), rejects unknown top-level record keys, rejects
+   out-of-bounds `in`/`il`/`ie` references and missing/duplicate/orphan
+   constructors (never falling back to `Inhabited.default`), validates uniform
    `levelParams`/`numParams` across mutual inductive types, and rejects empty
    (0-declaration) bundles.
-5. **`CheckContracts` boundary & headlines:** checks any `--headline` /
-   `--headlines-file` entries (including paired non-vacuity `sat_prop` shapes),
-   optionally requires positive-witness `Contracts.<sym>.satisfiable` theorems
-   for every `Specs.<sym>.post` (`--require-sat`, `--expect-contracts M`), and
-   runs an independent transitive-closure check over `--spec-prefix` (default
-   `Specs`), `--contract-prefix` (default `Contracts`), and headline roots
-   forbidding `Proofs`, `proofs`, `lib`, `test`, `Lean`, any extra
-   `--forbid-prefix`, and `opaque` (plus 0 axioms in spec prefixes).
+5. **`CheckContracts` boundary & headlines:** uses strictly structural
+   `Lean.Name` matching (never `Name.toString` prefix/suffix). Checks any
+   `--headline` / `--headlines-file` entries (including paired non-vacuity
+   `sat_prop` shapes: positive `Specs.<sym>.{pre,post}` on matching inputs with
+   no orphan `pre`/`post` and a matched `Except.ok` witness for
+   `Except`-returning contracts; or for generic headlines, a substantive,
+   strictly positive, non-reflexive conjunct sharing a non-`Init` constant — and
+   a `--spec-prefix` constant whenever the headline reaches one), optionally
+   checks paired `.satisfiable` theorems (`--require-sat`) and contract count
+   (`--expect-contracts`), and runs an independent transitive-closure check over
+   `--spec-prefix` (default `Specs`), `--contract-prefix` (default `Contracts`),
+   and headline roots forbidding `--forbid-prefix` (default `proofs`, `Proofs`,
+   `lib`, `test`, `Lean`) and `opaque` (plus 0 axioms in spec prefixes).
 -/
 
 open Lean
@@ -66,6 +76,16 @@ private def getNatArr (j : Json) (k : String) : IO (Array Nat) := do
       | .error e => throw (IO.userError s!"array elem not nat: {e}")
   | .error e => throw (IO.userError s!"key '{k}' not array: {e}")
 
+private def getAt {α : Type} (arr : Array α) (i : Nat) (what : String) (lineNo : Nat) : IO α :=
+  if h : i < arr.size then pure arr[i]
+  else throw (IO.userError s!"line {lineNo}: {what} index {i} out of bounds (len {arr.size})")
+
+private def getAtList {α : Type} (arr : Array α) (idxs : Array Nat) (what : String) (lineNo : Nat) : IO (List α) := do
+  let mut out : Array α := Array.mkEmpty idxs.size
+  for i in idxs do
+    out := out.push (← getAt arr i what lineNo)
+  pure out.toList
+
 private def checkOnlyKeys (j : Json) (allowed : List String) (lineNo : Nat) : IO Unit := do
   let .ok obj := j.getObj? | throw (IO.userError s!"line {lineNo}: expected JSON object")
   for (k, _) in obj.toList do
@@ -90,6 +110,35 @@ private def parseHints (j : Json) : IO ReducibilityHints :=
 private def dottedName (s : String) : Name :=
   (s.splitOn ".").foldl (fun acc p => .str acc p) .anonymous
 
+private def stripRootSeg? (root : String) : Name → Option Name
+  | .anonymous => none
+  | .str .anonymous s => if s == root then some .anonymous else none
+  | .str p s => (stripRootSeg? root p).map (fun r => .str r s)
+  | .num p i => (stripRootSeg? root p).map (fun r => .num r i)
+
+private def matchBracketName (root suf : String) (n : Name) : Option Name :=
+  match n with
+  | .str p s =>
+    if s == suf then
+      match stripRootSeg? root p with
+      | none | some .anonymous => none
+      | some sym => some sym
+    else none
+  | _ => none
+
+private def appendRelName (base : Name) : Name → Name
+  | .anonymous => base
+  | .str p s => .str (appendRelName base p) s
+  | .num p i => .num (appendRelName base p) i
+
+private def mkBracketName (root : String) (sym : Name) (suf : String) : Name :=
+  .str (appendRelName (.str .anonymous root) sym) suf
+
+private def isConst0 (e : Expr) (n : Name) : Bool :=
+  match e with
+  | .const cn [] => cn == n
+  | _ => false
+
 private def isNeverAllowedAxiom (n : Name) : Bool :=
   n == `sorryAx || n == `Lean.ofReduceBool || n == `Lean.ofReduceNat || n == `Lean.trustCompiler
 
@@ -111,58 +160,75 @@ private partial def exprEqModMeta (a b : Expr) : Bool :=
   | _, _ => false
 
 private def addChecked (env : Kernel.Environment) (d : Declaration) (label : String) : IO Kernel.Environment :=
-  -- Match Lean.Kernel.Environment.Replay.addDecl (maxHeartbeats = 0 across a whole-bundle replay,
-  -- avoiding cumulative single-command timeout while keeping maxRecDepth = 4096 and full kernel TC).
   match env.addDeclCore 0 4096 d none with
   | .ok env' => pure env'
   | .error ex => do
       let msg ← (ex.toMessageData {}).toString
       throw (IO.userError s!"Lean kernel REJECTED {label}: {msg}")
 
-private def stripSuffix? (s suf : String) : Option String :=
-  if s.endsWith suf then some ((s.dropEnd suf.length).toString) else none
-
-private def stripPrefix? (s pre : String) : Option String :=
-  if s.startsWith pre then some ((s.drop pre.length).toString) else none
-
 private partial def peelExists (e : Expr) (fuel : Nat := 64) : Expr :=
   if fuel == 0 then e else
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf `Exists && args.size == 2 then
-    match args[1]! with
-    | .lam _ _ body _ => peelExists body (fuel - 1)
-    | _ => e
-  else e
+  match e.getAppFn with
+  | .const `Exists [_] =>
+    if args.size == 2 then
+      match args[1]! with
+      | .lam _ _ body _ => peelExists body (fuel - 1)
+      | _ => e
+    else e
+  | _ => e
 
 private partial def flattenAnd (e : Expr) (acc : Array Expr := #[]) : Array Expr :=
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf `And && args.size == 2 then
+  if isConst0 e.getAppFn `And && args.size == 2 then
     flattenAnd args[1]! (flattenAnd args[0]! acc)
   else
     acc.push e
 
-private def countPi : Expr → Nat
-  | .forallE _ _ b _ => 1 + countPi b
-  | _ => 0
+private def piArityAndLastDom : Expr → Nat × Option Expr
+  | .forallE _ d b _ =>
+    let (n, last) := piArityAndLastDom b
+    (n + 1, match last with | some x => some x | none => some d)
+  | _ => (0, none)
 
-private def checkSatShape (env : Kernel.Environment) (sym : String) (sval : Expr) : IO Unit := do
-  let preN := dottedName s!"Specs.{sym}.pre"
-  let postN := dottedName s!"Specs.{sym}.post"
-  let some preCi := env.find? preN | throw (IO.userError s!"missing {preN}")
-  let some postCi := env.find? postN | throw (IO.userError s!"missing {postN}")
-  let preAr := countPi preCi.type
-  let postAr := countPi postCi.type
+private def checkSatShape (env : Kernel.Environment) (sym : Name) (sval : Expr) : Except String Unit := do
+  let preN := mkBracketName "Specs" sym "pre"
+  let postN := mkBracketName "Specs" sym "post"
+  let some (.defnInfo preCi) := env.find? preN | throw s!"missing/non-def {preN}"
+  let some (.defnInfo postCi) := env.find? postN | throw s!"missing/non-def {postN}"
+  if !preCi.levelParams.isEmpty || !postCi.levelParams.isEmpty then
+    throw s!"{preN}/{postN} must have 0 universe params"
+  let (preAr, _) := piArityAndLastDom preCi.type
+  let (postAr, retDom?) := piArityAndLastDom postCi.type
+  let wantsOk :=
+    if postAr > preAr then
+      match retDom? with
+      | some rd => rd.getAppFn.isConstOf `Except && rd.getAppNumArgs == 2
+      | none => false
+    else false
   let conjs := flattenAnd (peelExists sval)
   let mut pres : Array (Array Expr) := #[]
   let mut posts : Array (Array Expr) := #[]
   for c in conjs do
     let fn := c.getAppFn; let args := c.getAppArgs
-    if fn.isConstOf preN && args.size == preAr then pres := pres.push args
-    else if fn.isConstOf postN && args.size == postAr && postAr >= preAr then posts := posts.push args
-  let ok := pres.any fun pa => posts.any fun qa =>
-    (List.range preAr).all fun k => Expr.eqv pa[k]! qa[k]!
-  if !ok then
-    throw (IO.userError s!"Contracts.{sym}.satisfiable does not positively assert both {preN} and {postN} on matching inputs")
+    if isConst0 fn preN && args.size == preAr then pres := pres.push args
+    else if isConst0 fn postN && args.size == postAr && postAr >= preAr then posts := posts.push args
+  let mut matched := false
+  let mut matchedOk := false
+  for pa in pres do
+    for qa in posts do
+      if (List.range preAr).all (fun k => Expr.eqv pa[k]! qa[k]!) then
+        matched := true
+        if !wantsOk then
+          matchedOk := true
+        else
+          let rv := qa[postAr - 1]!
+          if rv.getAppFn.isConstOf `Except.ok && rv.getAppNumArgs == 3 then
+            matchedOk := true
+  if !matched then
+    throw s!"Contracts.{sym}.satisfiable does not positively assert both {preN} and {postN} on matching inputs"
+  if !matchedOk then
+    throw s!"Contracts.{sym}.satisfiable returns Except and lacks a matched positive Except.ok witness"
 
 private def directDeps (ci : ConstantInfo) : NameSet :=
   let base := ci.type.getUsedConstantsAsSet
@@ -185,6 +251,39 @@ private def bfs (env : Kernel.Environment) (roots : Array Name) : Std.HashSet Na
       for d in directDeps ci do
         if !vis.contains d then stk := stk.push d
   return vis
+
+private def checkGenericSat (env : Kernel.Environment) (initEnv : Environment) (specPrefs : Array Name) (pn sp : Name) (sval : Expr) : IO Unit := do
+  if sval == .const `True [] then
+    throw (IO.userError s!"satisfiable Prop {sp} for {pn} is trivially True")
+  let pReach := bfs env #[pn]
+  let pHasSpec := pReach.any fun n => n != pn && specPrefs.any (·.isPrefixOf n)
+  let bannedHeads : List Name := [`True, `False, `Or, `Not, `Iff, `And, `Exists]
+  let conjs := flattenAnd (peelExists sval)
+  let ok := conjs.any fun c =>
+    let fn := c.getAppFn; let args := c.getAppArgs
+    match fn with
+    | .const hn _ =>
+      if bannedHeads.contains hn then false
+      else
+        let used? : Option NameSet :=
+          if hn == `Eq || hn == `Ne then
+            if args.size == 3 && !Expr.eqv args[1]! args[2]! then
+              some (args[1]!.getUsedConstantsAsSet.union args[2]!.getUsedConstantsAsSet)
+            else none
+          else if hn == `HEq then
+            if args.size == 4 && !Expr.eqv args[1]! args[3]! then
+              some (args[1]!.getUsedConstantsAsSet.union args[3]!.getUsedConstantsAsSet)
+            else none
+          else some c.getUsedConstantsAsSet
+        match used? with
+        | none => false
+        | some used =>
+          used.any fun d =>
+            d != pn && pReach.contains d && !initEnv.contains d &&
+            (!pHasSpec || specPrefs.any (·.isPrefixOf d))
+    | _ => false
+  if !ok then
+    throw (IO.userError s!"satisfiable Prop {sp} has no substantive, strictly positive, non-reflexive witness sharing a domain/spec constant with {pn}")
 
 private def checkHeadline (env : Kernel.Environment) (propN thmN : Name) : IO Expr := do
   let some (.defnInfo pi) := env.find? propN | throw (IO.userError s!"missing/non-def headline Prop {propN}")
@@ -227,6 +326,8 @@ def main (args : List String) : IO Unit := do
     match it with
     | "--no-axioms" :: tl => allowed := []; customAx := true; it := tl
     | "--allow-axiom" :: nm :: tl =>
+        if nm.contains '=' then
+          throw (IO.userError s!"--allow-axiom '{nm}': pass NAME and pin its exact type/levelParams via --anchor-module MOD")
         if !customAx then allowed := []; customAx := true
         let n := dottedName nm
         if isNeverAllowedAxiom n then throw (IO.userError s!"cannot allow forbidden axiom {n}")
@@ -260,7 +361,16 @@ def main (args : List String) : IO Unit := do
     | [] => break
 
   initSearchPath (← findSysroot)
-  let refEnv ← importModules (anchorMods.map fun m => { module := m }) {} (trustLevel := 0)
+  let initEnv ← importModules #[{ module := `Init }] {} (trustLevel := 0)
+  let refEnv ← if anchorMods.size == 1 then pure initEnv
+    else importModules (anchorMods.map fun m => { module := m }) {} (trustLevel := 0)
+
+  for ax in allowed do
+    let src := if isStdAxiom ax then initEnv else refEnv
+    match src.find? ax with
+    | some (.axiomInfo _) => pure ()
+    | _ =>
+      throw (IO.userError s!"--allow-axiom `{ax}` is not anchored as an axiom in reference .olean (pass --anchor-module MOD to pin its exact type and levelParams)")
 
   let mut env : Kernel.Environment := (← mkEmptyEnvironment (trustLevel := 0)).toKernelEnv
   let mut names : Array Name := #[.anonymous]
@@ -310,58 +420,58 @@ def main (args : List String) : IO Unit := do
       if idx != names.size then throw (IO.userError s!"line {lineNo}: non-seq in {idx}")
       if let .ok so := j.getObjVal? "str" then
         checkOnlyKeys j ["in", "str"] lineNo
-        names := names.push (.str names[← getNat so "pre"]! (← getStr so "str"))
+        names := names.push (.str (← getAt names (← getNat so "pre") "name" lineNo) (← getStr so "str"))
       else if let .ok no := j.getObjVal? "num" then
         checkOnlyKeys j ["in", "num"] lineNo
-        names := names.push (.num names[← getNat no "pre"]! (← getNat no "i"))
+        names := names.push (.num (← getAt names (← getNat no "pre") "name" lineNo) (← getNat no "i"))
       else throw (IO.userError s!"line {lineNo}: bad name")
     else if let .ok idxJ := j.getObjVal? "il" then
       let .ok idx := idxJ.getNat? | throw (IO.userError s!"line {lineNo}: bad il")
       if idx != levels.size then throw (IO.userError s!"line {lineNo}: non-seq il {idx}")
       if (j.getObjVal? "succ").isOk then
         checkOnlyKeys j ["il", "succ"] lineNo
-        levels := levels.push (.succ levels[← getNat j "succ"]!)
+        levels := levels.push (.succ (← getAt levels (← getNat j "succ") "level" lineNo))
       else if (j.getObjVal? "max").isOk then
         checkOnlyKeys j ["il", "max"] lineNo
         let a ← getNatArr j "max"
         if a.size != 2 then throw (IO.userError s!"line {lineNo}: max expects 2 args")
-        levels := levels.push (.max levels[a[0]!]! levels[a[1]!]!)
+        levels := levels.push (.max (← getAt levels a[0]! "level" lineNo) (← getAt levels a[1]! "level" lineNo))
       else if (j.getObjVal? "imax").isOk then
         checkOnlyKeys j ["il", "imax"] lineNo
         let a ← getNatArr j "imax"
         if a.size != 2 then throw (IO.userError s!"line {lineNo}: imax expects 2 args")
-        levels := levels.push (.imax levels[a[0]!]! levels[a[1]!]!)
+        levels := levels.push (.imax (← getAt levels a[0]! "level" lineNo) (← getAt levels a[1]! "level" lineNo))
       else if (j.getObjVal? "param").isOk then
         checkOnlyKeys j ["il", "param"] lineNo
-        levels := levels.push (.param names[← getNat j "param"]!)
+        levels := levels.push (.param (← getAt names (← getNat j "param") "name" lineNo))
       else throw (IO.userError s!"line {lineNo}: bad level")
     else if let .ok idxJ := j.getObjVal? "ie" then
       let .ok idx := idxJ.getNat? | throw (IO.userError s!"line {lineNo}: bad ie")
       if idx != exprs.size then throw (IO.userError s!"line {lineNo}: non-seq ie {idx}")
       let e : Expr ←
         if (j.getObjVal? "bvar").isOk then checkOnlyKeys j ["ie", "bvar"] lineNo; pure (.bvar (← getNat j "bvar"))
-        else if (j.getObjVal? "sort").isOk then checkOnlyKeys j ["ie", "sort"] lineNo; pure (.sort levels[← getNat j "sort"]!)
+        else if (j.getObjVal? "sort").isOk then checkOnlyKeys j ["ie", "sort"] lineNo; pure (.sort (← getAt levels (← getNat j "sort") "level" lineNo))
         else if let .ok co := j.getObjVal? "const" then
           checkOnlyKeys j ["ie", "const"] lineNo
-          pure (.const names[← getNat co "name"]! ((← getNatArr co "us").toList.map (levels[·]!)))
+          pure (.const (← getAt names (← getNat co "name") "name" lineNo) (← getAtList levels (← getNatArr co "us") "level" lineNo))
         else if let .ok ao := j.getObjVal? "app" then
           checkOnlyKeys j ["ie", "app"] lineNo
-          pure (.app exprs[← getNat ao "fn"]! exprs[← getNat ao "arg"]!)
+          pure (.app (← getAt exprs (← getNat ao "fn") "expr" lineNo) (← getAt exprs (← getNat ao "arg") "expr" lineNo))
         else if let .ok lo := j.getObjVal? "lam" then
           checkOnlyKeys j ["ie", "lam"] lineNo
-          pure (.lam names[← getNat lo "name"]! exprs[← getNat lo "type"]! exprs[← getNat lo "body"]! (← parseBI (← getStr lo "binderInfo")))
+          pure (.lam (← getAt names (← getNat lo "name") "name" lineNo) (← getAt exprs (← getNat lo "type") "expr" lineNo) (← getAt exprs (← getNat lo "body") "expr" lineNo) (← parseBI (← getStr lo "binderInfo")))
         else if let .ok po := j.getObjVal? "forallE" then
           checkOnlyKeys j ["ie", "forallE"] lineNo
-          pure (.forallE names[← getNat po "name"]! exprs[← getNat po "type"]! exprs[← getNat po "body"]! (← parseBI (← getStr po "binderInfo")))
+          pure (.forallE (← getAt names (← getNat po "name") "name" lineNo) (← getAt exprs (← getNat po "type") "expr" lineNo) (← getAt exprs (← getNat po "body") "expr" lineNo) (← parseBI (← getStr po "binderInfo")))
         else if let .ok lo := j.getObjVal? "letE" then
           checkOnlyKeys j ["ie", "letE"] lineNo
           let nd ← match lo.getObjVal? "nondep" with
             | .ok v => match v.getBool? with | .ok b => pure b | .error e => throw (IO.userError e)
             | .error _ => pure false
-          pure (.letE names[← getNat lo "name"]! exprs[← getNat lo "type"]! exprs[← getNat lo "value"]! exprs[← getNat lo "body"]! nd)
+          pure (.letE (← getAt names (← getNat lo "name") "name" lineNo) (← getAt exprs (← getNat lo "type") "expr" lineNo) (← getAt exprs (← getNat lo "value") "expr" lineNo) (← getAt exprs (← getNat lo "body") "expr" lineNo) nd)
         else if let .ok po := j.getObjVal? "proj" then
           checkOnlyKeys j ["ie", "proj"] lineNo
-          pure (.proj names[← getNat po "typeName"]! (← getNat po "idx") exprs[← getNat po "struct"]!)
+          pure (.proj (← getAt names (← getNat po "typeName") "name" lineNo) (← getNat po "idx") (← getAt exprs (← getNat po "struct") "expr" lineNo))
         else if (j.getObjVal? "natVal").isOk then
           checkOnlyKeys j ["ie", "natVal"] lineNo
           let s ← getStr j "natVal"
@@ -374,26 +484,31 @@ def main (args : List String) : IO Unit := do
       exprs := exprs.push e
     else if let .ok ao := j.getObjVal? "axiom" then
       checkOnlyKeys j ["axiom"] lineNo
-      let nm := names[← getNat ao "name"]!
-      let lps := (← getNatArr ao "levelParams").toList.map (names[·]!)
-      let ty := exprs[← getNat ao "type"]!
+      let nm ← getAt names (← getNat ao "name") "name" lineNo
+      let lps ← getAtList names (← getNatArr ao "levelParams") "name" lineNo
+      let ty ← getAt exprs (← getNat ao "type") "expr" lineNo
       if (← getBool ao "isUnsafe") then throw (IO.userError s!"unsafe axiom {nm}")
       if isNeverAllowedAxiom nm then throw (IO.userError s!"forbidden axiom {nm}")
       if !allowed.contains nm then throw (IO.userError s!"disallowed axiom {nm}")
-      let hit ← checkAnchor nm fun ci => match ci with
+      let axOk (ci : ConstantInfo) : Bool := match ci with
         | .axiomInfo i => lps == i.levelParams && exprEqModMeta ty i.type
         | _ => false
-      if isStdAxiom nm && !hit then
-        throw (IO.userError s!"standard axiom {nm} missing from reference Init environment")
-      if hit then anchored := anchored + 1
+      if isStdAxiom nm then
+        match initEnv.find? nm with
+        | some ci => if !axOk ci then throw (IO.userError s!"ANCHOR MISMATCH: standard axiom `{nm}` disagrees with Init")
+        | none => throw (IO.userError s!"standard axiom {nm} missing from reference Init environment")
+      let hit ← checkAnchor nm axOk
+      if !hit then
+        throw (IO.userError s!"UNANCHORED axiom `{nm}`: must match reference .olean via --anchor-module")
+      anchored := anchored + 1
       env ← addChecked env (.axiomDecl { name := nm, levelParams := lps, type := ty, isUnsafe := false }) nm.toString
       axioms := axioms.push nm; order := order.push nm; decls := decls + 1
     else if let .ok do_ := j.getObjVal? "def" then
       checkOnlyKeys j ["def"] lineNo
-      let nm := names[← getNat do_ "name"]!
-      let lps := (← getNatArr do_ "levelParams").toList.map (names[·]!)
-      let ty := exprs[← getNat do_ "type"]!
-      let val := exprs[← getNat do_ "value"]!
+      let nm ← getAt names (← getNat do_ "name") "name" lineNo
+      let lps ← getAtList names (← getNatArr do_ "levelParams") "name" lineNo
+      let ty ← getAt exprs (← getNat do_ "type") "expr" lineNo
+      let val ← getAt exprs (← getNat do_ "value") "expr" lineNo
       let hints ← parseHints (← getObj do_ "hints")
       let safety ← getStr do_ "safety"
       if safety != "safe" then throw (IO.userError s!"non-safe def {nm}: {safety}")
@@ -404,10 +519,10 @@ def main (args : List String) : IO Unit := do
       order := order.push nm; decls := decls + 1
     else if let .ok to_ := j.getObjVal? "thm" then
       checkOnlyKeys j ["thm"] lineNo
-      let nm := names[← getNat to_ "name"]!
-      let lps := (← getNatArr to_ "levelParams").toList.map (names[·]!)
-      let ty := exprs[← getNat to_ "type"]!
-      let val := exprs[← getNat to_ "value"]!
+      let nm ← getAt names (← getNat to_ "name") "name" lineNo
+      let lps ← getAtList names (← getNatArr to_ "levelParams") "name" lineNo
+      let ty ← getAt exprs (← getNat to_ "type") "expr" lineNo
+      let val ← getAt exprs (← getNat to_ "value") "expr" lineNo
       if (← checkAnchor nm fun ci => match ci with
           | .thmInfo i => lps == i.levelParams && exprEqModMeta ty i.type
           | _ => false) then anchored := anchored + 1
@@ -415,10 +530,10 @@ def main (args : List String) : IO Unit := do
       order := order.push nm; decls := decls + 1
     else if let .ok oo := j.getObjVal? "opaque" then
       checkOnlyKeys j ["opaque"] lineNo
-      let nm := names[← getNat oo "name"]!
-      let lps := (← getNatArr oo "levelParams").toList.map (names[·]!)
-      let ty := exprs[← getNat oo "type"]!
-      let val := exprs[← getNat oo "value"]!
+      let nm ← getAt names (← getNat oo "name") "name" lineNo
+      let lps ← getAtList names (← getNatArr oo "levelParams") "name" lineNo
+      let ty ← getAt exprs (← getNat oo "type") "expr" lineNo
+      let val ← getAt exprs (← getNat oo "value") "expr" lineNo
       if (← getBool oo "isUnsafe") then throw (IO.userError s!"unsafe opaque {nm}")
       if (← checkAnchor nm fun ci => match ci with
           | .opaqueInfo i => lps == i.levelParams && exprEqModMeta ty i.type
@@ -427,7 +542,7 @@ def main (args : List String) : IO Unit := do
       order := order.push nm; decls := decls + 1
     else if let .ok qo := j.getObjVal? "quot" then
       checkOnlyKeys j ["quot"] lineNo
-      let qn := names[← getNat qo "name"]!
+      let qn ← getAt names (← getNat qo "name") "name" lineNo
       if qn != `Quot && qn != `Quot.mk && qn != `Quot.lift && qn != `Quot.ind then
         throw (IO.userError s!"line {lineNo}: unexpected quot name {qn}")
       if !quotDone then
@@ -441,21 +556,28 @@ def main (args : List String) : IO Unit := do
       let mut cmap : NameMap Expr := {}
       for c in cs do
         if (← getBool c "isUnsafe") then throw (IO.userError "unsafe ctor")
-        cmap := cmap.insert names[← getNat c "name"]! exprs[← getNat c "type"]!
-      let lps := (← getNatArr ts[0]! "levelParams").toList.map (names[·]!)
+        let cn ← getAt names (← getNat c "name") "name" lineNo
+        if cmap.contains cn then throw (IO.userError s!"line {lineNo}: duplicate ctor {cn}")
+        cmap := cmap.insert cn (← getAt exprs (← getNat c "type") "expr" lineNo)
+      let lps ← getAtList names (← getNatArr ts[0]! "levelParams") "name" lineNo
       let np ← getNat ts[0]! "numParams"
       let mut itypes : List InductiveType := []
+      let mut totalCtors : Nat := 0
       for t in ts do
         if (← getBool t "isUnsafe") then throw (IO.userError "unsafe inductive")
-        let tlps := (← getNatArr t "levelParams").toList.map (names[·]!)
+        let tlps ← getAtList names (← getNatArr t "levelParams") "name" lineNo
         let tnp ← getNat t "numParams"
         let tni ← getNat t "numIndices"
         if tlps != lps || tnp != np then
           throw (IO.userError s!"line {lineNo}: inconsistent mutual inductive levelParams/numParams")
-        let tn := names[← getNat t "name"]!
-        let tty := exprs[← getNat t "type"]!
-        let cns := (← getNatArr t "ctors").toList.map (names[·]!)
-        let ctors := cns.map fun cn => ({ name := cn, type := cmap.get! cn } : Constructor)
+        let tn ← getAt names (← getNat t "name") "name" lineNo
+        let tty ← getAt exprs (← getNat t "type") "expr" lineNo
+        let cns ← getAtList names (← getNatArr t "ctors") "name" lineNo
+        let mut ctors : List Constructor := []
+        for cn in cns do
+          let some cty := cmap.find? cn | throw (IO.userError s!"line {lineNo}: missing ctor {cn}")
+          ctors := ctors ++ [{ name := cn, type := cty }]
+          totalCtors := totalCtors + 1
         if (← checkAnchor tn fun ci => match ci with
             | .inductInfo i =>
               tlps == i.levelParams && tnp == i.numParams && tni == i.numIndices &&
@@ -466,6 +588,8 @@ def main (args : List String) : IO Unit := do
             | _ => false) then anchored := anchored + 1
         itypes := itypes ++ [{ name := tn, type := tty, ctors }]
         order := order.push tn
+      if totalCtors != cs.size then
+        throw (IO.userError s!"line {lineNo}: unreferenced constructor(s) in inductive block")
       env ← addChecked env (.inductDecl lps np itypes false) itypes.head!.name.toString
       decls := decls + 1
     else
@@ -474,36 +598,32 @@ def main (args : List String) : IO Unit := do
   if decls == 0 then
     throw (IO.userError "empty NDJSON bundle (0 declarations)")
 
-  -- Explicit headlines + boundary roots
   let mut hlRoots : Array Name := #[]
+  let mut auditErrs : Array String := #[]
   for (pn, tn, sat?) in headlines do
     let _ ← checkHeadline env pn tn
     hlRoots := hlRoots.push pn
     if let some (sp, st) := sat? then
       let sval ← checkHeadline env sp st
       hlRoots := hlRoots.push sp
-      let ps := pn.toString
+      let sym? := (matchBracketName "Contracts" "bir_valid" pn).orElse
+        (fun _ => matchBracketName "Contracts" "verified" pn)
       let mut checkedSpec := false
-      if let some rest := stripPrefix? ps "Contracts." then
-        if let some sym := stripSuffix? rest ".verified" then
-          if (env.find? (dottedName s!"Specs.{sym}.pre")).isSome then
-            checkSatShape env sym sval
-            checkedSpec := true
+      if let some sym := sym? then
+        let hasPre := (env.find? (mkBracketName "Specs" sym "pre")).isSome
+        let hasPost := (env.find? (mkBracketName "Specs" sym "post")).isSome
+        if hasPre || hasPost then
+          if let .error msg := checkSatShape env sym sval then
+            auditErrs := auditErrs.push msg
+          checkedSpec := true
       if !checkedSpec then
-        if sval == .const `True [] then
-          throw (IO.userError s!"satisfiable Prop {sp} for {pn} is trivially True")
-        let pReach := bfs env #[pn]
-        let logic : List Name := [`True, `False, `And, `Or, `Not, `Exists, `Eq, `Iff, `True.intro, `Eq.refl]
-        let shared := sval.getUsedConstantsAsSet.toList.any fun c => !logic.contains c && pReach.contains c
-        if !shared then
-          throw (IO.userError s!"satisfiable Prop {sp} shares no non-logical constant with {pn}")
+        checkGenericSat env initEnv specPrefs pn sp sval
 
-  -- Independent CheckContracts transitive closure over spec/contract prefixes + headlines
   let specRoots := order.filter fun n => specPrefs.any (·.isPrefixOf n)
   let stmtRoots := (order.filter fun n => specPrefs.any (·.isPrefixOf n) || contractPrefs.any (·.isPrefixOf n)) ++ hlRoots
   for n in bfs env specRoots do
     if let some (.axiomInfo _) := env.find? n then
-      throw (IO.userError s!"BOUNDARY: Specs.* transitively reaches axiom {n}")
+      throw (IO.userError s!"BOUNDARY: spec prefix transitively reaches axiom {n}")
   for n in bfs env stmtRoots do
     if forbidPrefs.any (·.isPrefixOf n) then
       throw (IO.userError s!"BOUNDARY: statement/headline transitively reaches forbidden {n}")
@@ -518,17 +638,27 @@ def main (args : List String) : IO Unit := do
   let mut satCnt := 0
   if reqSat || expectContracts.isSome then
     for nm in order do
-      if let some rest := stripPrefix? nm.toString "Specs." then
-        if let some sym := stripSuffix? rest ".post" then
-          contractCnt := contractCnt + 1
-          let sp := dottedName s!"Contracts.{sym}.satisfiable"
-          let st := dottedName s!"Proofs.{sym}.satisfiable"
-          if (env.find? sp).isSome || reqSat then
-            let sval ← checkHeadline env sp st
-            checkSatShape env sym sval
-            satCnt := satCnt + 1
+      if let some sym := matchBracketName "Specs" "pre" nm then
+        let postN := mkBracketName "Specs" sym "post"
+        if (env.find? postN).isNone then
+          auditErrs := auditErrs.push s!"BOUNDARY: orphan {nm} without {postN}"
+      if let some sym := matchBracketName "Specs" "post" nm then
+        contractCnt := contractCnt + 1
+        let preN := mkBracketName "Specs" sym "pre"
+        if (env.find? preN).isNone then
+          auditErrs := auditErrs.push s!"BOUNDARY: orphan {nm} without {preN}"
+        let sp := mkBracketName "Contracts" sym "satisfiable"
+        let st := mkBracketName "Proofs" sym "satisfiable"
+        if (env.find? sp).isSome || (env.find? st).isSome || reqSat then
+          let sval ← checkHeadline env sp st
+          match checkSatShape env sym sval with
+          | .ok () => satCnt := satCnt + 1
+          | .error msg => auditErrs := auditErrs.push msg
     if let some ec := expectContracts then
       if contractCnt != ec then
-        throw (IO.userError s!"BOUNDARY: expected {ec} Specs.*.post contracts, found {contractCnt}")
+        auditErrs := auditErrs.push s!"BOUNDARY: expected {ec} Specs.*.post contracts, found {contractCnt}"
+
+  if !auditErrs.isEmpty then
+    throw (IO.userError ("\n".intercalate (auditErrs.toList.eraseDups)))
 
   IO.println s!"LEAN_KERNEL_OK lines={lineNo} decls={decls} anchored={anchored} contracts={contractCnt} sat={satCnt} headlines={headlines.size} axioms={axioms.toList}"

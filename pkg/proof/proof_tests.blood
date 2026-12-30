@@ -279,20 +279,27 @@ test "cic: ndjson + .bproof round-trip, tamper rejection, and CheckContracts" {
     let nat_e = env.arena.mk_const(env.arena.wk.nat, [])?
     let z_e = env.arena.mk_const(env.arena.wk.nat_zero, [])?
     let eq_c = env.arena.mk_const(env.arena.wk.eq, [LEVEL_ONE])?
-    let eq00 = env.arena.mk_app_slice(eq_c, [nat_e, z_e, z_e])?
     let refl_c = env.arena.mk_const(env.arena.name_from_dotted("Eq.refl"), [LEVEL_ONE])?
     let refl0 = env.arena.mk_app_slice(refl_c, [nat_e, z_e])?
     let _ = intro_e
+    let iz_n = env.arena.name_from_dotted("Specs.is_zero")
+    let iz_ty = env.arena.mk_arrow(nat_e, prop)?
+    let bv0 = env.arena.mk_bvar(0)?
+    let iz_val = env.arena.mk_lam(NAME_ANON, nat_e, env.arena.mk_app_slice(eq_c, [nat_e, bv0, z_e])?, .Default)?
+    let _ = env.add_def(iz_n, [], iz_ty, iz_val, .Regular { height: 1 }, .Safe, .All, mut b)?
+    let iz_c = env.arena.mk_const(iz_n, [])?
+    let iz0 = env.arena.mk_app(iz_c, z_e)?
     let hl_n = env.arena.name_from_dotted("Contracts.Ok")
     let sat_n = env.arena.name_from_dotted("Contracts.OkSat")
-    let _ = env.add_def(hl_n, [], prop, eq00, .Abbrev, .Safe, .All, mut b)?
-    let _ = env.add_def(sat_n, [], prop, eq00, .Abbrev, .Safe, .All, mut b)?
+    let _ = env.add_def(hl_n, [], prop, iz0, .Abbrev, .Safe, .All, mut b)?
+    let _ = env.add_def(sat_n, [], prop, iz0, .Abbrev, .Safe, .All, mut b)?
     let hl_c = env.arena.mk_const(hl_n, [])?
     let sat_c = env.arena.mk_const(sat_n, [])?
     let _ = env.add_thm(env.arena.name_from_dotted("Proofs.ok_proof"), [], hl_c, refl0, .All, mut b)?
     let _ = env.add_thm(env.arena.name_from_dotted("Proofs.ok_sat_proof"), [], sat_c, refl0, .All, mut b)?
 
     let pol = BoundaryPolicy {
+        spec_prefixes: ["Specs"],
         contract_prefixes: ["Contracts"],
         headlines: [HeadlineReq {
             prop_name: "Contracts.Ok", proof_name: "Proofs.ok_proof",
@@ -308,7 +315,7 @@ test "cic: ndjson + .bproof round-trip, tamper rejection, and CheckContracts" {
     let env2 = Env.new(65536)
     let nd_bs: [u8] = nd
     let rep2 = import_ndjson_into(mut env2, nd_bs, ImportOptions {}, mut b)?
-    assert rep2.thms == 2 && rep2.defs == 2
+    assert rep2.thms == 2 && rep2.defs == 3
     let br2 = check_boundary(mut env2, pol, mut b)
     assert br2.ok && br2.spec_lock == br.spec_lock
 
@@ -661,8 +668,8 @@ test "cic: red-team H1 regressions (axioms, String, dot-name, sat, headline leak
     assert check_boundary(mut e_cx, BoundaryPolicy { allowed_axioms: ["Custom.ax=${digest_hex(cx_r.full_digest())}"] }, mut b).ok
 
     // 2. Empty `String` inductive + dummy `String.ofList`/`Char.ofNat` cannot enable `StrLit`
-    //    (even in UnpinnedByType mode, and even with well-typed `String.ofList` in strict mode).
-    let e_str = Env.new(8192)
+    //    (even in unpinned bootstrap mode, and even with well-typed `String.ofList` in strict mode).
+    let e_str = Env.new_unpinned_bootstrap(8192)
     add_false_and_eq(mut e_str, mut b)?
     add_nat_and_bool(mut e_str, mut b)?
     let t0 = e_str.arena.mk_sort(LEVEL_ONE)?
@@ -686,7 +693,7 @@ test "cic: red-team H1 regressions (axioms, String, dot-name, sat, headline leak
     let _ = e_str.add_def(e_str.arena.wk.string_of_list, [], prop, fs, .Abbrev, .Safe, .All, mut b)?
     let _ = e_str.add_def(e_str.arena.wk.char_of_nat, [], prop, fs, .Abbrev, .Safe, .All, mut b)?
     assert !e_str.consts.is_str_ok()
-    e_str.set_nat_mode(.UnpinnedByType)
+    e_str.set_nat_mode(.Pinned)
     assert !e_str.consts.is_str_ok()
     let str_e = e_str.arena.mk_const(e_str.arena.wk.string_ty, [])?
     let srec = e_str.arena.mk_const(e_str.arena.name_from_dotted("String.rec"), [LEVEL_ZERO])?
@@ -695,22 +702,29 @@ test "cic: red-team H1 regressions (axioms, String, dot-name, sat, headline leak
     let spf = e_str.arena.mk_app_slice(srec, [smot, slit])?
     assert (try e_str.add_thm(e_str.arena.name_from_dotted("Proofs.boom"), [], fs, spf, .All, mut b)) is .Err(.InvalidLiteral { .. })
 
-    // 3. `set_nat_mode(.Disabled)` clears `nat_op_mask`; custom `pin_nat_op` marks `used_unpinned_nat`.
-    let e_nm = Env.new(8192)
+    // 3. Strict `Env.new` rejects forged `Nat.add`; `Env.new_unpinned_bootstrap` marks it
+    //    unpinned and `set_nat_mode(.Pinned | .Disabled)` permanently clears the unpinned bit.
+    let e_nm_s = Env.new(8192)
+    add_false_and_eq(mut e_nm_s, mut b)?
+    add_nat_and_bool(mut e_nm_s, mut b)?
+    let ns_e = e_nm_s.arena.mk_const(e_nm_s.arena.wk.nat, [])?
+    let ns_nnn = e_nm_s.arena.mk_arrow(ns_e, e_nm_s.arena.mk_arrow(ns_e, ns_e)?)?
+    let ns_z = e_nm_s.arena.mk_const(e_nm_s.arena.wk.nat_zero, [])?
+    let ns_fake = e_nm_s.arena.mk_lam(NAME_ANON, ns_e, e_nm_s.arena.mk_lam(NAME_ANON, ns_e, ns_z, .Default)?, .Default)?
+    let _ = e_nm_s.add_def(e_nm_s.arena.wk.nat_add, [], ns_nnn, ns_fake, .Regular { height: 1 }, .Safe, .All, mut b)?
+    assert !e_nm_s.consts.can_reduce_nat_bit(0u8) && !e_nm_s.consts.is_unpinned_nat_bit(0u8)
+
+    let e_nm = Env.new_unpinned_bootstrap(8192)
     add_false_and_eq(mut e_nm, mut b)?
     add_nat_and_bool(mut e_nm, mut b)?
     let nat_e = e_nm.arena.mk_const(e_nm.arena.wk.nat, [])?
     let nnn = e_nm.arena.mk_arrow(nat_e, e_nm.arena.mk_arrow(nat_e, nat_e)?)?
     let nz = e_nm.arena.mk_const(e_nm.arena.wk.nat_zero, [])?
     let fake_add = e_nm.arena.mk_lam(NAME_ANON, nat_e, e_nm.arena.mk_lam(NAME_ANON, nat_e, nz, .Default)?, .Default)?
-    let ar = e_nm.add_def(e_nm.arena.wk.nat_add, [], nnn, fake_add, .Regular { height: 1 }, .Safe, .All, mut b)?
-    assert !e_nm.consts.can_reduce_nat_bit(0u8)
-    e_nm.pin_nat_op(e_nm.arena.wk.nat_add, ar.full_digest())
+    let _ = e_nm.add_def(e_nm.arena.wk.nat_add, [], nnn, fake_add, .Regular { height: 1 }, .Safe, .All, mut b)?
     assert e_nm.consts.can_reduce_nat_bit(0u8) && e_nm.consts.is_unpinned_nat_bit(0u8)
-    e_nm.install_default_nat_pins()
+    e_nm.set_nat_mode(.Pinned)
     assert !e_nm.consts.can_reduce_nat_bit(0u8) && !e_nm.consts.is_unpinned_nat_bit(0u8)
-    e_nm.set_nat_mode(.UnpinnedByType)
-    assert e_nm.consts.can_reduce_nat_bit(0u8) && e_nm.consts.is_unpinned_nat_bit(0u8)
     e_nm.set_nat_mode(.Disabled)
     assert !e_nm.consts.can_reduce_nat_bit(0u8) && !e_nm.consts.is_unpinned_nat_bit(0u8)
 
@@ -1205,4 +1219,519 @@ test "cic: sealed batch handles reject foreign, duplicate, missing, and oob ThmO
     }
     let (e_bp3, _) = bb2.abort()
     assert e_bp3.len() == 0u64
+}
+
+test "cic: hardening regressions (Bool.true levels, fail-closed is_prop, batch ty alias, EqvCache, type annots, strict rec alpha_eq, transitive unpinned)" {
+    let b = Budget.default_budget()
+
+    // 1. `Bool.true` fast path must NOT equate `Bool.true.{0}` and `Bool.true.{1}`
+    //    (or fire without canonical `Bool` in scope).
+    let e_bt = Env.new(8192)
+    add_false_and_eq(mut e_bt, mut b)?
+    let u_n = e_bt.arena.wk.u_name
+    let u_l = e_bt.arena.mk_param(u_n)
+    let ssu = e_bt.arena.mk_sort(e_bt.arena.mk_succ(u_l))?
+    let _ = e_bt.add_axiom(e_bt.arena.wk.bool_true, [u_n], ssu, false, .All, mut b)?
+    assert !e_bt.is_bool_ok()
+    let bt0 = e_bt.arena.mk_const(e_bt.arena.wk.bool_true, [LEVEL_ZERO])?
+    let bt1 = e_bt.arena.mk_const(e_bt.arena.wk.bool_true, [LEVEL_ONE])?
+    let tc_bt = Checker.new([], .All)
+    assert !tc_bt.is_def_eq(e_bt.consts, mut e_bt.arena, mut b, bt0, bt1)?
+    // Even with a universe-polymorphic `axiom Bool.true.{u} : Prop`, `Eq Prop Bool.true.{0} Bool.true.{1}`
+    // cannot be proved by `Eq.refl`.
+    let e_bt2 = Env.new(8192)
+    add_false_and_eq(mut e_bt2, mut b)?
+    let prop2 = e_bt2.arena.wk.prop_expr
+    let _ = e_bt2.add_axiom(e_bt2.arena.wk.bool_true, [e_bt2.arena.wk.u_name], prop2, false, .All, mut b)?
+    let p0 = e_bt2.arena.mk_const(e_bt2.arena.wk.bool_true, [LEVEL_ZERO])?
+    let p1 = e_bt2.arena.mk_const(e_bt2.arena.wk.bool_true, [LEVEL_ONE])?
+    let eq1 = e_bt2.arena.mk_const(e_bt2.arena.wk.eq, [LEVEL_ONE])?
+    let refl1 = e_bt2.arena.mk_const(e_bt2.intern_dotted("Eq.refl"), [LEVEL_ONE])?
+    let bad_eq = e_bt2.arena.mk_app_slice(eq1, [prop2, p0, p1])?
+    let bad_rf = e_bt2.arena.mk_app_slice(refl1, [prop2, p0])?
+    assert (try e_bt2.add_thm(e_bt2.intern_dotted("bt_boom"), [], bad_eq, bad_rf, .All, mut b)) is .Err(.TypeMismatch { .. })
+    // Also verify `ConstScope` captures `bool_ok` as false before `Bool` is declared,
+    // and even with canonical `Bool`, forged 1-level `Bool.true.{0}` != `Bool.true.{1}`.
+    let e_bt3 = Env.new(8192)
+    let sc_before = ct_scope_snap(e_bt3.consts)
+    assert !sc_before.bool_ok
+    add_nat_and_bool(mut e_bt3, mut b)?
+    assert ct_scope_snap(e_bt3.consts).bool_ok
+    let f0 = e_bt3.arena.mk_const(e_bt3.arena.wk.bool_true, [LEVEL_ZERO])?
+    let f1 = e_bt3.arena.mk_const(e_bt3.arena.wk.bool_true, [LEVEL_ONE])?
+    let tc_bt3 = Checker.new([], .All)
+    assert !((try tc_bt3.is_def_eq(e_bt3.consts, mut e_bt3.arena, mut b, f0, f1)) is .Ok(true))
+
+    // 2. `is_prop` must fail closed under `UnfoldPolicy.Explicit` when a sort is hidden
+    //    behind a disallowed `Def` (cannot project `Bool` out of a `Prop` inductive,
+    //    nor eta-expand a `Prop` struct in `try_eta_struct_core` / `reduce_recursor`).
+    let e_ip = Env.new(8192)
+    add_false_and_eq(mut e_ip, mut b)?
+    add_nat_and_bool(mut e_ip, mut b)?
+    let ip_prop = e_ip.arena.wk.prop_expr
+    let ip_t0 = e_ip.arena.mk_sort(LEVEL_ONE)?
+    let hid_p_n = e_ip.intern_dotted("HiddenProp")
+    let _ = e_ip.add_def(hid_p_n, [], ip_t0, ip_prop, .Regular { height: 1 }, .Safe, .All, mut b)?
+    let hid_p = e_ip.arena.mk_const(hid_p_n, [])?
+    let box_n = e_ip.intern_dotted("PBox")
+    let box_mk = e_ip.intern_dotted("PBox.mk")
+    let box_c = e_ip.arena.mk_const(box_n, [])?
+    let bool_c = e_ip.arena.mk_const(e_ip.arena.wk.bool_ty, [])?
+    let box_mk_ty = e_ip.arena.mk_arrow(bool_c, box_c)?
+    e_ip.add_inductive([], 0, [IndTypeSpec { name: box_n, ty: hid_p, ctors: [CtorSpec { name: box_mk, ty: box_mk_ty }] }], false, .All, mut b)?
+    let bf = e_ip.arena.mk_const(e_ip.arena.wk.bool_false, [])?
+    let bt = e_ip.arena.mk_const(e_ip.arena.wk.bool_true, [])?
+    let mk_c = e_ip.arena.mk_const(box_mk, [])?
+    let p_false = e_ip.arena.mk_app(mk_c, bf)?
+    let p_true = e_ip.arena.mk_app(mk_c, bt)?
+    let proj0 = e_ip.arena.mk_proj(box_n, 0u32, p_false)?
+    let empty_pol = UnfoldPolicy.Explicit { allowed: Set.new() }
+    // Direct `is_prop` fails with `ExpectedSort` instead of returning `false`.
+    let tc_ip = Checker.new([], empty_pol)
+    assert (try tc_ip.is_prop(e_ip.consts, mut e_ip.arena, mut b, box_c)) is .Err(.ExpectedSort { .. })
+    // `add_def` projecting field 0 of `PBox` under `Explicit {}` MUST be rejected!
+    assert (try e_ip.add_def(e_ip.intern_dotted("leak"), [], bool_c, proj0, .Abbrev, .Safe, UnfoldPolicy.Explicit { allowed: Set.new() }, mut b)) is .Err(.InvalidProj { .. })
+    // `is_def_eq` of `PBox.mk false` and `PBox.mk true` under `Explicit {}` returns `false` (no proof irrel, no crash).
+    assert !tc_ip.is_def_eq(e_ip.consts, mut e_ip.arena, mut b, p_false, p_true)?
+    // `try_eta_struct_core` does not eta-expand an `fvar : PBox` when `HiddenProp` is stuck.
+    let x_nm = e_ip.intern_dotted("x")
+    let (_, fx) = tc_ip.lctx.push_decl(mut e_ip.arena, x_nm, box_c, .None, .Default)?
+    assert !tc_ip.is_def_eq(e_ip.consts, mut e_ip.arena, mut b, fx, p_false)?
+    // `reduce_recursor` does not eta-expand `fx : PBox` under `Explicit {}` (stays stuck on `PBox.rec`).
+    let prec = e_ip.arena.mk_const(e_ip.intern_dotted("PBox.rec"), [])?
+    let true_ip = e_ip.arena.mk_const(e_ip.intern_dotted("True"), [])?
+    let ti_ip = e_ip.arena.mk_const(e_ip.intern_dotted("True.intro"), [])?
+    let pmot = e_ip.arena.mk_lam(NAME_ANON, box_c, true_ip, .Default)?
+    let pmin = e_ip.arena.mk_lam(NAME_ANON, bool_c, ti_ip, .Default)?
+    let pr_app = e_ip.arena.mk_app_slice(prec, [pmot, pmin, fx])?
+    let pr_w = tc_ip.whnf(e_ip.consts, mut e_ip.arena, mut b, pr_app)?
+    let prec_n = e_ip.intern_dotted("PBox.rec")
+    assert e_ip.arena.is_const_named(e_ip.arena.get_app_fn(pr_w), prec_n)
+
+    // 3. `add_thm_dags_independent` / `ThmIndepBatch` overlay-aliasing `jb.ty` LCF exploit
+    //    and OOB `NameId` / `ExprId` across batch & `Env.add_*` entry points.
+    let e_al = Env.new(8192)
+    add_false_and_eq(mut e_al, mut b)?
+    let al_prop = e_al.arena.wk.prop_expr
+    let al_true = e_al.arena.mk_const(e_al.intern_dotted("True"), [])?
+    let al_false = e_al.arena.mk_const(e_al.intern_dotted("False"), [])?
+    let al_ti = e_al.arena.mk_const(e_al.intern_dotted("True.intro"), [])?
+    let ta_n = e_al.intern_dotted("TAlias")
+    let fa_n = e_al.intern_dotted("FAlias")
+    let _ = e_al.add_def(ta_n, [], al_prop, al_true, .Abbrev, .Safe, .All, mut b)?
+    let _ = e_al.add_def(fa_n, [], al_prop, al_false, .Abbrev, .Safe, .All, mut b)?
+    let j0_n = e_al.intern_dotted("j0")
+    let j1_n = e_al.intern_dotted("j1")
+    let j2_n = e_al.intern_dotted("j2")
+    let base_e = e_al.expr_count().to_u32()
+    // `dag_f` allocates `Const FAlias []` at `base_e`, then ends with `Const True.intro []`.
+    let dag_f: Vec<u8> = []
+    w_u8(mut dag_f, 1u8); w_var(mut dag_f, 0); w_str(mut dag_f, "FAlias")
+    w_u8(mut dag_f, 1u8); w_var(mut dag_f, 0); w_str(mut dag_f, "True")
+    w_u8(mut dag_f, 1u8); w_var(mut dag_f, 2); w_str(mut dag_f, "intro")
+    w_u8(mut dag_f, 12u8); w_var(mut dag_f, 1); w_var(mut dag_f, 0)
+    w_u8(mut dag_f, 12u8); w_var(mut dag_f, 3); w_var(mut dag_f, 0)
+    // `dag_t` allocates `Const TAlias []` at `base_e`, then ends with `Const True.intro []`.
+    let dag_t: Vec<u8> = []
+    w_u8(mut dag_t, 1u8); w_var(mut dag_t, 0); w_str(mut dag_t, "TAlias")
+    w_u8(mut dag_t, 1u8); w_var(mut dag_t, 0); w_str(mut dag_t, "True")
+    w_u8(mut dag_t, 1u8); w_var(mut dag_t, 2); w_str(mut dag_t, "intro")
+    w_u8(mut dag_t, 12u8); w_var(mut dag_t, 1); w_var(mut dag_t, 0)
+    w_u8(mut dag_t, 12u8); w_var(mut dag_t, 3); w_var(mut dag_t, 0)
+    let r_al = add_thm_dags_independent(mut e_al, [
+        ThmDagJob { name: j0_n, ty: al_true, proof_bytes: dag_f.clone() },
+        ThmDagJob { name: j1_n, ty: ExprId { raw: base_e }, proof_bytes: dag_t.clone() },
+        ThmDagJob { name: NameId { raw: 999999u32 }, ty: al_true, proof_bytes: dag_t.clone() },
+    ], true, mut b)
+    assert r_al.len() == 3
+    assert r_al[0] is .Ok(_)
+    assert r_al[1] is .Err(.Kernel { err: .InvalidId { .. }, .. })
+    assert r_al[2] is .Err(.Kernel { err: .InvalidId { .. }, .. })
+    assert e_al.find_idx(j1_n) is .None
+    // Same check via `ThmIndepBatch` and `ThmChainBatch` and `Env.add_*`.
+    let base_e2 = e_al.expr_count().to_u32()
+    let (e_al2, r_al2) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        indep_par(move e_al, [
+            ThmDagJob { name: j2_n, ty: ExprId { raw: base_e2 }, proof_bytes: dag_t.clone() },
+        ], true, mut b)
+    }
+    e_al = move e_al2
+    assert r_al2.len() == 1 && (r_al2[0] is .Err(.Kernel { err: .InvalidId { .. }, .. }))
+    assert (try add_thm_dags_chain(mut e_al, [
+        ThmDagJob { name: NameId { raw: 999999u32 }, ty: al_true, proof_bytes: dag_t.clone() },
+    ], false, mut b)) is .Err(.Kernel { err: .InvalidId { .. }, .. })
+    assert (try add_thm_dags_chain(mut e_al, [
+        ThmDagJob { name: j2_n, ty: ExprId { raw: base_e2 }, proof_bytes: dag_t },
+    ], false, mut b)) is .Err(.Kernel { err: .InvalidId { .. }, .. })
+    let bad_nm = NameId { raw: 999999u32 }
+    assert (try e_al.add_axiom(bad_nm, [], al_true, true, .All, mut b)) is .Err(.InvalidId { .. })
+    assert (try e_al.add_def(bad_nm, [], al_true, al_ti, .Abbrev, .Unsafe, .All, mut b)) is .Err(.InvalidId { .. })
+    assert (try e_al.add_opaque(bad_nm, [], al_true, al_ti, true, .All, mut b)) is .Err(.InvalidId { .. })
+    assert (try e_al.add_thm(j2_n, [bad_nm], al_true, al_ti, .All, mut b)) is .Err(.InvalidId { .. })
+    assert (try e_al.add_inductive([], 0, [IndTypeSpec { name: bad_nm, ty: al_prop, ctors: [] }], true, .All, mut b)) is .Err(.InvalidId { .. })
+    assert (try e_al.add_inductive([bad_nm], 0, [IndTypeSpec { name: j2_n, ty: al_prop, ctors: [] }], false, .All, mut b)) is .Err(.InvalidId { .. })
+
+    // 4. Defeq pair cache is symmetric and strictly non-transitive (no union-find).
+    let ec: Set<u64> = Set.new()
+    eqv_insert(mut ec, al_true, al_prop)
+    eqv_insert(mut ec, al_prop, al_false)
+    assert eqv_is_equiv(mut ec, e_al.arena, al_prop, al_true)
+    assert eqv_is_equiv(mut ec, e_al.arena, al_false, al_prop)
+    assert !eqv_is_equiv(mut ec, e_al.arena, al_true, al_false)
+
+    // 5. Verified `consume_type_annotations`: strips canonical `outParam`/`semiOutParam`/
+    //    `optParam`/`autoParam` from derived `.rec`, refuses forged/axiom-backed ones.
+    let e_an = Env.new(8192)
+    add_false_and_eq(mut e_an, mut b)?
+    add_nat_and_bool(mut e_an, mut b)?
+    let au_n = e_an.arena.wk.u_name
+    let au_l = e_an.arena.mk_param(au_n)
+    let asu = e_an.arena.mk_sort(au_l)?
+    let ab0 = e_an.arena.mk_bvar(0)?
+    let ab1 = e_an.arena.mk_bvar(1)?
+    let id1_ty = e_an.arena.mk_arrow(asu, asu)?
+    let id1_val = e_an.arena.mk_lam(NAME_ANON, asu, ab0, .Default)?
+    let _ = e_an.add_def(e_an.arena.wk.out_param, [au_n], id1_ty, id1_val, .Abbrev, .Safe, .All, mut b)?
+    let _ = e_an.add_def(e_an.arena.wk.semi_out_param, [au_n], id1_ty, id1_val, .Abbrev, .Safe, .All, mut b)?
+    let opt_ty = e_an.arena.mk_pi(NAME_ANON, asu, e_an.arena.mk_arrow(ab0, asu)?, .Default)?
+    let opt_val = e_an.arena.mk_lam(NAME_ANON, asu, e_an.arena.mk_lam(NAME_ANON, ab0, ab1, .Default)?, .Default)?
+    let _ = e_an.add_def(e_an.arena.wk.opt_param, [au_n], opt_ty, opt_val, .Abbrev, .Safe, .All, mut b)?
+    let an_nat = e_an.arena.mk_const(e_an.arena.wk.nat, [])?
+    let an_z = e_an.arena.mk_const(e_an.arena.wk.nat_zero, [])?
+    let an_t0 = e_an.arena.mk_sort(LEVEL_ONE)?
+    let op_c = e_an.arena.mk_const(e_an.arena.wk.out_param, [LEVEL_ONE])?
+    let opt_c = e_an.arena.mk_const(e_an.arena.wk.opt_param, [LEVEL_ONE])?
+    let opt_nat = e_an.arena.mk_app_slice(opt_c, [an_nat, an_z])?
+    let wrapped = e_an.arena.mk_app(op_c, opt_nat)?
+    let cls_n = e_an.intern_dotted("Cls")
+    let cls_mk = e_an.intern_dotted("Cls.mk")
+    let cls_ty = e_an.arena.mk_pi(NAME_ANON, wrapped, an_t0, .Default)?
+    let cls_c = e_an.arena.mk_const(cls_n, [])?
+    let cls_mk_ty = e_an.arena.mk_pi(NAME_ANON, wrapped, e_an.arena.mk_app(cls_c, ab0)?, .Default)?
+    e_an.add_inductive([], 1, [IndTypeSpec { name: cls_n, ty: cls_ty, ctors: [CtorSpec { name: cls_mk, ty: cls_mk_ty }] }], false, .All, mut b)?
+    let cls_rec_n = e_an.intern_dotted("Cls.rec")
+    let cls_rec_i = e_an.find_idx(cls_rec_n) ?? 0u64
+    let cls_rec_ty = e_an.entry(cls_rec_i).ty
+    assert !e_an.arena.contains_any_const(cls_rec_ty, [e_an.arena.wk.out_param, e_an.arena.wk.opt_param])
+    // Forged `def outParam.{u} (α : Sort u) : Sort 0 := False` and `axiom semiOutParam` are NOT stripped.
+    let e_fa = Env.new(8192)
+    add_false_and_eq(mut e_fa, mut b)?
+    let fu_n = e_fa.arena.wk.u_name
+    let fsu = e_fa.arena.mk_sort(e_fa.arena.mk_param(fu_n))?
+    let fprop = e_fa.arena.wk.prop_expr
+    let ftrue = e_fa.arena.mk_const(e_fa.intern_dotted("True"), [])?
+    let ffalse = e_fa.arena.mk_const(e_fa.intern_dotted("False"), [])?
+    let _ = e_fa.add_def(e_fa.arena.wk.out_param, [fu_n], e_fa.arena.mk_arrow(fsu, fprop)?, e_fa.arena.mk_lam(NAME_ANON, fsu, ffalse, .Default)?, .Abbrev, .Safe, .All, mut b)?
+    let _ = e_fa.add_axiom(e_fa.arena.wk.semi_out_param, [fu_n], e_fa.arena.mk_arrow(fsu, fsu)?, false, .All, mut b)?
+    let fop = e_fa.arena.mk_app(e_fa.arena.mk_const(e_fa.arena.wk.out_param, [LEVEL_ZERO])?, ftrue)?
+    let fsop = e_fa.arena.mk_app(e_fa.arena.mk_const(e_fa.arena.wk.semi_out_param, [LEVEL_ZERO])?, ftrue)?
+    assert consume_type_annotations(e_fa.consts, e_fa.arena, .All, fop) == fop
+    assert consume_type_annotations(e_fa.consts, e_fa.arena, .All, fsop) == fsop
+    // Axiom-tainted `autoParam` (even with identity body) is NOT stripped.
+    let ft0 = e_fa.arena.mk_sort(LEVEL_ONE)?
+    let tax_n = e_fa.intern_dotted("FakeSyntax")
+    let _ = e_fa.add_axiom(tax_n, [], ft0, false, .All, mut b)?
+    let tax_c = e_fa.arena.mk_const(tax_n, [])?
+    let fb1 = e_fa.arena.mk_bvar(1)?
+    let ap_ty = e_fa.arena.mk_pi(NAME_ANON, fsu, e_fa.arena.mk_arrow(tax_c, fsu)?, .Default)?
+    let ap_val = e_fa.arena.mk_lam(NAME_ANON, fsu, e_fa.arena.mk_lam(NAME_ANON, tax_c, fb1, .Default)?, .Default)?
+    let _ = e_fa.add_def(e_fa.arena.wk.auto_param, [fu_n], ap_ty, ap_val, .Abbrev, .Safe, .All, mut b)?
+    let fap = e_fa.arena.mk_app_slice(e_fa.arena.mk_const(e_fa.arena.wk.auto_param, [LEVEL_ZERO])?, [ftrue, ftrue])?
+    assert consume_type_annotations(e_fa.consts, e_fa.arena, .All, fap) == fap
+
+    // 6. `ndjson` rejects an exported recursor whose type is defeq (via `outParam`)
+    //    but NOT strictly `alpha_eq` to the kernel-derived recursor.
+    let bad_nd = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"version\":\"4.34.0-rc1\"}}}\n"
+    bad_nd.push("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"outParam\"}}\n")
+    bad_nd.push("{\"in\":2,\"str\":{\"pre\":0,\"str\":\"u\"}}\n")
+    bad_nd.push("{\"in\":3,\"str\":{\"pre\":0,\"str\":\"a\"}}\n")
+    bad_nd.push("{\"il\":1,\"param\":2}\n")
+    bad_nd.push("{\"ie\":0,\"sort\":1}\n")
+    bad_nd.push("{\"ie\":1,\"bvar\":0}\n")
+    bad_nd.push("{\"ie\":2,\"forallE\":{\"name\":3,\"type\":0,\"body\":0,\"binderInfo\":\"default\"}}\n")
+    bad_nd.push("{\"ie\":3,\"lam\":{\"name\":3,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n")
+    bad_nd.push("{\"def\":{\"name\":1,\"levelParams\":[2],\"type\":2,\"value\":3,\"hints\":\"abbrev\",\"safety\":\"safe\"}}\n")
+    bad_nd.push("{\"in\":4,\"str\":{\"pre\":0,\"str\":\"E\"}}\n")
+    bad_nd.push("{\"in\":5,\"str\":{\"pre\":4,\"str\":\"rec\"}}\n")
+    bad_nd.push("{\"il\":2,\"succ\":0}\n")
+    bad_nd.push("{\"ie\":4,\"sort\":0}\n")
+    bad_nd.push("{\"ie\":5,\"const\":{\"name\":1,\"us\":[2]}}\n")
+    bad_nd.push("{\"ie\":6,\"app\":{\"fn\":5,\"arg\":4}}\n")
+    bad_nd.push("{\"ie\":7,\"forallE\":{\"name\":3,\"type\":6,\"body\":4,\"binderInfo\":\"default\"}}\n")
+    bad_nd.push("{\"ie\":8,\"const\":{\"name\":4,\"us\":[]}}\n")
+    bad_nd.push("{\"ie\":9,\"app\":{\"fn\":8,\"arg\":1}}\n")
+    bad_nd.push("{\"ie\":10,\"forallE\":{\"name\":3,\"type\":9,\"body\":0,\"binderInfo\":\"default\"}}\n")
+    bad_nd.push("{\"ie\":11,\"bvar\":1}\n")
+    bad_nd.push("{\"ie\":12,\"app\":{\"fn\":8,\"arg\":11}}\n")
+    bad_nd.push("{\"ie\":13,\"app\":{\"fn\":11,\"arg\":1}}\n")
+    bad_nd.push("{\"ie\":14,\"forallE\":{\"name\":3,\"type\":12,\"body\":13,\"binderInfo\":\"default\"}}\n")
+    bad_nd.push("{\"ie\":15,\"forallE\":{\"name\":3,\"type\":10,\"body\":14,\"binderInfo\":\"default\"}}\n")
+    // Unstripped `outParam Prop` (ie 6) instead of `Prop` (ie 4) on `E.rec`'s param binder!
+    let good_nd = bad_nd.clone()
+    bad_nd.push("{\"ie\":16,\"forallE\":{\"name\":3,\"type\":6,\"body\":15,\"binderInfo\":\"implicit\"}}\n")
+    good_nd.push("{\"ie\":16,\"forallE\":{\"name\":3,\"type\":4,\"body\":15,\"binderInfo\":\"implicit\"}}\n")
+    let ind_ln = "{\"inductive\":{\"types\":[{\"name\":4,\"levelParams\":[],\"type\":7,\"numParams\":1,\"numIndices\":0,\"all\":[4],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[{\"name\":5,\"levelParams\":[2],\"type\":16,\"all\":[4],\"numParams\":1,\"numIndices\":0,\"numMotives\":1,\"numMinors\":0,\"rules\":[],\"k\":false,\"isUnsafe\":false}]}}\n"
+    bad_nd.push(ind_ln)
+    good_nd.push(ind_ln)
+    let e_nd = Env.new(8192)
+    let bad_nd_bs: [u8] = bad_nd
+    assert (try import_ndjson_into(mut e_nd, bad_nd_bs, ImportOptions {}, mut b)) is .Err(.Mismatch { .. })
+    let e_nd_ok = Env.new(8192)
+    let good_nd_bs: [u8] = good_nd
+    let _ = import_ndjson_into(mut e_nd_ok, good_nd_bs, ImportOptions {}, mut b)?
+
+    // 7. Transitive `used_unpinned_nat` cannot be laundered through `add_thm`, `add_def`,
+    //    `ThmIndepBatch`, `ThmChainBatch`, or parallel `BproofBatch` after switching to `.Disabled`.
+    let e_up = Env.new_unpinned_bootstrap(16384)
+    add_false_and_eq(mut e_up, mut b)?
+    add_nat_and_bool(mut e_up, mut b)?
+    let unat = e_up.arena.mk_const(e_up.arena.wk.nat, [])?
+    let unnn = e_up.arena.mk_arrow(unat, e_up.arena.mk_arrow(unat, unat)?)?
+    let uz = e_up.arena.mk_const(e_up.arena.wk.nat_zero, [])?
+    let ufake = e_up.arena.mk_lam(NAME_ANON, unat, e_up.arena.mk_lam(NAME_ANON, unat, uz, .Default)?, .Default)?
+    let _ = e_up.add_def(e_up.arena.wk.nat_add, [], unnn, ufake, .Regular { height: 1 }, .Safe, .All, mut b)?
+    let u1 = e_up.arena.mk_nat_u64(1u64)?
+    let u2 = e_up.arena.mk_nat_u64(2u64)?
+    let uadd = e_up.arena.mk_const(e_up.arena.wk.nat_add, [])?
+    let u1p1 = e_up.arena.mk_app_slice(uadd, [u1, u1])?
+    let ueq = e_up.arena.mk_const(e_up.arena.wk.eq, [LEVEL_ONE])?
+    let urefl = e_up.arena.mk_const(e_up.intern_dotted("Eq.refl"), [LEVEL_ONE])?
+    let stmt_112 = e_up.arena.mk_app_slice(ueq, [unat, u1p1, u2])?
+    let pf_112 = e_up.arena.mk_app_slice(urefl, [unat, u2])?
+    let bad_n = e_up.intern_dotted("bad_112")
+    let r_bad = e_up.add_thm(bad_n, [], stmt_112, pf_112, .All, mut b)?
+    assert r_bad.used_unpinned_nat()
+    // Flip back to strict `.Disabled` and try to launder `bad_112` through thm/def/batches.
+    e_up.set_nat_mode(.Disabled)
+    let bad_c = e_up.arena.mk_const(bad_n, [])?
+    let r_l1 = e_up.add_thm(e_up.intern_dotted("launder_thm"), [], stmt_112, bad_c, .All, mut b)?
+    assert r_l1.used_unpinned_nat()
+    let r_ld = e_up.add_def(e_up.intern_dotted("launder_def"), [], stmt_112, bad_c, .Regular { height: 1 }, .Safe, .All, mut b)?
+    assert r_ld.used_unpinned_nat()
+    let bad_dag = encode_expr_dag(e_up, bad_c)?
+    let li_n = e_up.intern_dotted("launder_ind")
+    let r_li = add_thm_dags_independent(mut e_up, [ThmDagJob { name: li_n, ty: stmt_112, proof_bytes: bad_dag.clone() }], true, mut b)
+    assert r_li.len() == 1 && (match r_li[0] { .Ok(rc) => rc.used_unpinned_nat(), .Err(_) => false })
+    let lc_n = e_up.intern_dotted("launder_ch")
+    let r_lc = add_thm_dags_chain(mut e_up, [ThmDagJob { name: lc_n, ty: stmt_112, proof_bytes: bad_dag }], true, mut b)?
+    assert r_lc.len() == 1 && r_lc[0].used_unpinned_nat()
+    assert e_up.has_unpinned_nat()
+    // Parallel `BproofBatch` replay in a bootstrap `Env` propagates `used_unpinned_nat` to `launder_thm` and `launder_def`.
+    let up_bp = encode_bproof(e_up)?
+    let bup = Budget.default_budget()
+    let (e_up2, up_res) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        decode_bp_par(Env.new_unpinned_bootstrap(16384), up_bp.clone(), false, mut bup)
+    }
+    let up_rep = up_res?
+    assert up_rep.used_unpinned_nat && e_up2.has_unpinned_nat()
+    for nm in ["bad_112", "launder_thm", "launder_def", "launder_ind", "launder_ch"] {
+        let nid = e_up2.intern_dotted(nm)
+        let idx = e_up2.find_idx(nid) ?? 0u64
+        assert e_up2.entry(idx).used_unpinned_nat
+    }
+    // And a strict `Env.new` rejects the forged `bad_112` bundle outright!
+    let e_strict = Env.new(16384)
+    let bs2 = Budget.default_budget()
+    assert (try decode_bp_det(mut e_strict, up_bp.view_of(), false, mut bs2)) is .Err(.Kernel { err: .TypeMismatch { .. }, .. })
+
+    // 8. Unpinned well-typed `String` literal in `Env.new_unpinned_bootstrap` stamps
+    //    `used_unpinned_nat` transitively (and is disabled in strict `Env.new`).
+    let e_su = Env.new_unpinned_bootstrap(16384)
+    add_false_and_eq(mut e_su, mut b)?
+    add_nat_and_bool(mut e_su, mut b)?
+    let su_t0 = e_su.arena.mk_sort(LEVEL_ONE)?
+    let su_un = e_su.arena.wk.u_name
+    let su_ul = e_su.arena.mk_param(su_un)
+    let su_tu = e_su.arena.mk_sort(e_su.arena.mk_succ(su_ul))?
+    let su_lc = e_su.arena.mk_const(e_su.arena.wk.list_ty, [su_ul])?
+    let sb0 = e_su.arena.mk_bvar(0)?; let sb1 = e_su.arena.mk_bvar(1)?; let sb2 = e_su.arena.mk_bvar(2)?
+    let su_nil = e_su.arena.mk_pi(NAME_ANON, su_tu, e_su.arena.mk_app(su_lc, sb0)?, .Implicit)?
+    let su_cons = e_su.arena.mk_pi(NAME_ANON, su_tu, e_su.arena.mk_arrow(sb0, e_su.arena.mk_arrow(e_su.arena.mk_app(su_lc, sb1)?, e_su.arena.mk_app(su_lc, sb2)?)?)?, .Implicit)?
+    e_su.add_inductive([su_un], 1, [IndTypeSpec {
+        name: e_su.arena.wk.list_ty, ty: e_su.arena.mk_arrow(su_tu, su_tu)?,
+        ctors: [CtorSpec { name: e_su.arena.wk.list_nil, ty: su_nil }, CtorSpec { name: e_su.arena.wk.list_cons, ty: su_cons }],
+    }], false, .All, mut b)?
+    let su_str = e_su.arena.mk_const(e_su.arena.wk.string_ty, [])?
+    let su_chr = e_su.arena.mk_const(e_su.arena.wk.char_ty, [])?
+    let su_nat = e_su.arena.mk_const(e_su.arena.wk.nat, [])?
+    let smk_n = e_su.intern_dotted("String.mk0")
+    let cmk_n = e_su.intern_dotted("Char.mk0")
+    e_su.add_inductive([], 0, [IndTypeSpec { name: e_su.arena.wk.string_ty, ty: su_t0, ctors: [CtorSpec { name: smk_n, ty: su_str }] }], false, .All, mut b)?
+    e_su.add_inductive([], 0, [IndTypeSpec { name: e_su.arena.wk.char_ty, ty: su_t0, ctors: [CtorSpec { name: cmk_n, ty: su_chr }] }], false, .All, mut b)?
+    let su_l0 = e_su.arena.mk_const(e_su.arena.wk.list_ty, [LEVEL_ZERO])?
+    let su_lchr = e_su.arena.mk_app(su_l0, su_chr)?
+    let _ = e_su.add_def(e_su.arena.wk.char_of_nat, [], e_su.arena.mk_arrow(su_nat, su_chr)?, e_su.arena.mk_lam(NAME_ANON, su_nat, e_su.arena.mk_const(cmk_n, [])?, .Default)?, .Abbrev, .Safe, .All, mut b)?
+    let _ = e_su.add_def(e_su.arena.wk.string_of_list, [], e_su.arena.mk_arrow(su_lchr, su_str)?, e_su.arena.mk_lam(NAME_ANON, su_lchr, e_su.arena.mk_const(smk_n, [])?, .Default)?, .Abbrev, .Safe, .All, mut b)?
+    assert e_su.consts.is_str_ok()
+    let hi_lit = e_su.arena.mk_str_lit("hi")?
+    let su_eq = e_su.arena.mk_app_slice(e_su.arena.mk_const(e_su.arena.wk.eq, [LEVEL_ONE])?, [su_str, hi_lit, hi_lit])?
+    let su_rf = e_su.arena.mk_app_slice(e_su.arena.mk_const(e_su.intern_dotted("Eq.refl"), [LEVEL_ONE])?, [su_str, hi_lit])?
+    let r_su = e_su.add_thm(e_su.intern_dotted("str_hi"), [], su_eq, su_rf, .All, mut b)?
+    assert r_su.used_unpinned_nat()
+    e_su.set_nat_mode(.Pinned)
+    assert !e_su.consts.is_str_ok()
+}
+
+test "cic: boundary hardening (trivial/reflexive sat_prop, forged And, orphan pre, Except.ok, unpinned)" {
+    let b = Budget.default_budget()
+    let env = Env.new(16384)
+    add_false_and_eq(mut env, mut b)?
+    add_nat_and_bool(mut env, mut b)?
+    let prop = env.arena.wk.prop_expr
+    let t0 = env.arena.mk_sort(LEVEL_ONE)?
+    let nat_e = env.arena.mk_const(env.arena.wk.nat, [])?
+    let z_e = env.arena.mk_const(env.arena.wk.nat_zero, [])?
+    let true_e = env.arena.mk_const(env.intern_dotted("True"), [])?
+    let ti_e = env.arena.mk_const(env.intern_dotted("True.intro"), [])?
+    let eq_c = env.arena.mk_const(env.arena.wk.eq, [LEVEL_ONE])?
+    let refl_c = env.arena.mk_const(env.intern_dotted("Eq.refl"), [LEVEL_ONE])?
+    let b0 = env.arena.mk_bvar(0)?
+    let b1 = env.arena.mk_bvar(1)?
+    let b2 = env.arena.mk_bvar(2)?
+    let b3 = env.arena.mk_bvar(3)?
+
+    // Add canonical `And`, `Or`, and `Except`.
+    let and_n = env.intern_dotted("And")
+    let and_i = env.intern_dotted("And.intro")
+    let and_c = env.arena.mk_const(and_n, [])?
+    let and_ty = env.arena.mk_arrow(prop, env.arena.mk_arrow(prop, prop)?)?
+    let and_ct = env.arena.mk_pi(NAME_ANON, prop, env.arena.mk_pi(NAME_ANON, prop,
+        env.arena.mk_pi(NAME_ANON, b1, env.arena.mk_pi(NAME_ANON, b1, env.arena.mk_app_slice(and_c, [b3, b2])?, .Default)?, .Default)?, .Implicit)?, .Implicit)?
+    env.add_inductive([], 2, [IndTypeSpec { name: and_n, ty: and_ty, ctors: [CtorSpec { name: and_i, ty: and_ct }] }], false, .All, mut b)?
+    let and_ic = env.arena.mk_const(and_i, [])?
+
+    let or_n = env.intern_dotted("Or")
+    let or_l = env.intern_dotted("Or.inl")
+    let or_r = env.intern_dotted("Or.inr")
+    let or_c = env.arena.mk_const(or_n, [])?
+    let or_ret = env.arena.mk_app_slice(or_c, [b2, b1])?
+    let or_lt = env.arena.mk_pi(NAME_ANON, prop, env.arena.mk_pi(NAME_ANON, prop, env.arena.mk_pi(NAME_ANON, b1, or_ret, .Default)?, .Implicit)?, .Implicit)?
+    let or_rt = env.arena.mk_pi(NAME_ANON, prop, env.arena.mk_pi(NAME_ANON, prop, env.arena.mk_pi(NAME_ANON, b0, or_ret, .Default)?, .Implicit)?, .Implicit)?
+    env.add_inductive([], 2, [IndTypeSpec { name: or_n, ty: and_ty, ctors: [CtorSpec { name: or_l, ty: or_lt }, CtorSpec { name: or_r, ty: or_rt }] }], false, .All, mut b)?
+    let or_rc = env.arena.mk_const(or_r, [])?
+
+    let ex_n = env.intern_dotted("Except")
+    let ex_err = env.intern_dotted("Except.error")
+    let ex_ok = env.intern_dotted("Except.ok")
+    let ex_c = env.arena.mk_const(ex_n, [])?
+    let ex_ty = env.arena.mk_arrow(t0, env.arena.mk_arrow(t0, t0)?)?
+    let ex_ret = env.arena.mk_app_slice(ex_c, [b2, b1])?
+    let ex_et = env.arena.mk_pi(NAME_ANON, t0, env.arena.mk_pi(NAME_ANON, t0, env.arena.mk_pi(NAME_ANON, b1, ex_ret, .Default)?, .Implicit)?, .Implicit)?
+    let ex_ot = env.arena.mk_pi(NAME_ANON, t0, env.arena.mk_pi(NAME_ANON, t0, env.arena.mk_pi(NAME_ANON, b0, ex_ret, .Default)?, .Implicit)?, .Implicit)?
+    env.add_inductive([], 2, [IndTypeSpec { name: ex_n, ty: ex_ty, ctors: [CtorSpec { name: ex_err, ty: ex_et }, CtorSpec { name: ex_ok, ty: ex_ot }] }], false, .All, mut b)?
+
+    // Domain spec `Specs.f : Nat -> Nat := fun x => x` and headline `Contracts.H := Eq Nat (Specs.f 0) 0`.
+    let sf_n = env.intern_dotted("Specs.f")
+    let _ = env.add_def(sf_n, [], env.arena.mk_arrow(nat_e, nat_e)?, env.arena.mk_lam(NAME_ANON, nat_e, b0, .Default)?, .Regular { height: 1 }, .Safe, .All, mut b)?
+    let sf0 = env.arena.mk_app(env.arena.mk_const(sf_n, [])?, z_e)?
+    let h_body = env.arena.mk_app_slice(eq_c, [nat_e, sf0, z_e])?
+    let h_n = env.intern_dotted("Contracts.H")
+    let _ = env.add_def(h_n, [], prop, h_body, .Abbrev, .Safe, .All, mut b)?
+    let r0 = env.arena.mk_app_slice(refl_c, [nat_e, z_e])?
+    let _ = env.add_thm(env.intern_dotted("Proofs.H"), [], env.arena.mk_const(h_n, [])?, r0, .All, mut b)?
+
+    // Reject `Eq Nat 0 0`, reflexive `Eq Nat (Specs.f 0) (Specs.f 0)`, `Or H True`, and `H -> True`.
+    let eq00 = env.arena.mk_app_slice(eq_c, [nat_e, z_e, z_e])?
+    let eqff = env.arena.mk_app_slice(eq_c, [nat_e, sf0, sf0])?
+    let or_ht = env.arena.mk_app_slice(or_c, [h_body, true_e])?
+    let imp_ht = env.arena.mk_arrow(h_body, true_e)?
+    let bad_sats: [(str, ExprId, ExprId); 4] = [
+        ("s_eq00", eq00, r0),
+        ("s_eqff", eqff, env.arena.mk_app_slice(refl_c, [nat_e, sf0])?),
+        ("s_or", or_ht, env.arena.mk_app_slice(or_rc, [h_body, true_e, ti_e])?),
+        ("s_imp", imp_ht, env.arena.mk_lam(NAME_ANON, h_body, ti_e, .Default)?),
+    ]
+    for (tag, sv, spf) in bad_sats {
+        let sn = env.intern_dotted("Contracts.$tag")
+        let _ = env.add_def(sn, [], prop, sv, .Abbrev, .Safe, .All, mut b)?
+        let _ = env.add_thm(env.intern_dotted("Proofs.$tag"), [], env.arena.mk_const(sn, [])?, spf, .All, mut b)?
+        let br = check_boundary(mut env, BoundaryPolicy {
+            spec_prefixes: ["Specs"], contract_prefixes: ["Contracts"],
+            headlines: [HeadlineReq { prop_name: "Contracts.H", proof_name: "Proofs.H", sat_prop_name: .Some("Contracts.$tag"), sat_proof_name: .Some("Proofs.$tag") }],
+        }, mut b)
+        assert !br.ok
+    }
+    // Accept genuine non-reflexive `Eq Nat (Specs.f 0) 0`.
+    let sg_n = env.intern_dotted("Contracts.s_good")
+    let _ = env.add_def(sg_n, [], prop, h_body, .Abbrev, .Safe, .All, mut b)?
+    let _ = env.add_thm(env.intern_dotted("Proofs.s_good"), [], env.arena.mk_const(sg_n, [])?, r0, .All, mut b)?
+    assert check_boundary(mut env, BoundaryPolicy {
+        spec_prefixes: ["Specs"], contract_prefixes: ["Contracts"],
+        headlines: [HeadlineReq { prop_name: "Contracts.H", proof_name: "Proofs.H", sat_prop_name: .Some("Contracts.s_good"), sat_proof_name: .Some("Proofs.s_good") }],
+    }, mut b).ok
+
+    // `Except`-returning `Specs.g.{pre,post}`: reject `Except.error`-only, accept `Except.ok`.
+    let ex_nn = env.arena.mk_app_slice(ex_c, [nat_e, nat_e])?
+    let gpre_n = env.intern_dotted("Specs.g.pre")
+    let gpost_n = env.intern_dotted("Specs.g.post")
+    let _ = env.add_def(gpre_n, [], env.arena.mk_arrow(nat_e, prop)?, env.arena.mk_lam(NAME_ANON, nat_e, true_e, .Default)?, .Regular { height: 1 }, .Safe, .All, mut b)?
+    let _ = env.add_def(gpost_n, [], env.arena.mk_arrow(nat_e, env.arena.mk_arrow(ex_nn, prop)?)?, env.arena.mk_lam(NAME_ANON, nat_e, env.arena.mk_lam(NAME_ANON, ex_nn, true_e, .Default)?, .Default)?, .Regular { height: 1 }, .Safe, .All, mut b)?
+    let gbv_n = env.intern_dotted("Contracts.g.bir_valid")
+    let _ = env.add_def(gbv_n, [], prop, true_e, .Abbrev, .Safe, .All, mut b)?
+    let _ = env.add_thm(env.intern_dotted("Proofs.g.bir_valid"), [], env.arena.mk_const(gbv_n, [])?, ti_e, .All, mut b)?
+    let gp0 = env.arena.mk_app(env.arena.mk_const(gpre_n, [])?, z_e)?
+    let gq_err = env.arena.mk_app_slice(env.arena.mk_const(gpost_n, [])?, [z_e, env.arena.mk_app_slice(env.arena.mk_const(ex_err, [])?, [nat_e, nat_e, z_e])?])?
+    let gq_ok = env.arena.mk_app_slice(env.arena.mk_const(gpost_n, [])?, [z_e, env.arena.mk_app_slice(env.arena.mk_const(ex_ok, [])?, [nat_e, nat_e, z_e])?])?
+    let gs_err_n = env.intern_dotted("Contracts.g.sat_err")
+    let gs_ok_n = env.intern_dotted("Contracts.g.sat_ok")
+    let _ = env.add_def(gs_err_n, [], prop, env.arena.mk_app_slice(and_c, [gp0, gq_err])?, .Abbrev, .Safe, .All, mut b)?
+    let _ = env.add_thm(env.intern_dotted("Proofs.g.sat_err"), [], env.arena.mk_const(gs_err_n, [])?, env.arena.mk_app_slice(and_ic, [gp0, gq_err, ti_e, ti_e])?, .All, mut b)?
+    let _ = env.add_def(gs_ok_n, [], prop, env.arena.mk_app_slice(and_c, [gp0, gq_ok])?, .Abbrev, .Safe, .All, mut b)?
+    let _ = env.add_thm(env.intern_dotted("Proofs.g.sat_ok"), [], env.arena.mk_const(gs_ok_n, [])?, env.arena.mk_app_slice(and_ic, [gp0, gq_ok, ti_e, ti_e])?, .All, mut b)?
+    assert !check_boundary(mut env, BoundaryPolicy {
+        spec_prefixes: ["Specs"], contract_prefixes: ["Contracts"],
+        headlines: [HeadlineReq { prop_name: "Contracts.g.bir_valid", proof_name: "Proofs.g.bir_valid", sat_prop_name: .Some("Contracts.g.sat_err"), sat_proof_name: .Some("Proofs.g.sat_err") }],
+    }, mut b).ok
+    assert check_boundary(mut env, BoundaryPolicy {
+        spec_prefixes: ["Specs"], contract_prefixes: ["Contracts"],
+        headlines: [HeadlineReq { prop_name: "Contracts.g.bir_valid", proof_name: "Proofs.g.bir_valid", sat_prop_name: .Some("Contracts.g.sat_ok"), sat_proof_name: .Some("Proofs.g.sat_ok") }],
+    }, mut b).ok
+
+    // Orphan `Specs.orp.pre` without `Specs.orp.post` fails closed (does not fall through to generic).
+    let _ = env.add_def(env.intern_dotted("Specs.orp.pre"), [], prop, true_e, .Abbrev, .Safe, .All, mut b)?
+    let obv_n = env.intern_dotted("Contracts.orp.bir_valid")
+    let _ = env.add_def(obv_n, [], prop, h_body, .Abbrev, .Safe, .All, mut b)?
+    let _ = env.add_thm(env.intern_dotted("Proofs.orp.bir_valid"), [], env.arena.mk_const(obv_n, [])?, r0, .All, mut b)?
+    assert !check_boundary(mut env, BoundaryPolicy {
+        spec_prefixes: ["Specs"], contract_prefixes: ["Contracts"],
+        headlines: [HeadlineReq { prop_name: "Contracts.orp.bir_valid", proof_name: "Proofs.orp.bir_valid", sat_prop_name: .Some("Contracts.s_good"), sat_proof_name: .Some("Proofs.s_good") }],
+    }, mut b).ok
+
+    // Forged `def And _ _ := True` is NOT flattened as a conjunction.
+    let ef = Env.new(8192)
+    add_false_and_eq(mut ef, mut b)?
+    let fp = ef.arena.wk.prop_expr
+    let ft = ef.arena.mk_const(ef.intern_dotted("True"), [])?
+    let ff = ef.arena.mk_const(ef.intern_dotted("False"), [])?
+    let fti = ef.arena.mk_const(ef.intern_dotted("True.intro"), [])?
+    let fa_n = ef.intern_dotted("And")
+    let _ = ef.add_def(fa_n, [], ef.arena.mk_arrow(fp, ef.arena.mk_arrow(fp, fp)?)?, ef.arena.mk_lam(NAME_ANON, fp, ef.arena.mk_lam(NAME_ANON, fp, ft, .Default)?, .Default)?, .Abbrev, .Safe, .All, mut b)?
+    let _ = ef.add_def(ef.intern_dotted("Specs.k.pre"), [], fp, ff, .Abbrev, .Safe, .All, mut b)?
+    let _ = ef.add_def(ef.intern_dotted("Specs.k.post"), [], fp, ff, .Abbrev, .Safe, .All, mut b)?
+    let kbv = ef.intern_dotted("Contracts.k.bir_valid")
+    let ksat = ef.intern_dotted("Contracts.k.satisfiable")
+    let _ = ef.add_def(kbv, [], fp, ft, .Abbrev, .Safe, .All, mut b)?
+    let _ = ef.add_thm(ef.intern_dotted("Proofs.k.bir_valid"), [], ef.arena.mk_const(kbv, [])?, fti, .All, mut b)?
+    let kp = ef.arena.mk_const(ef.intern_dotted("Specs.k.pre"), [])?
+    let kq = ef.arena.mk_const(ef.intern_dotted("Specs.k.post"), [])?
+    let _ = ef.add_def(ksat, [], fp, ef.arena.mk_app_slice(ef.arena.mk_const(fa_n, [])?, [kp, kq])?, .Abbrev, .Safe, .All, mut b)?
+    let _ = ef.add_thm(ef.intern_dotted("Proofs.k.satisfiable"), [], ef.arena.mk_const(ksat, [])?, fti, .All, mut b)?
+    assert !check_boundary(mut ef, BoundaryPolicy {
+        spec_prefixes: ["Specs"], contract_prefixes: ["Contracts"],
+        headlines: [HeadlineReq { prop_name: "Contracts.k.bir_valid", proof_name: "Proofs.k.bir_valid", sat_prop_name: .Some("Contracts.k.satisfiable"), sat_proof_name: .Some("Proofs.k.satisfiable") }],
+    }, mut b).ok
+
+    // `check_boundary` rejects an `Env` containing an unpinned `Nat.*` reduction.
+    let eu = Env.new_unpinned_bootstrap(8192)
+    add_false_and_eq(mut eu, mut b)?
+    add_nat_and_bool(mut eu, mut b)?
+    let un = eu.arena.mk_const(eu.arena.wk.nat, [])?
+    let uz = eu.arena.mk_const(eu.arena.wk.nat_zero, [])?
+    let _ = eu.add_def(eu.arena.wk.nat_add, [], eu.arena.mk_arrow(un, eu.arena.mk_arrow(un, un)?)?, eu.arena.mk_lam(NAME_ANON, un, eu.arena.mk_lam(NAME_ANON, un, uz, .Default)?, .Default)?, .Regular { height: 1 }, .Safe, .All, mut b)?
+    let u1 = eu.arena.mk_nat_u64(1u64)?; let u2 = eu.arena.mk_nat_u64(2u64)?
+    let u11 = eu.arena.mk_app_slice(eu.arena.mk_const(eu.arena.wk.nat_add, [])?, [u1, u1])?
+    let ueq = eu.arena.mk_app_slice(eu.arena.mk_const(eu.arena.wk.eq, [LEVEL_ONE])?, [un, u11, u2])?
+    let urf = eu.arena.mk_app_slice(eu.arena.mk_const(eu.intern_dotted("Eq.refl"), [LEVEL_ONE])?, [un, u2])?
+    let _ = eu.add_thm(eu.intern_dotted("Proofs.u"), [], ueq, urf, .All, mut b)?
+    assert !check_boundary(mut eu, BoundaryPolicy {}, mut b).ok
 }

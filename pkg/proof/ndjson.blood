@@ -547,7 +547,11 @@ pub fn import_ndjson_into(
             rep.quot_decls += 1
         } else if obj.get("inductive") is .Some(io) {
             j_only_keys(obj, ["inductive"], line_no)?
+            let prev_len = env.consts.len()
             import_inductive(mut env, io, names.view_of(), exprs.view_of(), options, line_no, mut budget)?
+            for i in prev_len..env.consts.len() {
+                if env.consts.entries[i].used_unpinned_nat { rep.used_unpinned_nat = true }
+            }
             rep.inductives += 1
         } else {
             fail .Syntax { line: line_no, msg: "unknown NDJSON record kind" }
@@ -719,38 +723,38 @@ priv fn import_inductive(
         if r_items.len() != want_recs {
             fail .Mismatch { line, msg: "inductive `$head_name`: exported ${r_items.len()} recs, derived $want_recs" }
         }
+        let seen_recs: Set<u32> = Set.new()
         for ri in r_items {
             j_only_keys(ri, ["name", "levelParams", "type", "all", "numParams", "numIndices", "numMotives", "numMinors", "rules", "k", "isUnsafe"], line)?
             let rn = lookup_name(names, j_u64(ri, "name", line)?, line)?
             let rname = env.arena.format_name(rn)
+            if !seen_recs.insert(rn.raw) {
+                fail .Mismatch { line, msg: "duplicate exported rec `$rname` in inductive `$head_name`" }
+            }
+            if j_bool(ri, "isUnsafe", line)? {
+                fail .Mismatch { line, msg: "exported rec `$rname` is marked unsafe" }
+            }
             let .Some(idx) = env.consts.find_idx(rn) else {
                 fail .Mismatch { line, msg: "exported rec `$rname` was not derived by kernel" }
             }
             let rci = env.consts.entry(idx)
-            let .Rec { num_params: dp, num_indices: di, num_motives: dm, num_minors: dn, rules: drules, is_k: dk, .. } = rci.kind else {
+            let .Rec { all: dall, num_params: dp, num_indices: di, num_motives: dm, num_minors: dn, rules: drules, is_k: dk, .. } = rci.kind else {
                 fail .Mismatch { line, msg: "`$rname` is not a derived recursor" }
             }
             let rlps = lookup_names(names, j_u64_arr(ri, "levelParams", line)?.view_of(), line)?
+            let rall = lookup_names(names, j_u64_arr(ri, "all", line)?.view_of(), line)?
             let rty = lookup_expr(exprs, j_u64(ri, "type", line)?, line)?
             let rk = j_bool(ri, "k", line)?
-            if rci.lparams != rlps || dp != j_u32(ri, "numParams", line)? || di != j_u32(ri, "numIndices", line)?
+            if rci.lparams != rlps || dall != rall || dp != j_u32(ri, "numParams", line)? || di != j_u32(ri, "numIndices", line)?
                 || dm != j_u32(ri, "numMotives", line)? || dn != j_u32(ri, "numMinors", line)? || dk != rk {
-                fail .Mismatch { line, msg: "exported rec `$rname` header/k/lparams disagree with kernel" }
+                fail .Mismatch { line, msg: "exported rec `$rname` header/all/k/lparams disagree with kernel" }
             }
             let rci_ty = rci.ty
             let drules_c = drules.clone()
-            let rlps_c = rlps.clone()
             if !env.arena.alpha_eq(rci_ty, rty) {
-                let rtc = Checker.new(rlps_c.clone(), .All)
-                let ok_ty = (try {
-                    let _ = rtc.check(env.consts, mut env.arena, mut budget, rty)?
-                    rtc.is_def_eq(env.consts, mut env.arena, mut budget, rci_ty, rty)?
-                })
-                if !(ok_ty is .Ok(true)) {
-                    let got_s = format_expr(env.arena, rci_ty, 16)
-                    let exp_s = format_expr(env.arena, rty, 16)
-                    fail .Mismatch { line, msg: "exported rec `$rname` type disagrees:\n  derived:  $got_s\n  exported: $exp_s" }
-                }
+                let got_s = format_expr(env.arena, rci_ty, 16)
+                let exp_s = format_expr(env.arena, rty, 16)
+                fail .Mismatch { line, msg: "exported rec `$rname` type disagrees (strict alpha_eq):\n  derived:  $got_s\n  exported: $exp_s" }
             }
             let .Arr { items: erules } = j_req(ri, "rules", line)? else { fail .Syntax { line, msg: "`rules` must be array" } }
             if erules.len() != drules_c.len() {
@@ -765,14 +769,9 @@ priv fn import_inductive(
                     fail .Mismatch { line, msg: "exported rec `$rname` rule #$k ctor/nfields disagrees with kernel" }
                 }
                 if !env.arena.alpha_eq(drules_c[k].rhs, erhs) {
-                    let rtc = Checker.new(rlps_c.clone(), .All)
-                    let ok_r = try {
-                        let _ = rtc.check(env.consts, mut env.arena, mut budget, erhs)?
-                        rtc.is_def_eq(env.consts, mut env.arena, mut budget, drules_c[k].rhs, erhs)?
-                    }
-                    if !(ok_r is .Ok(true)) {
-                        fail .Mismatch { line, msg: "exported rec `$rname` rule #$k rhs disagrees with kernel" }
-                    }
+                    let got_s = format_expr(env.arena, drules_c[k].rhs, 16)
+                    let exp_s = format_expr(env.arena, erhs, 16)
+                    fail .Mismatch { line, msg: "exported rec `$rname` rule #$k rhs disagrees (strict alpha_eq):\n  derived:  $got_s\n  exported: $exp_s" }
                 }
             }
         }
