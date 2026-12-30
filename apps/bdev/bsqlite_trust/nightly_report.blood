@@ -4,7 +4,19 @@ namespace bdev
 
 priv const NIGHTLY_LINE_MAX_BYTES: u64 = 65_536u64
 priv const NIGHTLY_SLT_JSON_MAX_BYTES: u64 = 16_777_216u64
-priv const NIGHTLY_FUZZ_TARGETS: [str; 4] = ["record", "sql", "image", "wal_shm"]
+/// Configuration for one libFuzzer target in the `nightly` suite.
+priv struct NightlyFuzzTarget {
+    priv name: str,
+    priv rss_limit_mb: u64,
+    priv dict: Option<str>,
+}
+
+priv const NIGHTLY_FUZZ_TARGETS: [NightlyFuzzTarget; 4] = [
+    NightlyFuzzTarget { name: "record", rss_limit_mb: 512u64, dict: .None },
+    NightlyFuzzTarget { name: "sql", rss_limit_mb: 1024u64, dict: .Some("sql.dict") },
+    NightlyFuzzTarget { name: "image", rss_limit_mb: 1024u64, dict: .None },
+    NightlyFuzzTarget { name: "wal_shm", rss_limit_mb: 1024u64, dict: .None },
+]
 priv const NIGHTLY_DIFF_INT_KEYS: [str; 9] = [
     "seeds", "stmts", "fast_checks", "ref_checks", "tlp_checks",
     "integrity_checks", "skips", "failures", "stmts_per_sec",
@@ -290,7 +302,7 @@ priv fn nightly_format_dry_run(config: NightlyConfig) -> str {
         if config.fuzz_seconds == 0u64 {
             out.push("    - build_fuzz [required]: skip (fuzz_seconds=0)\n")
             for target in NIGHTLY_FUZZ_TARGETS {
-                out.push("    - fuzz_$target [required]: skip (fuzz_seconds=0)\n")
+                out.push("    - fuzz_${target.name} [required]: skip (fuzz_seconds=0)\n")
             }
         } else {
             out.push(if skip {
@@ -299,7 +311,7 @@ priv fn nightly_format_dry_run(config: NightlyConfig) -> str {
                 "    - build_fuzz [required]: build_fuzz.sh --target all\n"
             })
             for target in NIGHTLY_FUZZ_TARGETS {
-                out.push("    - fuzz_$target [required]: fuzz_$target -max_total_time=${config.fuzz_seconds}\n")
+                out.push("    - fuzz_${target.name} [required]: fuzz_${target.name} -max_total_time=${config.fuzz_seconds}\n")
             }
         }
     }
@@ -316,15 +328,14 @@ priv fn nightly_format_dry_run(config: NightlyConfig) -> str {
     out
 }
 
-priv fn nightly_is_decimal_num(s: str) -> bool {
-    if s.is_empty() { return false }
-    let dot: u64 = std.text.find_byte_in(s, 0u64, s.len(), '.')
-    if dot >= s.len() { return ci_parse_u64(s).is_ok() }
-    if dot == 0u64 || dot + 1u64 >= s.len() { return false }
-    for i in 0u64..s.len() {
-        if i != dot && !std.text.is_ascii_digit(s.byte(i)) { return false }
+/// Parses a non-negative, non-exponent RFC 8259 decimal metric without surrounding whitespace.
+priv fn nightly_parse_decimal_num(s: str) -> Option<std.json.Value> {
+    if s.is_empty() || s.starts_with("-") || s.contains("e") || s.contains("E") { return .None }
+    let .Ok(parsed) = (try std.json.Value.parse(s)) else { return .None }
+    match parsed {
+        .Number { value } if value.text == s => .Some(.Number { value }),
+        _ => .None,
     }
-    true
 }
 
 priv fn nightly_is_safe_token(s: str) -> bool {
@@ -350,7 +361,7 @@ priv fn nightly_extract_kv(line: str, key: str, kind: NightlyKvKind) -> Option<s
         let val: str = field[prefix.len()..end].clone()
         let ok: bool = match kind {
             .Int => ci_parse_u64(val).is_ok(),
-            .Num => nightly_is_decimal_num(val),
+            .Num => nightly_parse_decimal_num(val).is_some(),
             .Token => nightly_is_safe_token(val),
         }
         if ok { return .Some(val) }
@@ -384,7 +395,9 @@ priv fn nightly_parse_diff_line(line: str) -> std.json.Value {
     if line.is_empty() { return nightly_empty_object() }
     let o: std.json.ObjectBuilder = std.json.object()
     nightly_push_kv_ints(mut o, line, NIGHTLY_DIFF_INT_KEYS)
-    if nightly_extract_kv(line, "elapsed_ms", .Num) is .Some(ms) { o.push("elapsed_ms", jv_num(ms)) }
+    if nightly_extract_kv(line, "elapsed_ms", .Num) is .Some(ms) {
+        if nightly_parse_decimal_num(ms) is .Some(num) { o.push("elapsed_ms", num) }
+    }
     o.finish()
 }
 
@@ -559,15 +572,6 @@ priv fn nightly_is_dump_case_name(name: str) -> bool {
     if name.starts_with("dst3_e") { return name[6u64..name.len()].contains("_c") }
     if name.starts_with("e") { return name[1u64..name.len()].contains("_c") }
     false
-}
-
-priv fn nightly_is_commit_sha(s: str) -> bool {
-    if s.len() < 7u64 { return false }
-    for i in 0u64..7u64 {
-        let b: u8 = s.byte(i)
-        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return false }
-    }
-    true
 }
 
 priv fn nightly_format_gate_line(rec: NightlyGateRecord) -> str {

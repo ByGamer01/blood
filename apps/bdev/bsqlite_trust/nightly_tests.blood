@@ -131,10 +131,11 @@ test "bsqlite-trust nightly profile matrix and path resolution" {
     assert p_scr.diff_bin == "/s/bin/diff_fuzz" && p_scr.fuzz_dir == "/s/fuzz"
     assert p_scr.lib_path == "/custom/lib.so"
 
-    assert nightly_abs_path("/a/b/", "./c") == "/a/b/c"
-    assert nightly_abs_path("/", "c") == "/c"
-    assert nightly_abs_path("/a/b", "/x") == "/x"
-    assert nightly_abs_path("/a/b", "") == ""
+    assert nightly_opt_abs("/a/b/", .Some("c")) == bench_abs_from("/a/b/", "c")
+    assert nightly_opt_abs("/", .Some("c")) == bench_abs_from("/", "c")
+    assert nightly_opt_abs("/a/b", .Some("/x")) == bench_abs_from("/a/b", "/x")
+    assert nightly_opt_abs("/a/b", .Some("")) == ""
+    assert nightly_opt_abs("/a/b", .None) == ""
 }
 
 test "bsqlite-trust nightly dry-run output and validation ordering" {
@@ -188,6 +189,20 @@ test "bsqlite-trust nightly dry-run output and validation ordering" {
         r_bad_bd.dry_run = true
         r_bad_bd.bin_dir = .Some(file_path.clone())
         assert (try nightly_resolve_config(r_bad_bd)) is .Err(.Usage { .. })
+        if !std.os.windows() {
+            let real_dir: str = std.path.join(base, "real-dir")
+            let link_dir: str = std.path.join(base, "link-dir")
+            std.sys.Fs.make_dir_all(real_dir)?
+            std.sys.Fs.symlink(real_dir, link_dir)?
+            let r_link_out = nightly_test_raw(repo)
+            r_link_out.dry_run = true
+            r_link_out.out = .Some(link_dir.clone())
+            assert (try nightly_resolve_config(r_link_out)) is .Err(.Usage { .. })
+            let r_link_bd = nightly_test_raw(repo)
+            r_link_bd.dry_run = true
+            r_link_bd.bin_dir = .Some(link_dir.clone())
+            assert (try nightly_resolve_config(r_link_bd)) is .Err(.Usage { .. })
+        }
 
         // Validation ordering: --jobs is checked before --profile, and --profile before --repo.
         let r_ord = nightly_test_raw("$base/nope")
@@ -230,6 +245,20 @@ test "bsqlite-trust nightly metric parsers, slt thresholds, and sorted summary.j
     assert jnum(jget(dm, "fast_checks")) == .Some(120.0)
     assert jnum(jget(dm, "elapsed_ms")) == .Some(12.34)
     assert !jhas(dm, "bad")
+    let dm_lead = nightly_parse_diff_line("diff_fuzz: seeds=1 elapsed_ms=01.5")
+    assert !jhas(dm_lead, "elapsed_ms")
+    assert !jhas(nightly_parse_diff_line("diff_fuzz: seeds=1 elapsed_ms=-1"), "elapsed_ms")
+    assert !jhas(nightly_parse_diff_line("diff_fuzz: seeds=1 elapsed_ms=1e2"), "elapsed_ms")
+    assert nightly_parse_decimal_num(" 1.5") is .None && nightly_parse_decimal_num("1.5 ") is .None
+    assert jnum(jget(nightly_parse_diff_line("diff_fuzz: seeds=1 elapsed_ms=12.5"), "elapsed_ms")) == .Some(12.5)
+    assert jnum(jget(nightly_parse_diff_line("diff_fuzz: seeds=1 elapsed_ms=0.5"), "elapsed_ms")) == .Some(0.5)
+    assert jnum(jget(nightly_parse_diff_line("diff_fuzz: seeds=1 elapsed_ms=0"), "elapsed_ms")) == .Some(0.0)
+    let dm_summary: str = nightly_encode_summary(.Pr, "unknown", "2026-12-30T00:00:00Z", [
+        NightlyGateRecord { name: "diff_fast", status: .Pass, exit_code: 0u8, elapsed_s: 0u64, policy: .Required, metrics: dm_lead },
+        NightlyGateRecord { name: "diff_tlp", status: .Pass, exit_code: 0u8, elapsed_s: 0u64, policy: .Required, metrics: nightly_parse_diff_line("diff_fuzz: seeds=1 elapsed_ms=12.5") },
+    ])
+    assert !dm_summary.contains("01.5")
+    let _ = std.json.Value.parse(dm_summary)?
 
     let mm = nightly_parse_mutate_line("selftest-mutate: ok (orig=48 shrunk=3 probes=19 sig=abc)")
     assert jnum(jget(mm, "orig")) == .Some(48.0) && jnum(jget(mm, "shrunk")) == .Some(3.0) && jnum(jget(mm, "probes")) == .Some(19.0)
@@ -268,7 +297,9 @@ test "bsqlite-trust nightly metric parsers, slt thresholds, and sorted summary.j
     assert nightly_is_dump_case_name("e1_c2") && nightly_is_dump_case_name("dst3_e0_c1")
     assert nightly_is_dump_case_name("fail") && nightly_is_dump_case_name("fail_e3")
     assert !nightly_is_dump_case_name("other") && !nightly_is_dump_case_name("e1")
-    assert nightly_is_commit_sha("0123abc") && !nightly_is_commit_sha("0123ab") && !nightly_is_commit_sha("0123ABC")
+    assert ci_is_commit_oid("0123456789abcdef0123456789abcdef01234567")
+    assert !ci_is_commit_oid("0123abc") && !ci_is_commit_oid("0123456789ABCDEF0123456789abcdef01234567")
+    assert !ci_is_commit_oid("abcdef0-garbage")
 
     let gates: Vec<NightlyGateRecord> = [
         NightlyGateRecord { name: "a", status: .Pass, exit_code: 0u8, elapsed_s: 1u64, policy: .Required, metrics: nightly_empty_object() },
@@ -391,18 +422,58 @@ test "bsqlite-trust nightly stubbed end-to-end skip-build and scratch cleanup" {
             assert jstr_is(jget(g_slt, "status"), "skipped")
             assert jstr_is(jget(jget(g_slt, "metrics"), "reason"), "slt_dir_not_provided")
 
-            // 4. Missing prebuilt binary under --skip-build exits 2 and cleans scratch.
+            // 4. Launch failure on an advisory gate records advisory_fail and still writes summary.json.
+            let slt_corpus: str = std.path.join(base, "slt-corpus")
+            let out_slt_bad: str = std.path.join(base, "out-slt-bad")
+            std.sys.Fs.make_dir_all(slt_corpus)?
+            std.sys.write_text(std.path.join(slt_corpus, "tiny.test"), "statement ok\nSELECT 1\n")?
+            bsqlite_trust_test_write_mode(std.path.join(bin_dir, "slt_runner"), "#!/nonexistent/bsqlite-trust-interp\n", 0o755u32)?
+            let rc_slt_bad: u8 = bsqlite_trust_dispatch([
+                "nightly", "--repo", repo.clone(), "--out", out_slt_bad.clone(),
+                "--bin-dir", bin_dir.clone(), "--ref-lib", ref_lib.clone(),
+                "--profile", "nightly", "--fuzz-seconds", "0", "--slt-dir", slt_corpus,
+                "--jobs", "2", "--skip-build",
+            ])
+            assert rc_slt_bad == 0u8
+            let doc_slt_bad = std.json.Value.parse(std.sys.Fs.read_text("$out_slt_bad/summary.json")?)?
+            let g_slt_bad = nightly_test_find_gate(doc_slt_bad, "sqllogictest") ?? std.json.Value.Null
+            assert jstr_is(jget(g_slt_bad, "status"), "advisory_fail")
+            assert (jnum(jget(g_slt_bad, "exit_code")) ?? 0.0) > 0.0
+            assert std.sys.Fs.read_text("$out_slt_bad/logs/sqllogictest.log")?.contains("failed to launch")
+
+            // 5. Launch failure on a required gate records fail, writes summary.json, and exits 1.
+            let out_req_bad: str = std.path.join(base, "out-req-bad")
+            let abi_path: str = std.path.join(bin_dir, "test_abi")
+            std.sys.Fs.remove(abi_path)?
+            bsqlite_trust_test_write_mode(abi_path, "#!/nonexistent/bsqlite-trust-interp\n", 0o755u32)?
+            let rc_req_bad: u8 = bsqlite_trust_dispatch([
+                "nightly", "--repo", repo.clone(), "--out", out_req_bad.clone(),
+                "--bin-dir", bin_dir.clone(), "--profile", "pr", "--jobs", "2", "--skip-build",
+            ])
+            assert rc_req_bad == 1u8
+            let doc_req_bad = std.json.Value.parse(std.sys.Fs.read_text("$out_req_bad/summary.json")?)?
+            assert jstr_is(jget(doc_req_bad, "overall_status"), "fail")
+            let g_abi_bad = nightly_test_find_gate(doc_req_bad, "test_abi") ?? std.json.Value.Null
+            assert jstr_is(jget(g_abi_bad, "status"), "fail")
+            assert (jnum(jget(g_abi_bad, "exit_code")) ?? 0.0) > 0.0
+            assert std.sys.Fs.read_text("$out_req_bad/logs/test_abi.log")?.contains("failed to launch")
+
+            // 6. Missing prebuilt binary under --skip-build removes stale summary.json, exits 2, and cleans scratch.
             let empty_bins: str = std.path.join(base, "empty-bins")
+            let out_miss: str = std.path.join(base, "out-miss")
             std.sys.Fs.make_dir_all(empty_bins)?
+            std.sys.Fs.make_dir_all(out_miss)?
+            std.sys.write_text("$out_miss/summary.json", "{\"overall_status\":\"pass\"}\n")?
             let rc_miss: u8 = bsqlite_trust_dispatch([
-                "nightly", "--repo", repo.clone(), "--out", "$base/out-miss",
+                "nightly", "--repo", repo.clone(), "--out", out_miss.clone(),
                 "--bin-dir", empty_bins, "--profile", "pr", "--jobs", "1", "--skip-build",
             ])
             assert rc_miss == 2u8
+            assert !std.sys.Fs.exists("$out_miss/summary.json")?
             assert std.sys.Fs.list(tmp_root)?.len() == 0u64
         }
 
-        // 5. Scratch cleanup restores owner write bits on read-only dirs and files.
+        // 7. Scratch cleanup restores owner write bits on read-only dirs and files.
         let ro_path: str = {
             let ro_stage = create_stage_dir(tmp_root, "bsqlite-trust-ro")?
             defer nightly_cleanup_scratch(move ro_stage)

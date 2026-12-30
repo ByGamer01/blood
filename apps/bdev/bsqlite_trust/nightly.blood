@@ -33,26 +33,13 @@ priv struct NightlyContext {
     priv base_env: Vec<str>,
 }
 
-priv fn nightly_abs_path(call_dir: str, raw: str) -> str {
-    if raw.is_empty() || raw.starts_with("/") { return raw.clone() }
-    let base: str = if call_dir == "/" {
-        ""
-    } else if call_dir.ends_with("/") {
-        call_dir[0u64..(call_dir.len() - 1u64)].clone()
-    } else {
-        call_dir.clone()
-    }
-    let rel: str = if raw.starts_with("./") { raw[2u64..raw.len()].clone() } else { raw.clone() }
-    "$base/$rel"
-}
-
 priv fn nightly_is_exec_file(path: str) -> bool needs { std.sys.Fs } {
     bench_is_file(path) && bench_is_exec(path)
 }
 
 priv fn nightly_opt_abs(call_dir: str, raw: Option<str>) -> str {
     let v: str = raw ?? ""
-    if v.is_empty() { "" } else { nightly_abs_path(call_dir, v) }
+    if v.is_empty() { "" } else { bench_abs_from(call_dir, v) }
 }
 
 /// Validates raw CLI arguments in contract order, deferring input-file and tool checks
@@ -61,7 +48,7 @@ priv fn nightly_resolve_config(raw: NightlyRawArgs) -> NightlyConfig
     needs { std.sys.Fs, std.sys.Process } fails { ToolError }
 {
     if raw.repo is .Some(r) && r.is_empty() { fail .Usage { message: "--repo must not be empty" } }
-    let out_raw: str = raw.out ?? "./bsqlite-trust-report"
+    let out_raw: str = raw.out ?? "bsqlite-trust-report"
     if out_raw.is_empty() { fail .Usage { message: "--out must not be empty" } }
     let jobs: u64 = match raw.jobs {
         .Some(j) => match ci_parse_u64(j) {
@@ -87,7 +74,7 @@ priv fn nightly_resolve_config(raw: NightlyRawArgs) -> NightlyConfig
     }
     let repo: str = match raw.repo {
         .Some(r) => {
-            let cand: str = nightly_abs_path(call_dir, r)
+            let cand: str = bench_abs_from(call_dir, r)
             if !bench_is_dir(cand) { fail .Usage { message: "--repo directory does not exist: $cand" } }
             std.sys.Fs.resolve(cand) catch {
                 std.sys.IoError { kind, .. } => fail .Usage { message: "cannot resolve --repo ($cand): $kind" },
@@ -97,9 +84,9 @@ priv fn nightly_resolve_config(raw: NightlyRawArgs) -> NightlyConfig
     }
     let run_mode: NightlyRunMode = if raw.dry_run { .DryRun } else { .Execute }
     let exec: bool = run_mode is .Execute
-    let out: str = nightly_abs_path(call_dir, out_raw)
-    if bench_exists(out) && !bench_is_dir(out) {
-        fail .Usage { message: "--out exists and is not a directory: $out" }
+    let out: str = bench_abs_from(call_dir, out_raw)
+    if lstat_optional(strip_trailing_sep(out))? is .Some(st) && !(st.kind is .Dir) {
+        fail .Usage { message: "--out exists and is not a real directory: $out" }
     }
     let lib_arg: str = nightly_opt_abs(call_dir, raw.lib)
     if !lib_arg.is_empty() && exec && !bench_is_file(lib_arg) {
@@ -112,8 +99,12 @@ priv fn nightly_resolve_config(raw: NightlyRawArgs) -> NightlyConfig
     let bin_dir: Option<str> = match raw.bin_dir {
         .Some(bd) => {
             if bd.is_empty() { fail .Usage { message: "--bin-dir must not be empty" } }
-            let abs_bd: str = nightly_abs_path(call_dir, bd)
-            if bench_exists(abs_bd) && !bench_is_dir(abs_bd) {
+            let abs_bd: str = bench_abs_from(call_dir, bd)
+            if !raw.skip_build {
+                if lstat_optional(strip_trailing_sep(abs_bd))? is .Some(st) && !(st.kind is .Dir) {
+                    fail .Usage { message: "--bin-dir exists and is not a real directory: $abs_bd" }
+                }
+            } else if bench_exists(abs_bd) && !bench_is_dir(abs_bd) {
                 fail .Usage { message: "--bin-dir exists and is not a directory: $abs_bd" }
             }
             .Some(abs_bd)
@@ -176,39 +167,15 @@ priv fn nightly_resolve_blood(config: NightlyConfig, flavor: std.path.PathFlavor
     let spec: str = if raw.is_empty() {
         "blood"
     } else if !raw.starts_with("/") && raw.contains("/") {
-        nightly_abs_path(config.call_dir, raw)
+        bench_abs_from(config.call_dir, raw)
     } else {
         raw
     }
     resolve_tool(spec, "required blood compiler", flavor, .BinaryOnly)?
 }
 
-priv fn nightly_ensure_writable(path: str) needs { std.sys.Fs } {
-    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return }
-    if !(st.kind is .File | .Dir) { return }
-    let mode: u32 = st.mode.to_u32() & 0o7777u32
-    if (mode & 0o200u32) == 0u32 {
-        bsqlite_set_mode(path, mode | 0o200u32) ?? ()
-    }
-}
-
-priv fn nightly_make_tree_writable(root: str) needs { std.sys.Fs } {
-    let .Ok(st) = (try std.sys.Fs.lstat(root)) else { return }
-    if !(st.kind is .Dir) { return }
-    nightly_ensure_writable(root)
-    let .Ok(entries) = (try std.sys.Fs.list(root)) else { return }
-    for entry in entries {
-        let child: str = std.path.join(root, entry.name)
-        match entry.kind {
-            .Dir => nightly_make_tree_writable(child),
-            .File => nightly_ensure_writable(child),
-            .Symlink | .Other => (),
-        }
-    }
-}
-
 priv fn nightly_cleanup_scratch(move stage: std.r#test.TempDir) needs { std.sys.Fs } {
-    nightly_make_tree_writable(stage.path())
+    make_tree_writable(stage.path())
     std.r#test.TempDir.close_quiet(move stage)
 }
 
@@ -230,9 +197,27 @@ priv fn nightly_write_log(path: str, text: str, mode: NightlyLogMode)
 priv fn nightly_run_to_log(
     program: str, args: [str], env: [str], log_path: str,
     mode: NightlyLogMode, label: str, watch: std.sys.SignalWatcher,
-) -> u8 needs { std.sys.Process, std.sys.Signals } fails { ToolError } {
-    let stream = std.sys.Stream.File { path: log_path.clone(), append: mode is .Append }
-    let status = bsqlite_trust_run_child(program, args, "", env, b"", stream, stream, 0u64, label, watch)?
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { ToolError } {
+    check_signal(watch)?
+    // Open (and truncate when requested) before spawning so log I/O failures propagate
+    // instead of being recorded as a child launch failure.
+    nightly_write_log(log_path, "", mode)?
+    let cmd: std.sys.Command = bsqlite_trust_make_command(program, args, "", env, 0u64)
+    let stream = std.sys.Stream.File { path: log_path.clone(), append: true }
+    let spawn_options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: stream.clone(),
+        stderr: stream,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_options) catch {
+        std.sys.IoError { kind, path } => {
+            nightly_write_log(log_path, "nightly: failed to launch $label ($path): $kind\n", .Append)?
+            return if kind is .NotFound { 127u8 } else { 126u8 }
+        },
+    }
+    let status = bsqlite_trust_wait_child(move child, 0u64, label, watch)?
     exit_code_of(status)
 }
 
@@ -466,7 +451,7 @@ priv fn nightly_verify_dst_dumps(
             let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions { overwrite: .Replace, mode: .Default }) catch {
                 std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot copy $src: $kind" },
             }
-            nightly_ensure_writable(dst)
+            add_owner_write(dst)
         }
         let rc: u8 = nightly_run_to_log(
             sqlite_bin, ["-init", null_dev.clone(), "-batch", "-noheader", "-list", "$chk_dir/db", "PRAGMA integrity_check;"],
@@ -607,15 +592,15 @@ priv fn nightly_gate_test_abi(context: NightlyContext, mut state: NightlyState, 
 priv fn nightly_missing_fuzz_bins(fuzz_dir: str) -> str needs { std.sys.Fs } {
     let missing: str = ""
     for target in NIGHTLY_FUZZ_TARGETS {
-        if !nightly_is_exec_file("$fuzz_dir/fuzz_$target") { missing.push(" fuzz_$target") }
+        if !nightly_is_exec_file("$fuzz_dir/fuzz_${target.name}") { missing.push(" fuzz_${target.name}") }
     }
     missing
 }
 
 priv fn nightly_gate_fuzz_target(
-    context: NightlyContext, mut state: NightlyState, target: str, rss_mb: u64, dict: str, watch: std.sys.SignalWatcher,
+    context: NightlyContext, mut state: NightlyState, target: NightlyFuzzTarget, watch: std.sys.SignalWatcher,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { ToolError } {
-    let name: str = "fuzz_$target"
+    let name: str = "fuzz_${target.name}"
     if context.config.fuzz_seconds == 0u64 {
         nightly_record_skip(context, mut state, name, .Required, "fuzz_seconds_zero")?
         return
@@ -631,14 +616,17 @@ priv fn nightly_gate_fuzz_target(
         nightly_record_gate(context, mut state, name, .Fail, 2u8, 0u64, .Required, nightly_reason_object("missing_fuzz_binary"))?
         return
     }
-    let corpus: str = "${context.scratch}/corpus-$target"
+    let corpus: str = "${context.scratch}/corpus-${target.name}"
     let repros: str = "${context.config.out}/repros"
     bsqlite_trust_ensure_real_dir(corpus)?
     bsqlite_trust_ensure_real_dir(repros)?
     let args: Vec<str> = []
-    if !dict.is_empty() && bench_is_file(dict) { args.push("-dict=$dict") }
+    if target.dict is .Some(dict_name) {
+        let dict_path: str = "${context.config.trust_dir}/$dict_name"
+        if bench_is_file(dict_path) { args.push("-dict=$dict_path") }
+    }
     args.push("-max_total_time=${context.config.fuzz_seconds}")
-    args.push("-rss_limit_mb=$rss_mb")
+    args.push("-rss_limit_mb=${target.rss_limit_mb}")
     args.push("-timeout=2")
     args.push("-artifact_prefix=$repros/$name-")
     args.push(corpus)
@@ -681,10 +669,9 @@ priv fn nightly_gate_fuzz_all(context: NightlyContext, mut state: NightlyState, 
         }
         nightly_record_rc(context, mut state, "build_fuzz", rc, t0, .Required, nightly_empty_object())?
     }
-    nightly_gate_fuzz_target(context, mut state, "record", 512u64, "", watch)?
-    nightly_gate_fuzz_target(context, mut state, "sql", 1024u64, "${context.config.trust_dir}/sql.dict", watch)?
-    nightly_gate_fuzz_target(context, mut state, "image", 1024u64, "", watch)?
-    nightly_gate_fuzz_target(context, mut state, "wal_shm", 1024u64, "", watch)?
+    for target in NIGHTLY_FUZZ_TARGETS {
+        nightly_gate_fuzz_target(context, mut state, target, watch)?
+    }
 }
 
 priv fn nightly_gate_slt(context: NightlyContext, mut state: NightlyState, watch: std.sys.SignalWatcher)
@@ -746,7 +733,7 @@ priv fn nightly_detect_commit(repo: str) -> str needs { std.sys.Env, std.sys.Fs,
     let res: BenchGit = bench_git(repo, ["rev-parse", "HEAD"])
     if !res.ok { return "unknown" }
     let sha: str = bench_chomp(res.out)
-    if nightly_is_commit_sha(sha) { sha } else { "unknown" }
+    if ci_is_commit_oid(sha) { sha } else { "unknown" }
 }
 
 /// Runs `blood-dev bsqlite-trust nightly` with validated options and returns the process exit code.
@@ -774,6 +761,7 @@ priv fn bsqlite_trust_run_nightly(raw: NightlyRawArgs) -> u8
     for dir in [config.out.clone(), "${config.out}/logs", "$scratch/bin", "$scratch/lib", "$scratch/fuzz"] {
         bsqlite_trust_ensure_real_dir(dir)?
     }
+    bsqlite_trust_remove_if_present("${config.out}/summary.json")?
     if config.bin_dir is .Some(dir) && (config.build_mode is .Build) {
         for sub in [dir.clone(), "$dir/lib", "$dir/fuzz"] { bsqlite_trust_ensure_real_dir(sub)? }
     }

@@ -237,7 +237,9 @@ sh tools/bsqlite-trust/oracle/acid.sh BSQLITE SQLITE3
 `blood-dev bsqlite-trust nightly` is a pure-Blood entry point that runs the trust
 gates for a chosen profile, captures per-gate logs under `<out>/logs/`, and
 writes a canonical, sanitized, sorted-key `summary.json` (no host names,
-usernames, or `$HOME` paths; does not require `jq` or `awk`).
+usernames, or `$HOME` paths). The runner and report generation itself do not
+require `jq` or `awk`, though the default build path still invokes
+`pkg/bsqlite/compat/build.sh`, which uses `awk`.
 
 ### Profiles
 
@@ -261,7 +263,7 @@ blood-dev bsqlite-trust nightly --profile nightly --slt-dir target/slt --out tar
 ### Options
 
 - `--repo DIR`: repository root (default: discovered from cwd).
-- `--out DIR`: report directory (default: `./bsqlite-trust-report`; rejects an existing non-directory).
+- `--out DIR`: report directory (default: `./bsqlite-trust-report`; rejects an existing non-directory or link).
 - `--blood BIN`: Blood compiler binary (default: `$BLOOD` or `blood` on `PATH`).
 - `--lib PATH`: reuse a prebuilt `bsqlite` `libsqlite3` shared library instead of running `pkg/bsqlite/compat/build.sh`.
 - `--ref-lib PATH`: stock `libsqlite3` shared library for `diff_fuzz --mode ref` (auto-detected on standard Linux/macOS paths when omitted).
@@ -271,7 +273,7 @@ blood-dev bsqlite-trust nightly --profile nightly --slt-dir target/slt --out tar
 - `--jobs N`: parallel worker count for builds and `slt_runner` (default: online CPUs).
 - `--strict-ref`, `--strict-dst`, `--strict-slt`: promote `diff_ref`, `dst2`/`dst3`, or `sqllogictest` from advisory to required. `--strict-slt` requires `supported_pass_pct >= 99.99`, `raw_pass_pct >= 92.0`, `wrong_result == 0`, `trap_or_crash == 0`, and `timeout == 0`.
 - `--include-known-findings`: in `pr`, also run advisory `diff_ref`, `dst2`, and `dst3` checks.
-- `--bin-dir DIR`: persist built binaries and `libsqlite3` under `DIR` (instead of temporary scratch) so a later `--bin-dir DIR --skip-build` run can reuse them.
+- `--bin-dir DIR`: persist built binaries and `libsqlite3` under `DIR` (instead of temporary scratch) so a later `--bin-dir DIR --skip-build` run can reuse them (rejects an existing non-directory or link when building).
 - `--skip-build`: reuse existing binaries instead of rebuilding (reads from `--bin-dir DIR` when set, otherwise `target/compat-bsqlite/`, `target/bsqlite-trust/diff_fuzz`, and `tools/bsqlite-trust/{bsqlite_dst,slt_runner,fuzz_*}`).
 - `--dry-run`, `-h` / `--help`: print planned steps or usage and exit `0`.
 
