@@ -53,8 +53,8 @@ priv layer TuiStackCaptureStderr(sink: std.sync.Shared<std.sync.Mutex<Vec<str>>>
     fn is_tty(_fd: i32) -> bool { false }
 }
 
-priv fn tui_stack_fixed_var(name: str) -> std.Option<str> {
-    if name == "PWD" { .Some("/opt/example/logical-pwd") }
+priv fn tui_stack_fixed_var(name: str, pwd: str) -> std.Option<str> {
+    if name == "PWD" { .Some(pwd.clone()) }
     else if name == "HOME" || name == "USERPROFILE" { .Some("/opt/example/home-secret") }
     else if name == "TMPDIR" || name == "TEMP" || name == "TMP" { .Some("/opt/example/tmp-secret") }
     else if name == "USER" { .Some("alice_user") }
@@ -66,10 +66,10 @@ priv fn tui_stack_fixed_var(name: str) -> std.Option<str> {
     else { .None }
 }
 
-priv layer TuiStackFixedEnv(host: str): std.sys.Env {
-    fn var(name: str) -> std.Option<str> { tui_stack_fixed_var(name) }
+priv layer TuiStackFixedEnv(host: str, pwd: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> { tui_stack_fixed_var(name, pwd) }
     fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
-        match tui_stack_fixed_var(name) { .Some(v) => .Some(cli_str_bytes(v)), .None => .None }
+        match tui_stack_fixed_var(name, pwd) { .Some(v) => .Some(cli_str_bytes(v)), .None => .None }
     }
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
         [
@@ -299,7 +299,7 @@ test "bench-tui-stack time_exec exit code, silent missing file_bytes, and diagno
         let after_missing: u64 = std.sync.Shared.with_mutex<Vec<str>, u64>(sink) { mut lines: Vec<str> => lines.len() }
         assert after_missing == 0
 
-        provide { TuiStackFixedEnv("node01.internal.example"), RefuseProcess, TuiStackCaptureStderr(sink) } {
+        provide { TuiStackFixedEnv("node01.internal.example", "/opt/example/logical-pwd"), RefuseProcess, TuiStackCaptureStderr(sink) } {
             let cenv: Vec<str> = tui_stack_make_child_env()
             assert cenv == ["KEEP=1", "LC_ALL=C"]
             tui_stack_print_sanitized_log_for([
@@ -311,6 +311,18 @@ test "bench-tui-stack time_exec exit code, silent missing file_bytes, and diagno
         let got: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(sink) { mut lines: Vec<str> => lines.clone() }
         assert got.len() == 1
         assert got[0] == "err in <work> and <repo>/bin and <bbench-dir>/bbench pwd=<cwd>/x home=<home>/h tmp=<tmp>/t user=<user> host=<host> on work ~/b ~/c"
+
+        // Relative and dot-segment PWD values are ignored rather than added as redaction rules.
+        let pwd_log: str = std.path.join_in(std.path.host_flavor(), td.path(), "pwd.txt")
+        std.sys.write_text(pwd_log, "home/bob /opt/example/../secret/x /opt/example/./secret/y\n")?
+        for bad_pwd in ["home", "/opt/example/../secret", "/opt/example/./secret"] {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(sink) { mut lines: Vec<str> => lines.clear() }
+            provide { TuiStackFixedEnv("node01.internal.example", bad_pwd), RefuseProcess, TuiStackCaptureStderr(sink) } {
+                tui_stack_print_sanitized_log_for([], "/opt/example/call", pwd_log, 5)
+            }
+            let pgot: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(sink) { mut lines: Vec<str> => lines.clone() }
+            assert pgot == ["home/bob /opt/example/../secret/x /opt/example/./secret/y"]
+        }
     }
 }
 
@@ -354,6 +366,21 @@ test "bench-tui-stack redaction applies longest-first, strips slashes, keeps /tm
     let al_host: BrHost = BrHost { work: "", home: "/home/al", users: [], hostname: "" }
     assert tui_stack_redact_tail("/home/alice/x /home/al/y /home/al /home/bob/z /Users/carol/c\n", home_rules, al_host, 5)
         == ["~/x <home>/y <home> ~/z ~/c"]
+    // Prefixed home roots, relative rules, and partial directory segments must not preempt br_redact_bytes.
+    let pref_rules: Vec<TuiStackRedactRule> = tui_stack_build_redact_rules([
+        ("/var/home", "<cwd>"), ("/System/Volumes/Data/Users", "<cwd>"),
+        ("/var/home/al", "<home>"), ("/opt/node", "<repo>"), ("rel/dir", "<cwd>"), ("/", "<cwd>"),
+    ])
+    assert pref_rules.len() == 2
+    let pref_host: BrHost = BrHost { work: "", home: "/var/home/al", users: [], hostname: "node01.internal" }
+    assert tui_stack_redact_tail(
+        "/var/home/bob/x /var/home/alice/x /var/home/al/y /var/home/al.smith /System/Volumes/Data/Users/carol/c\n",
+        pref_rules, pref_host, 5,
+    ) == ["/var~/x /var~/x <home>/y /var~ /System/Volumes/Data~/c"]
+    assert tui_stack_redact_tail(
+        "/opt/node01.internal /opt/node.bak /opt/node./x /opt/node/a see /opt/node. rel/dir\n",
+        pref_rules, pref_host, 5,
+    ) == ["/opt/<host> /opt/node.bak /opt/node./x <repo>/a see <repo>. rel/dir"]
     // Emitted <tag> placeholders are never rewritten when hostname/user matches a tag word.
     let collide: BrHost = BrHost { work: "", home: "", users: ["repo", "host"], hostname: "work" }
     let cgot: Vec<str> = tui_stack_redact_tail("/opt/example/repo/work on work by repo and host\n", rules, collide, 5)
@@ -556,5 +583,22 @@ test "bench-tui-stack run_bfzf_query checks exit-1 warmup samples instead of hid
         let ctx_ok: TuiStackContext = tui_stack_test_ctx(cfg, work, work, env_ok)
         let (qm, _): (TuiStackQueryMetrics, Option<u64>) = tui_stack_run_bfzf_query(ctx_ok, fake_bbench, fake_bfzf, corpus, 8, "nomatch", "q_ok", w)?
         assert qm.matches_count == 0 && qm.median_ms == 2.0
+    }
+}
+
+test "bench-tui-stack treats BrokenPipe on stdout as clean exit and reports other errors" {
+    provide { std.sys.SystemFs, FakeStrobeEnv, RefuseProcess, FixedClock, std.sys.Stdio.Capture } {
+        let enospc: std.sys.IoKind = std.sys.IoKind.Other { code: std.os.ENOSPC }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert provide { RelFailStdout(std.sys.IoKind.BrokenPipe) } {
+            bench_tui_stack_words(["--help"])
+        } == 0u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert provide { RelFailStdout(enospc) } {
+            bench_tui_stack_words(["--help"])
+        } == 2u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("cannot write to stdout")
     }
 }

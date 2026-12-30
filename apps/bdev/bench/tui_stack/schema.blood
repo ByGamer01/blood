@@ -72,13 +72,8 @@ priv struct TuiStackRawCli {
 
 priv fn tui_stack_all_bytes(s: str, pred: (u8) -> bool) -> bool { for i in 0..s.len() { if !pred(s.byte(i)) { return false } }; true }
 
-priv fn tui_stack_parse_uint_strict(s: str) -> Option<u64> {
-    if s.is_empty() || !tui_stack_all_bytes(s, { b => std.text.is_ascii_digit(b) }) { return .None }
-    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-}
-
 priv fn tui_stack_kb_to_bytes(s: str) -> Option<u64> {
-    let .Some(kb) = tui_stack_parse_uint_strict(s) else { return .None }
+    let .Some(kb) = ci_parse_u64(s).ok() else { return .None }
     if kb > std.u64.MAX / 1024 { .None } else { .Some(kb * 1024) }
 }
 
@@ -203,11 +198,13 @@ priv fn tui_stack_parse_blood_version(line: str) -> TuiStackBloodVersion {
 @derive(std.Eq, std.Show)
 priv struct TuiStackRedactRule { priv pat: str, priv rep: str }
 
-priv fn tui_stack_strip_trailing_slashes(s: str) -> str { let end: u64 = s.len(); while end > 0 && s.byte(end - 1) == '/' { end -= 1 }; s[0..end].clone() }
-
 priv fn tui_stack_add_redact_rule(mut rules: Vec<TuiStackRedactRule>, raw: str, rep: str) {
-    let pat: str = tui_stack_strip_trailing_slashes(raw)
-    if pat.len() < 2 || (rep == "<tmp>" && pat == "/tmp") || pat == "/home" || pat == "/Users" { return }
+    let pat: str = std.path.trim_dir_in(.Posix, raw)
+    if pat.len() < 2 || !pat.starts_with("/") || (rep == "<tmp>" && pat == "/tmp")
+        || pat.ends_with("/home") || pat.ends_with("/Users")
+    {
+        return
+    }
     for i in 0..rules.len() { if rules[i].pat == pat { return } }
     rules.push(TuiStackRedactRule { pat, rep: rep.clone() })
 }
@@ -219,12 +216,15 @@ priv fn tui_stack_build_redact_rules(pairs: [(str, str)]) -> Vec<TuiStackRedactR
     rules
 }
 
-/// True when matching a bare `/home/<user>` or `/Users/<user>` rule at `end` would split a longer
-/// username segment (for example `/home/al` inside `/home/alice`) before `br_redact_homes` runs.
-priv fn tui_stack_splits_home_user(pat: str, bs: [u8], end: u64) -> bool {
-    if end >= bs.len() || !br_home_byte(bs[end]) { return false }
-    let skip: u64 = if pat.starts_with("/Users/") { 7 } else if pat.starts_with("/home/") { 6 } else { 0 }
-    skip > 0 && !pat[skip..].contains("/")
+/// True when `end` falls at a path-segment boundary in `bs`, avoiding partial matches such as
+/// `/var/home/al` inside `/var/home/alice` or `/opt/node` inside `/opt/node01.internal` before
+/// `br_redact_bytes` runs. A trailing `.` counts as a boundary only when not followed by another
+/// `br_home_byte` or `/`, so sentence-final punctuation still redacts.
+priv fn tui_stack_at_segment_end(bs: [u8], end: u64) -> bool {
+    if end >= bs.len() { return true }
+    let b: u8 = bs[end]
+    if !br_home_byte(b) { return true }
+    b == '.' && (end + 1 >= bs.len() || (!br_home_byte(bs[end + 1]) && bs[end + 1] != '/'))
 }
 
 /// Applies longest-first directory tags in one pass and runs `br_redact_bytes` only on unmatched
@@ -238,7 +238,7 @@ priv fn tui_stack_redact_line(line: str, rules: [TuiStackRedactRule], host: BrHo
         let hit: Option<u64> = .None
         for r in 0..rules.len() {
             let end: u64 = i + rules[r].pat.len()
-            if std.bytes.starts_with(bs[i..], rules[r].pat) && !tui_stack_splits_home_user(rules[r].pat, bs.view_of(), end) {
+            if std.bytes.starts_with(bs[i..], rules[r].pat) && tui_stack_at_segment_end(bs.view_of(), end) {
                 hit = .Some(r); break
             }
         }
@@ -339,7 +339,7 @@ priv fn tui_stack_parse_darwin_rss_bytes(text: str) -> Option<u64> {
     for line in text.lines() {
         if !line.contains("maximum resident set size") { continue }
         let parts: Vec<str> = std.text.split_whitespace(line)
-        return if parts.is_empty() { .None } else { tui_stack_parse_uint_strict(parts[0]) }
+        return if parts.is_empty() { .None } else { ci_parse_u64(parts[0]).ok() }
     }
     .None
 }
@@ -357,7 +357,7 @@ priv fn tui_stack_parse_proc_steal(text: str) -> Option<u64> {
     for line in text.lines() {
         if !line.starts_with("cpu ") && !line.starts_with("cpu\t") { continue }
         let parts: Vec<str> = std.text.split_whitespace(line)
-        return if parts.len() < 9 { .None } else { tui_stack_parse_uint_strict(parts[8]) }
+        return if parts.len() < 9 { .None } else { ci_parse_u64(parts[8]).ok() }
     }
     .None
 }
