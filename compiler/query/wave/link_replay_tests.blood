@@ -514,7 +514,7 @@ test "link pre-admission: restore_operands rejects mismatched retained instance 
             let read_ref = cache.ordinals.intern(.Observation { node: .Input(ikey), foreign: false })?
 
             let bad_memo = Memo {
-                operands: [std.bytes.of_str("poisoned-inst-request")]
+                operands: test_operands([std.bytes.of_str("poisoned-inst-request")])
                 probe: blood_core.Probe { domain: req.domains.instance, product: inst_prod }
                 reads: [read_ref]
                 peers: []
@@ -525,7 +525,7 @@ test "link pre-admission: restore_operands rejects mismatched retained instance 
             assert !wave.parameters.contains(ikey)
 
             let good_memo = Memo {
-                operands: [good_raw.clone()]
+                operands: test_operands([good_raw.clone()])
                 probe: blood_core.Probe { domain: req.domains.instance, product: inst_prod }
                 reads: [read_ref]
                 peers: []
@@ -920,7 +920,7 @@ test "link pre-admission: compact_memo keeps lifted Binding and Present Output h
         retain_wave.computed.insert(cert_inst, [cert_calls_out])
         retain_wave.computed.insert(plain_inst, [plain_calls_out])
         retain_operands_unsaved(mut cache, retain_wave, .None, mut memo, entry.key.reads)?
-        assert memo.operands.len() == 2
+        assert operands_len(memo.operands) == 2
 
         // Keeping exact ordinals must not overwrite `obs` high-read slots for non-hint peers
         // or durable-library `.Check`/`.Instance` tasks (which must remain `certify`-eligible).

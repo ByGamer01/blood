@@ -1249,7 +1249,7 @@ test "u09: Writer.enqueue reuses one open frozen_map across multiple spliced blo
             let task = base_cache.ordinals.task(prod)?
             let facet = stage_blob(mut base_cache, prod, out, blood_core.projection(out), .None)?
             base_wave.computed.insert(prod, [out])
-            replace_memo(mut base_cache, task, .Some(Memo { probe, operands: [bytes], reads: [], peers: [], outputs: [facet] }))?
+            replace_memo(mut base_cache, task, .Some(Memo { probe, operands: test_operands([bytes]), reads: [], peers: [], outputs: [facet] }))?
         }
         engine_install(mut base_cache, req.clone(), pin.fence, mut base_wave)
         assert base_cache.stats.install_failures == 0u64
@@ -1271,7 +1271,7 @@ test "u09: Writer.enqueue reuses one open frozen_map across multiple spliced blo
             let task = edit_cache.ordinals.task(prod)?
             let facet = stage_blob(mut edit_cache, prod, out, blood_core.projection(out), .None)?
             edit_wave.computed.insert(prod, [out])
-            replace_memo(mut edit_cache, task, .Some(Memo { probe, operands: [bytes], reads: [], peers: [], outputs: [facet] }))?
+            replace_memo(mut edit_cache, task, .Some(Memo { probe, operands: test_operands([bytes]), reads: [], peers: [], outputs: [facet] }))?
         }
         // Close the maps populated by `replace_memo` so `install_log` counts only its own
         // `memo.pack` opens: 1 for `check_image_with` + 1 reused by `w.frozen_map` across all 6 splices.
@@ -1290,7 +1290,7 @@ test "u09: Writer.enqueue reuses one open frozen_map across multiple spliced blo
             let prod = member_product(ids[i], .Link)
             let probe = blood_core.Probe { product: prod, domain: req.domains.link }
             let kept = read_memo(mut reader, probe)? ?? fail NotFound {}
-            assert kept.operands == [want[i].clone()]
+            assert kept.operands == test_operands([want[i].clone()])
             let expected = blood_core.Output { facet: .LinkInputs, answer: .Ready(want[i].clone()) }
             assert read_blob(mut reader, output_key(prod, .LinkInputs), kept.outputs[0].blob)? == expected
         }

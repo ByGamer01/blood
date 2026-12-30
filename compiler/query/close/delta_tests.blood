@@ -666,7 +666,7 @@ test "close delta: opened parent seal matching verifies append chain and rejects
             let f0 = stage_blob(mut c0, p0, out0, blood_core.projection(out0), .None)?
             let w0 = Wave { domains: req.domains, parameters: Map.new() }
             w0.computed.insert(p0, [out0.clone()])
-            replace_memo(mut c0, t0, .Some(Memo { probe: blood_core.Probe { product: p0, domain: req.domains.link }, operands: [], reads: [], peers: [], outputs: [f0] }))?
+            replace_memo(mut c0, t0, .Some(Memo { probe: blood_core.Probe { product: p0, domain: req.domains.link }, reads: [], peers: [], outputs: [f0] }))?
             engine_install(mut c0, req, pin.fence, mut w0)
             let s0 = c0.parent ?? fail NotFound {}
             let r0 = close_seal_ref(s0)
@@ -680,7 +680,7 @@ test "close delta: opened parent seal matching verifies append chain and rejects
             let f1 = stage_blob(mut c1, p1, out1, blood_core.projection(out1), .None)?
             let w1 = Wave { domains: req.domains, parameters: Map.new() }
             w1.computed.insert(p1, [out1.clone()])
-            replace_memo(mut c1, t1, .Some(Memo { probe: blood_core.Probe { product: p1, domain: req.domains.check }, operands: [], reads: [], peers: [], outputs: [f1] }))?
+            replace_memo(mut c1, t1, .Some(Memo { probe: blood_core.Probe { product: p1, domain: req.domains.check }, reads: [], peers: [], outputs: [f1] }))?
             engine_install(mut c1, req, pin.fence, mut w1)
             let s1 = c1.parent ?? fail NotFound {}
             let r1 = close_seal_ref(s1)
@@ -696,7 +696,7 @@ test "close delta: opened parent seal matching verifies append chain and rejects
             let f2 = stage_blob(mut c2, p2, out2, blood_core.projection(out2), .None)?
             let w2 = Wave { domains: req.domains, parameters: Map.new() }
             w2.computed.insert(p2, [out2.clone()])
-            replace_memo(mut c2, t2, .Some(Memo { probe: blood_core.Probe { product: p2, domain: req.domains.check }, operands: [], reads: [], peers: [], outputs: [f2] }))?
+            replace_memo(mut c2, t2, .Some(Memo { probe: blood_core.Probe { product: p2, domain: req.domains.check }, reads: [], peers: [], outputs: [f2] }))?
             engine_install(mut c2, req, pin.fence, mut w2)
             let s2 = c2.parent ?? fail NotFound {}
             let r2 = close_seal_ref(s2)
@@ -745,7 +745,7 @@ test "close delta: opened parent seal matching verifies append chain and rejects
             let f3 = stage_blob(mut c3, p2, out3, blood_core.projection(out3), .None)?
             let w3 = Wave { domains: req.domains, parameters: Map.new() }
             w3.computed.insert(p2, [out3.clone()])
-            replace_memo(mut c3, t3, .Some(Memo { probe: blood_core.Probe { product: p2, domain: req.domains.check }, operands: [], reads: [], peers: [], outputs: [f3] }))?
+            replace_memo(mut c3, t3, .Some(Memo { probe: blood_core.Probe { product: p2, domain: req.domains.check }, reads: [], peers: [], outputs: [f3] }))?
             engine_install(mut c3, req, pin.fence, mut w3)
             let s3 = c3.parent ?? fail NotFound {}
             let r3 = close_seal_ref(s3)

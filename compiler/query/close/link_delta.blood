@@ -263,7 +263,7 @@ priv fn try_link_delta_in(
     let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
     let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return .Fallback }
     let read_len = cache.rows[row].memos[slot].reads.len()
-    let op_len = cache.rows[row].memos[slot].operands.len()
+    let op_len = operands_len(cache.rows[row].memos[slot].operands)
     if read_len == 0 || op_len == 0 ||
         cache.rows[row].memos[slot].peers.len() != 0 ||
         cache.rows[row].memos[slot].outputs.len() != 1 ||
@@ -345,11 +345,17 @@ priv fn try_link_delta_in(
     let patches: Vec<LinkRowPatch> = Vec.with_capacity(changed.len())
     for i in 0..changed.len() {
         let ch = changed[i]
-        let old_bytes = cache.rows[row].memos[slot].operands[ch.op_idx].view_of()
-        if blood_core.ready_digest(.DevRow, old_bytes) != ch.old_digest {
-            fail CacheFault.Damaged
-        }
-        let .Ok(old_rec) = try decode_answer<UnitRecord>(old_bytes) else { return .Fallback }
+        let want_old = ch.old_digest
+        let old_ok = false
+        let old_decoded: Option<UnitRecord> = .None
+        operands_with(cache.rows[row].memos[slot].operands, ch.op_idx, |old_bytes: [u8]| {
+            if blood_core.ready_digest(.DevRow, old_bytes) == want_old {
+                old_ok = true
+                old_decoded = (try decode_answer<UnitRecord>(old_bytes)).ok()
+            }
+        })?
+        if !old_ok { fail CacheFault.Damaged }
+        let .Some(old_rec) = move old_decoded else { return .Fallback }
         let .Ok(new_rec) = try decode_answer<UnitRecord>(ch.new_bytes.view_of()) else {
             return .Fallback
         }
@@ -400,7 +406,7 @@ priv fn try_link_delta_in(
     if cache.rows[cur_row].memos[cur_slot].outputs.len() != 1 ||
         cache.rows[cur_row].memos[cur_slot].outputs[0].blob != prior_blob ||
         cache.rows[cur_row].memos[cur_slot].reads.len() != read_len ||
-        cache.rows[cur_row].memos[cur_slot].operands.len() != op_len ||
+        operands_len(cache.rows[cur_row].memos[cur_slot].operands) != op_len ||
         cache.rows[cur_row].memos[cur_slot].peers.len() != 0
     {
         return .Fallback
@@ -424,11 +430,11 @@ priv fn try_link_delta_in(
     // Unchanged operands are not re-hashed here; only changed operands are decoded above, and any
     // later `scan_link_prior` still authenticates every restored operand and fails closed.
     let reads = std.mem.replace(mut cache.rows[cur_row].memos[cur_slot].reads, [])
-    let operands = std.mem.replace(mut cache.rows[cur_row].memos[cur_slot].operands, [])
+    let operands = std.mem.replace(mut cache.rows[cur_row].memos[cur_slot].operands, MemoOperands {})
     let k: u64 = 0u64
     for ch in move changed {
         reads[ch.read_idx] = new_ords[k]
-        operands[ch.op_idx] = move ch.new_bytes
+        operands_replace(mut operands, ch.op_idx, move ch.new_bytes)?
         k += 1
     }
     let memo = Memo {

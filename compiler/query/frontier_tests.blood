@@ -3201,7 +3201,7 @@ test "live-wave readers see moved-out rows across frontier, costs, operands and 
             let reads: Vec<blood_core.Read> = [blood_core.Read { selector: .Output(output_key(inst, .Calls)), seen: .Present(blood_core.input_digest(b"calls")) }]
             let memo = Memo { probe: blood_core.Probe { domain: wave.domains.at(.Link), product: link_p }, reads: [], peers: [], outputs: [] }
             retain_operands_unsaved(mut cache, wave, .None, mut memo, reads)?
-            assert memo.operands.len() == 1 && memo.operands[0] == calls_bytes
+            assert memo.operands == test_operands([calls_bytes])
         }
     }
 }

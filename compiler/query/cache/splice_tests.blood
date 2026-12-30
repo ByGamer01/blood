@@ -26,13 +26,13 @@ test "a small link edit shares both records with the base and reopens independen
                 let facet = stage_blob(mut cache, product, output, blood_core.projection(output), .None)?
                 let wave = Wave { domains: request.domains, parameters: Map.new() }
                 wave.computed.insert(product, [output.clone()])
-                replace_memo(mut cache, task, .Some(Memo { probe, operands: [bytes.clone()], reads: [], peers: [], outputs: [facet] }))?
+                replace_memo(mut cache, task, .Some(Memo { probe, operands: test_operands([bytes.clone()]), reads: [], peers: [], outputs: [facet] }))?
                 engine_install(mut cache, request, pin.fence, mut wave)
                 let current = read_index(request.cache_dir, .Selection)?
                 assert cache.stats.work.staged_rebases == (if i == 6 { 1u64 } else { 0u64 })
                 let reader = open_cache(pin, request)?
                 let kept = read_memo(mut reader, probe)? ?? fail NotFound {}
-                assert kept.operands == [bytes]
+                assert kept.operands == test_operands([bytes])
                 assert read_blob(mut reader, output_key(product, .LinkInputs), kept.outputs[0].blob)? == output
                 let run = reader.graph.runs[reader.graph.runs.len() - 1]
                 let body = run.blocks[0].clone()
@@ -362,7 +362,7 @@ test "a fold keeps task words and ordered optional reads on both sides of a spec
             let last = observe_node(mut cache.ordinals, product, other)?
             let row = read_memo(mut cache, probe)? ?? fail NotFound {}
             row.reads = [last, first, last]
-            row.operands = [[7u8], [9u8]]
+            row.operands = test_operands([[7u8], [9u8]])
             replace_memo(mut cache, task, .Some(move row))?
             engine_install(mut cache, request, pin.fence, mut wave)
             let base = cache.ordinals.task(cold.product)?
@@ -378,7 +378,7 @@ test "a fold keeps task words and ordered optional reads on both sides of a spec
             engine_install(mut cache, request, pin.fence, mut wave)
             assert cache.stats.work.staged_folds == 1 && wave.held.len() == 0
             let resident = read_memo(mut cache, probe)? ?? fail NotFound {}
-            assert resident.reads == [gap, first, gap] && resident.operands == [[7u8], [9u8]]
+            assert resident.reads == [gap, first, gap] && resident.operands == test_operands([[7u8], [9u8]])
             let fresh = open_cache(pin, request)?
             assert read_memo(mut fresh, probe)? == .Some(resident)
             assert fresh.ordinals.task(product)? == task && task_product(mut fresh, task)? == product
@@ -459,7 +459,7 @@ priv fn stage_wide_link(
     let task = cache.ordinals.task(product)?
     let facet = stage_blob(mut cache, product, output, blood_core.projection(output), .None)?
     wave.computed.insert(product, [output.clone()])
-    let memo = Memo { probe, operands: [bytes.clone()], reads: [], peers: [], outputs: [facet] }
+    let memo = Memo { probe, operands: test_operands([bytes.clone()]), reads: [], peers: [], outputs: [facet] }
     replace_memo(mut cache, task, .Some(memo))?
     output
 }
@@ -512,7 +512,7 @@ test "a StdPrefix selection anchors run 1, splices edits, and survives rebase" {
             let current = read_index(req.cache_dir, .Selection)?
             let reader = open_cache(pin, req)?
             let kept = read_memo(mut reader, hot)? ?? fail NotFound {}
-            assert kept.operands == [bytes]
+            assert kept.operands == test_operands([bytes])
             assert read_blob(
                 mut reader, output_key(hot_prod, .LinkInputs), kept.outputs[0].blob,
             )? == output
@@ -637,7 +637,7 @@ test "a StdPrefix selection fold replaces run 1 anchors without keeping the reti
         assert !std.sys.Fs.exists(pack_path(req.cache_dir, "memo", .Some(.Main)))?
         let rf = open_cache(pin, req)?
         let kept = read_memo(mut rf, hot)? ?? fail NotFound {}
-        assert kept.operands == [edit1_bytes]
+        assert kept.operands == test_operands([edit1_bytes])
         assert read_blob(
             mut rf, output_key(hot_prod, .LinkInputs), kept.outputs[0].blob,
         )? == edit1_out
@@ -830,7 +830,7 @@ test "a StdPrefix selection splices via mapped frozen_tail_map on SystemFs and c
         let reader = open_cache(pin, req)?
         defer reader.close()
         let kept = read_memo(mut reader, hot)? ?? fail NotFound {}
-        assert kept.operands == [edit_bytes]
+        assert kept.operands == test_operands([edit_bytes])
         assert read_blob(mut reader, output_key(prod, .LinkInputs), kept.outputs[0].blob)? ==
             edit_out
 
@@ -972,7 +972,7 @@ test "pg_load_leaf retains wide anchor pages for Writer.read_frozen and clears t
             //    `read_frozen` consumes them without opening `frozen_map`, and install clears them.
             let edit2 = open_cache(pin, req)?
             let kept = read_memo(mut edit2, probe)? ?? fail NotFound {}
-            assert kept.operands == [edit_bytes]
+            assert kept.operands == test_operands([edit_bytes])
             assert edit2.anchor_pages.len() == 1
             assert edit2.anchor_pages[0].span == page_blk.span
             assert edit2.anchor_pages[0].raw.len() == want_len
@@ -993,7 +993,7 @@ test "pg_load_leaf retains wide anchor pages for Writer.read_frozen and clears t
 
             let reader = open_cache(pin, req)?
             let kept2 = read_memo(mut reader, probe)? ?? fail NotFound {}
-            assert kept2.operands == [edit2_bytes]
+            assert kept2.operands == test_operands([edit2_bytes])
             assert read_blob(mut reader, output_key(prod, .LinkInputs), kept2.outputs[0].blob)? ==
                 edit2_out
             // Direct `read_frozen` hit on the retained `.Splice(source)` base without opening `frozen_map`.

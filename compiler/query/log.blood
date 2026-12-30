@@ -1740,7 +1740,7 @@ fn pack_page_slice(rows: [Row], jobs: [PageJob], remap: ReadRemap, slice: WorkSl
                     out.reads.push(ReadMove { row: r, memo: m, read: k, id: new_id })
                     changed = true
                 }
-                if changed && copy.memos[m].operands.len() == 0 {
+                if changed && operands_is_empty(copy.memos[m].operands) {
                     sort_u32_vec(mut copy.memos[m].reads)
                     out.resort.push((r, m))
                 }
@@ -3357,7 +3357,7 @@ fn canonical_rings(mut cache: Cache) {
 /// recorded order.
 fn remap_memo(mut memo: Memo, base: u32, remap: [u32]) {
     for read in mut memo.reads { read = remap_ordinal(read, base, remap) }
-    if memo.operands.len() == 0 { sort_u32_vec(mut memo.reads) }
+    if operands_is_empty(memo.operands) { sort_u32_vec(mut memo.reads) }
     for item in mut memo.peers {
         let peer = item
         item = Peer { task: remap_task(peer.task.to_u64(), base, remap).to_u32(), facet: peer.facet }

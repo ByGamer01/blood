@@ -12,7 +12,7 @@ pub struct CachedFacet {
 
 @derive(Eq)
 pub struct Memo {
-    operands: Vec<Vec<u8>> = []
+    priv operands: MemoOperands = MemoOperands {}
     rank: u32 = 0
     ceiling: u32 = 0
     probe: blood_core.Probe
@@ -337,7 +337,7 @@ priv fn unpack_memo_outputs(bytes: [u8], mut r: bind.Reader, trailing_empty_diag
 }
 
 priv fn pack_memo(memo: Memo, mut out: buf<u8>) {
-    let delta = memo.operands.len() == 0 && memo.reads.len() > 0 && memo_reads_is_sorted(memo.reads.view_of())
+    let delta = operands_is_empty(memo.operands) && memo.reads.len() > 0 && memo_reads_is_sorted(memo.reads.view_of())
     let n_out = memo.outputs.len()
     let omit_diag = n_out > 0 && is_inline_empty_diag(memo.outputs[n_out - 1])
     let flags: u8 = 0u8
@@ -366,12 +366,12 @@ priv fn pack_memo(memo: Memo, mut out: buf<u8>) {
 priv fn unpack_memo(bytes: [u8], mut r: bind.Reader) -> Memo fails { std.Malformed } {
     let flags = bind.byte(bytes, mut r)?
     if flags > MEMO_FLAG_MASK { fail std.Malformed { at: r.at - 1 } }
-    let operands: Vec<Vec<u8>> = bind.Pack.unpack(bytes, mut r)?
+    let operands: MemoOperands = bind.Pack.unpack(bytes, mut r)?
     let rank: u32 = bind.Pack.unpack(bytes, mut r)?
     let ceiling: u32 = bind.Pack.unpack(bytes, mut r)?
     let probe = unpack_raw_probe(bytes, mut r)?
     let delta = (flags & MEMO_FLAG_DELTA_READS) != 0u8
-    if delta && operands.len() != 0 { fail std.Malformed { at: r.at } }
+    if delta && !operands_is_empty(operands) { fail std.Malformed { at: r.at } }
     let reads: Vec<u32> = if delta { unpack_memo_reads_delta(bytes, mut r)? } else { bind.Pack.unpack<Vec<u32>>(bytes, mut r)? }
     let peers: Vec<Peer> = bind.Pack.unpack(bytes, mut r)?
     let outputs = unpack_memo_outputs(bytes, mut r, (flags & MEMO_FLAG_EMPTY_DIAG) != 0u8)?
@@ -398,9 +398,7 @@ priv fn pack_rows_at(rows: [Row], at: [u64]) -> Vec<u8> {
             let reads_est = std.u64.saturating_mul(memo.reads.len(), 5u64)
             let outs_est = std.u64.saturating_mul(memo.outputs.len(), 48u64)
             est = std.u64.saturating_add(est, std.u64.saturating_add(128u64, std.u64.saturating_add(reads_est, outs_est)))
-            for op in memo.operands {
-                est = std.u64.saturating_add(est, std.u64.saturating_add(op.len(), 5u64))
-            }
+            est = std.u64.saturating_add(est, operands_wire_len_hint(memo.operands))
         }
     }
     let out: Vec<u8> = Vec.with_capacity_u8(est)

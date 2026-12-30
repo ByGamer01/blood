@@ -620,7 +620,7 @@ priv fn settled_groups(
             }
         }
         if peers.len() == memo.peers.len() { continue }
-        if memo.operands.len() == 0 { sort_u32_vec(mut memo.reads) }
+        if operands_is_empty(memo.operands) { sort_u32_vec(mut memo.reads) }
         memo.peers = move peers
         let task = cache.ordinals.task(p)?
         replace_memo(mut cache, task, .Some(move memo))?

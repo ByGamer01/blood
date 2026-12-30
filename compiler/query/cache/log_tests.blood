@@ -1052,7 +1052,7 @@ test "batched leaf pages pack and stripe byte for byte like one page at a time, 
                         want_reads.push(ReadMove { row: r, memo: m, read: k, id: new_id })
                         changed = true
                     }
-                    if changed && copy.memos[m].operands.len() == 0 {
+                    if changed && operands_is_empty(copy.memos[m].operands) {
                         sort_u32_vec(mut copy.memos[m].reads)
                         want_resort.push((r, m))
                     }
@@ -1105,8 +1105,8 @@ test "batched leaf pages pack and stripe byte for byte like one page at a time, 
     let inv_rows: Vec<Row> = [Row {
         ordinal: 1u32,
         memos: [
-            Memo { probe, operands: [], reads: [10u32, 20u32], peers: [], outputs: [] },
-            Memo { probe, operands: [[1u8]], reads: [10u32, 20u32], peers: [], outputs: [] },
+            Memo { probe, operands: MemoOperands {}, reads: [10u32, 20u32], peers: [], outputs: [] },
+            Memo { probe, operands: test_operands([[1u8]]), reads: [10u32, 20u32], peers: [], outputs: [] },
         ],
     }]
     let inv_jobs: Vec<PageJob> = [PageJob { number: 0u32, at: [0u64] }]
@@ -2081,7 +2081,7 @@ test "u09: base rebase trims dead trailing observations across unloaded pages an
             let fc = stage_blob(mut cache, cold_p, wide, blood_core.projection(wide), .None)?
             wave.computed.insert(cold_p, [wide.clone()])
             replace_memo(mut cache, cold_task, .Some(Memo { probe: cold_probe, reads: [o_cold], peers: [], outputs: [fc] }))?
-            replace_memo(mut cache, ord_task, .Some(Memo { probe: ord_probe, operands: [[1u8], [2u8]], reads: [o_live2, o_live1, o_live2], peers: [], outputs: [] }))?
+            replace_memo(mut cache, ord_task, .Some(Memo { probe: ord_probe, operands: test_operands([[1u8], [2u8]]), reads: [o_live2, o_live1, o_live2], peers: [], outputs: [] }))?
             replace_memo(mut cache, sort_task, .Some(Memo { probe: sort_probe, reads: [o_live1, o_live2], peers: [], outputs: [] }))?
             engine_install(mut cache, req.clone(), pin.fence, mut wave)
 
@@ -2120,7 +2120,7 @@ test "u09: base rebase trims dead trailing observations across unloaded pages an
             let res_ord = read_memo(mut rebaser, ord_probe)? ?? fail NotFound {}
             let res_sort = read_memo(mut rebaser, sort_probe)? ?? fail NotFound {}
             assert res_cold.reads == [new_cold]
-            assert res_ord.reads == [new_live2, o_live1, new_live2] && res_ord.operands == [[1u8], [2u8]]
+            assert res_ord.reads == [new_live2, o_live1, new_live2] && res_ord.operands == test_operands([[1u8], [2u8]])
             assert res_sort.reads == [o_live1, new_live2]
 
             let fresh = open_cache(pin, req)?

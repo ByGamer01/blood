@@ -1547,7 +1547,7 @@ test "store_ticket skips provider leaf faults on Selection waves and reads prior
         gt_store_one(mut cold, mut cold_wave, link, link_reads.clone(), [link_v1.clone()], false)?
         let link_probe = blood_core.Probe { product: link, domain: req.domains.at(.Link) }
         let (cold_row, cold_slot) = read_memo_slot(mut cold, link_probe)? ?? fail NotFound {}
-        assert cold.rows[cold_row].memos[cold_slot].operands.len() == count + 1
+        assert operands_len(cold.rows[cold_row].memos[cold_slot].operands) == count + 1
         let prior_rank = cold.rows[cold_row].memos[cold_slot].rank
         assert prior_rank != 0
         cold.rows[cold_row].memos[cold_slot].ceiling = 7
@@ -1738,7 +1738,7 @@ test "scan_link_prior seeds wave.obs.outs and checks operands with ready_digest"
             reads: [r_own, r_live, r_absent, r_cert, r_removed, r_sentinel, r_newer],
             peers: [],
             outputs: [],
-            operands: [payload.clone()],
+            operands: test_operands([payload.clone()]),
         }))?
         let (row, slot) = read_memo_slot(mut cache, link_probe)? ?? fail NotFound {}
 

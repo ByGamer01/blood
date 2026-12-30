@@ -331,7 +331,7 @@ test "link_delta: library exports, gate flags, and damaged operand" {
             }
         }
         let idx = hit_op ?? fail std.NotFound {}
-        cache.rows[row].memos[slot].operands[idx][0] = cache.rows[row].memos[slot].operands[idx][0] ^ 1u8
+        test_flip_operand_byte(mut cache.rows[row].memos[slot].operands, idx, 1u8)?
         let fake_out = blood_core.Output { facet: .DevRow, answer: .Ready([0xAAu8]) }
         wave.computed.insert(helper_unit, [fake_out])
         let _ = wave.produced.insert(helper_unit)

@@ -1,0 +1,288 @@
+/// Flat, wire-compatible storage for `Memo.operands` (`Vec<Vec<u8>>` on disk, zero format bump).
+///
+/// Empty memos hold `.None` (an 8-byte null-niched `Option<std.Box<OperandSlab>>` on 64-bit native
+/// targets with zero heap allocations). Non-empty memos store the exact concatenated `bind.Pack`
+/// `[varint(len), payload]` body of `Vec<Vec<u8>>` in one `wire` buffer plus an 8-byte
+/// `OperandSpan { off, len }` index per operand, turning per-operand heap allocations, scattered
+/// pack copies, and frees on wide `.Link` memos into a single contiguous slab. In-place
+/// replacements (`operands_replace`, used by `try_link_delta_in`) record a sorted `patches`
+/// overlay so `wire` is not copied until `bind.Pack.pack` splices it directly into `out`.
+namespace blood.query;
+
+/// Maximum encoded byte length of a `bind.Pack` `u64` LEB128 length prefix.
+priv const OPERAND_VARINT_MAX: u64 = 10u64
+
+/// Payload range `[off, off + len)` of one operand inside `OperandSlab.wire`.
+/// Entries in `wire` are strictly contiguous `[varint(len_i), payload_i]`, so entry `i`'s encoded
+/// frame begins at `0` for `i == 0` and at `spans[i - 1].off + spans[i - 1].len` otherwise.
+@derive(Copy, Eq)
+priv struct OperandSpan {
+    priv off: u32
+    priv len: u32
+}
+
+/// One in-place replacement overlaying `spans[idx]`, kept strictly ascending by `idx`.
+priv struct OperandPatch {
+    priv idx: u32
+    priv bytes: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum OperandPatchPos {
+    Hit(u64)
+    Insert(u64)
+}
+
+priv struct OperandSlab {
+    priv wire: Vec<u8> = []
+    priv spans: Vec<OperandSpan> = []
+    priv patches: Vec<OperandPatch> = []
+}
+
+/// Retained `Memo` operands with the exact `bind.Pack` wire encoding, depth, budget, and
+/// canonicality of `Vec<Vec<u8>>`.
+priv struct MemoOperands {
+    priv slab: Option<std.Box<OperandSlab>> = .None
+}
+
+@inline
+priv fn operand_entry_start(spans: [OperandSpan], idx: u64) -> u64 {
+    if idx == 0u64 { 0u64 } else { spans[idx - 1u64].off.to_u64() + spans[idx - 1u64].len.to_u64() }
+}
+
+@inline
+priv fn operand_entry_end(spans: [OperandSpan], idx: u64) -> u64 {
+    spans[idx].off.to_u64() + spans[idx].len.to_u64()
+}
+
+@inline
+priv fn operand_buf_append(mut out: buf<u8>, src: [u8], start: u64, len: u64) {
+    if len == 0u64 { return }
+    let used = out.len()
+    out.reserve(len)
+    out.copy_from_slice(used, src, start, len)
+}
+
+priv fn operand_patch_find(patches: [OperandPatch], want: u32) -> OperandPatchPos {
+    let lo: u64 = 0u64
+    let hi: u64 = patches.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = patches[mid].idx
+        if cur < want { lo = mid + 1u64 }
+        else if cur > want { hi = mid }
+        else { return .Hit(mid) }
+    }
+    .Insert(lo)
+}
+
+/// Borrows operand `idx`'s payload from raw slab slices; caller ensures `idx < spans.len()`.
+@inline
+priv fn operand_slices_get(
+    wire: [u8], spans: [OperandSpan], patches: [OperandPatch], idx: u64,
+) -> [u8] from { wire, patches } {
+    if !patches.is_empty() && idx <= std.u32.MAX.to_u64() {
+        if operand_patch_find(patches, idx.to_u32()) is .Hit(pi) {
+            return patches[pi].bytes.view_of()
+        }
+    }
+    let sp = spans[idx]
+    let off = sp.off.to_u64()
+    wire[off..off + sp.len.to_u64()]
+}
+
+/// Upper bound on the packed body byte length of `s` (excluding the leading element-count varint).
+/// Exact when `s.patches` is empty; shared by `operands_wire_len_hint` and `bind.Pack.pack`.
+priv fn operand_slab_body_hint(s: OperandSlab) -> u64 {
+    if s.patches.is_empty() { return s.wire.len() }
+    let spans = s.spans.view_of()
+    let removed: u64 = 0u64
+    let added: u64 = 0u64
+    for p in s.patches {
+        let pi = p.idx.to_u64()
+        removed = std.u64.saturating_add(removed, operand_entry_end(spans, pi) - operand_entry_start(spans, pi))
+        added = std.u64.saturating_add(added, std.u64.saturating_add(p.bytes.len(), OPERAND_VARINT_MAX))
+    }
+    std.u64.saturating_add(std.u64.saturating_sub(s.wire.len(), removed), added)
+}
+
+@inline
+priv fn operands_len(ops: MemoOperands) -> u64 {
+    match ops.slab {
+        .Some(b) => if b.is_empty() { 0u64 } else { b.view_of()[0u64].spans.len() }
+        .None => 0u64
+    }
+}
+
+@inline
+priv fn operands_is_empty(ops: MemoOperands) -> bool {
+    operands_len(ops) == 0u64
+}
+
+/// Upper bound on the packed operand-body byte length of `ops` (0 when empty).
+@inline
+priv fn operands_wire_len_hint(ops: MemoOperands) -> u64 {
+    match ops.slab {
+        .Some(b) => if b.is_empty() { 0u64 } else { operand_slab_body_hint(b.view_of()[0u64]) }
+        .None => 0u64
+    }
+}
+
+priv fn operands_into_slab(move ops: MemoOperands) -> OperandSlab {
+    match move ops.slab {
+        .Some(b) => if b.is_empty() { OperandSlab {} } else { b.into_inner() }
+        .None => OperandSlab {}
+    }
+}
+
+priv fn operands_from_slab(move s: OperandSlab) -> MemoOperands {
+    if s.spans.is_empty() { MemoOperands {} }
+    else { MemoOperands { slab: .Some(std.Box.new(move s)) } }
+}
+
+priv fn operand_slab_reserve(mut s: OperandSlab, count: u64, wire_bytes: u64) {
+    if count > 0u64 { s.spans.reserve(count) }
+    if wire_bytes > 0u64 { s.wire.reserve(wire_bytes) }
+}
+
+/// Appends one `[varint(len), bytes]` entry onto `s`, matching `bind.pack_u8_buf`.
+priv fn operand_slab_push(mut s: OperandSlab, bytes: [u8]) fails { CacheFault } {
+    let n = bytes.len()
+    let start = s.wire.len()
+    let max_u32 = std.u32.MAX.to_u64()
+    if s.spans.len() > max_u32 || start > max_u32 - OPERAND_VARINT_MAX ||
+        n > max_u32 - OPERAND_VARINT_MAX - start
+    {
+        fail CacheFault.Exhausted
+    }
+    bind.Pack.pack(n, mut s.wire.items)
+    let off = s.wire.len()
+    if n > 0u64 { s.wire.push_bytes(bytes) }
+    s.spans.push(OperandSpan { off: off.to_u32(), len: n.to_u32() })
+}
+
+/// Lends operand `idx`'s payload to `f` without cloning, failing `CacheFault.Damaged` if out of
+/// bounds. Uses a callback (matching `wave_computed_with`) because a slice borrowed through a
+/// matched `Option<std.Box<_>>` binding cannot escape via `from { ops }`.
+priv fn operands_with(
+    ops: MemoOperands, idx: u64, f: |[u8]| -> () from {},
+) fails { CacheFault } {
+    let .Some(b) = ops.slab else { fail CacheFault.Damaged }
+    if b.is_empty() { fail CacheFault.Damaged }
+    let s = b.view_of()[0u64]
+    if idx >= s.spans.len() { fail CacheFault.Damaged }
+    f(operand_slices_get(s.wire.view_of(), s.spans.view_of(), s.patches.view_of(), idx))
+}
+
+/// Returns an owned copy of operand `idx`'s payload, failing `CacheFault.Damaged` if out of bounds.
+priv fn operands_get_cloned(ops: MemoOperands, idx: u64) -> Vec<u8> fails { CacheFault } {
+    let out: Vec<u8> = []
+    operands_with(ops, idx, |raw: [u8]| { out = raw.to_vec() })?
+    out
+}
+
+/// Overlays operand `idx` with `bytes` in place without copying `wire`, reusing the existing
+/// `std.Box` cell. Leaves `ops` unchanged and fails `CacheFault.Invariant` if `idx` is out of
+/// bounds.
+priv fn operands_replace(mut ops: MemoOperands, idx: u64, move bytes: Vec<u8>) fails { CacheFault } {
+    let .Some(b) = std.mem.replace(mut ops.slab, .None) else { fail CacheFault.Invariant }
+    if b.is_empty() { fail CacheFault.Invariant }
+    let s = b.take()
+    if idx >= s.spans.len() || idx > std.u32.MAX.to_u64() {
+        b.set(move s)
+        ops.slab = .Some(move b)
+        fail CacheFault.Invariant
+    }
+    let want = idx.to_u32()
+    match operand_patch_find(s.patches.view_of(), want) {
+        .Hit(pi) => { s.patches[pi].bytes = move bytes }
+        .Insert(pi) => {
+            let cur = OperandPatch { idx: want, bytes: move bytes }
+            for j in pi..s.patches.len() {
+                cur = std.mem.replace(mut s.patches[j], move cur)
+            }
+            s.patches.push(move cur)
+        }
+    }
+    b.set(move s)
+    ops.slab = .Some(move b)
+}
+
+impl std.Eq for MemoOperands {
+    fn eq(a: Self, b: Self) -> bool {
+        let n = operands_len(a)
+        if n != operands_len(b) { return false }
+        if n == 0u64 { return true }
+        let .Some(ba) = a.slab else { return false }
+        let .Some(bb) = b.slab else { return false }
+        let sa = ba.view_of()[0u64]
+        let sb = bb.view_of()[0u64]
+        let aw = sa.wire.view_of()
+        let bw = sb.wire.view_of()
+        let ap = sa.patches.view_of()
+        let bp = sb.patches.view_of()
+        // `bind.Pack` length varints are canonical (non-canonical varints fail `unpack_u8_span`),
+        // so two unpatched slabs represent the same `Vec<Vec<u8>>` iff their `wire` bytes match.
+        if ap.is_empty() && bp.is_empty() { return std.bytes.eq(aw, bw) }
+        let asp = sa.spans.view_of()
+        let bsp = sb.spans.view_of()
+        for i in 0..n {
+            if !std.bytes.eq(operand_slices_get(aw, asp, ap, i), operand_slices_get(bw, bsp, bp, i)) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl bind.Pack for MemoOperands {
+    fn pack(x: Self, mut out: buf<u8>) {
+        let .Some(b) = x.slab else { bind.Pack.pack(0u64, mut out); return }
+        if b.is_empty() { bind.Pack.pack(0u64, mut out); return }
+        let s = b.view_of()[0u64]
+        let n = s.spans.len()
+        bind.Pack.pack(n, mut out)
+        if n == 0u64 { return }
+        let wire = s.wire.view_of()
+        if s.patches.is_empty() {
+            operand_buf_append(mut out, wire, 0u64, wire.len())
+            return
+        }
+        out.reserve(operand_slab_body_hint(s))
+        let spans = s.spans.view_of()
+        let cursor: u64 = 0u64
+        for p in s.patches {
+            let pi = p.idx.to_u64()
+            let es = operand_entry_start(spans, pi)
+            let ee = operand_entry_end(spans, pi)
+            operand_buf_append(mut out, wire, cursor, es - cursor)
+            bind.Pack.pack(p.bytes, mut out)
+            cursor = ee
+        }
+        operand_buf_append(mut out, wire, cursor, wire.len() - cursor)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> MemoOperands fails { std.Malformed } {
+        let count = bind.open_vec_header<Vec<u8>>(bytes, mut r)?
+        defer bind.leave(mut r)
+        if count == 0u64 { return MemoOperands {} }
+        let body_start = r.at
+        let rem = if r.at <= bytes.len() { bytes.len() - r.at } else { 0u64 }
+        let cap = blood.codec.vec_reserve_cap(count, rem, 1u64, LINK_INPUTS_RESERVE_MAX)
+        let spans: Vec<OperandSpan> = if cap > 0u64 { Vec.with_capacity(cap) } else { [] }
+        let max_u32 = std.u32.MAX.to_u64()
+        for _ in 0..count {
+            let item_start = r.at
+            let before = bind.remaining_budget(r)
+            let (at, len) = bind.unpack_u8_span(bytes, mut r)?
+            bind.charge_empty_item(mut r, item_start, before)?
+            let rel = at - body_start
+            if rel > max_u32 || len > max_u32 - rel { fail std.Malformed { at: item_start } }
+            spans.push(OperandSpan { off: rel.to_u32(), len: len.to_u32() })
+        }
+        let wire_len = r.at - body_start
+        let wire: Vec<u8> = Vec.with_capacity_u8(wire_len)
+        wire.push_bytes(bytes[body_start..r.at])
+        MemoOperands { slab: .Some(std.Box.new(OperandSlab { wire: move wire, spans: move spans, patches: [] })) }
+    }
+}

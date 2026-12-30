@@ -182,7 +182,7 @@ test "restore_operands: skips target_affected providers and rejects mismatched f
 
             let _ = wave.target_affected.insert(p_stale)
             let memo = Memo {
-                operands: [bytes_stale, bytes_keep]
+                operands: test_operands([bytes_stale, bytes_keep])
                 probe: blood_core.Probe { domain: request.domains.link, product: link_prod }
                 reads: [r_stale, r_keep]
                 peers: []
@@ -201,7 +201,7 @@ test "restore_operands: skips target_affected providers and rejects mismatched f
             let t_bad = cache.ordinals.task(p_bad)?.to_u32()
             let r_bad = cache.ordinals.intern(.Observation { node: .Output { task: t_bad, facet: .Calls, seen: .Present(dig_keep) }, foreign: false })?
             let bad_memo = Memo {
-                operands: [std.bytes.of_str("tampered-calls")]
+                operands: test_operands([std.bytes.of_str("tampered-calls")])
                 probe: blood_core.Probe { domain: request.domains.link, product: link_prod }
                 reads: [r_bad]
                 peers: []
@@ -437,7 +437,7 @@ test "restore_operands and scan_link_prior skip removed members while keeping op
 
             let _ = wave.removed.insert(removed_id)
             let memo = Memo {
-                operands: [bytes_removed, bytes_keep]
+                operands: test_operands([bytes_removed, bytes_keep])
                 probe: blood_core.Probe { domain: request.domains.link, product: link_prod }
                 reads: [r_removed, r_removed_abi, r_keep]
                 peers: []
@@ -626,7 +626,7 @@ test "scan_link_prior verifies large operand batches in parallel without populat
             let probe = blood_core.Probe { domain: request.domains.link, product: link_prod }
             let link_task = cache.ordinals.task(link_prod)?
             replace_memo(mut cache, link_task, .Some(Memo {
-                operands: operands.clone(), probe, reads, peers: [], outputs: [],
+                operands: test_operands(operands), probe, reads, peers: [], outputs: [],
             }))?
             let (row, slot) = read_memo_slot(mut cache, probe)? ?? fail NotFound {}
 
@@ -646,19 +646,18 @@ test "scan_link_prior verifies large operand batches in parallel without populat
                 mut cache, wave, .Some((row, slot)), mut m_borrow, core_reads,
                 mut saved, .Borrow,
             )?
-            assert m_borrow.operands == operands && saved.len() == count
+            assert m_borrow.operands == test_operands(operands) && saved.len() == count
 
             let m_take = Memo { probe, reads: [], peers: [], outputs: [] }
             retain_operands(
                 mut cache, wave, .Some((row, slot)), mut m_take, core_reads,
                 mut saved, .Take,
             )?
-            assert m_take.operands == operands && saved.is_empty() && cache.objects.is_empty()
+            assert m_take.operands == test_operands(operands) && saved.is_empty() && cache.objects.is_empty()
 
             // A tampered operand past the parallel threshold fails closed before inserting any.
             let bad_idx = LINK_OPERAND_VERIFY_PAR_MIN + 1u64
-            cache.rows[row].memos[slot].operands[bad_idx][0] =
-                cache.rows[row].memos[slot].operands[bad_idx][0] ^ 0xffu8
+            test_flip_operand_byte(mut cache.rows[row].memos[slot].operands, bad_idx, 0xffu8)?
             let bad_wave = Wave { selection: true, domains: request.domains, parameters: Map.new() }
             let bad_saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
             let bi: Vec<blood_core.InputKey> = []

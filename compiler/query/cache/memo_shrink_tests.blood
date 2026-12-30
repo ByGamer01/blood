@@ -292,7 +292,7 @@ test "sorted delta memo reads shrink wire bytes, keep operand order, and reject 
     assert unpack_rows(raw_s.view_of(), QUERY_UNPACK_LIMIT)?[0].memos[0] == m_sorted
 
     // Unsorted reads with operands keep exact positional order.
-    let m_ops = Memo { operands: [[7u8]], rank: 1, ceiling: 1, probe, reads: [500u32, 10u32, 500u32], peers: [], outputs: [] }
+    let m_ops = Memo { operands: test_operands([[7u8]]), rank: 1, ceiling: 1, probe, reads: [500u32, 10u32, 500u32], peers: [], outputs: [] }
     let raw_o = pack_rows([Row { ordinal: 2u32, memos: [m_ops.clone()], groups: [] }])
     assert unpack_rows(raw_o.view_of(), QUERY_UNPACK_LIMIT)?[0].memos[0] == m_ops
 
@@ -639,4 +639,178 @@ test "ImplOps seals each op's Cfg on its own, so one op decodes without touching
         .Checked { impl_written_ops, .. } => impl_written_ops == .Some(partial_ops)
         _ => false
     }
+}
+
+/// Builds a `MemoOperands` slab from `items` for query tests.
+priv fn test_operands(items: Vec<Vec<u8>>) -> MemoOperands {
+    let slab = OperandSlab {}
+    for item in items {
+        assert (try operand_slab_push(mut slab, item.view_of())).is_ok()
+    }
+    operands_from_slab(move slab)
+}
+
+/// Flips byte 0 of operand `idx` in place (inside `wire` when unpatched, or inside its overlay
+/// patch) so tamper tests exercise the exact resident representation.
+priv fn test_flip_operand_byte(mut ops: MemoOperands, idx: u64, mask: u8) fails { CacheFault } {
+    let .Some(b) = std.mem.replace(mut ops.slab, .None) else { fail CacheFault.Invariant }
+    let s = b.take()
+    match operand_patch_find(s.patches.view_of(), idx.to_u32()) {
+        .Hit(pi) => { s.patches[pi].bytes[0] = s.patches[pi].bytes[0] ^ mask }
+        .Insert(_) => {
+            let off = s.spans[idx].off.to_u64()
+            s.wire[off] = s.wire[off] ^ mask
+        }
+    }
+    b.set(move s)
+    ops.slab = .Some(move b)
+}
+
+test "MemoOperands: bind.Pack wire, cursor, depth, budget, and error parity with Vec<Vec<u8>>" {
+    assert std.mem.size_of<MemoOperands>() <= std.mem.size_of<Vec<Vec<u8>>>()
+    let empty = MemoOperands {}
+    assert empty.slab is .None && operands_is_empty(empty) && operands_wire_len_hint(empty) == 0u64
+    assert operands_from_slab(OperandSlab {}).slab is .None
+    assert (try operands_get_cloned(empty, 0u64)) is .Err(.Damaged)
+
+    let cases: Vec<Vec<Vec<u8>>> = [
+        [],
+        [[]],
+        [[], [1u8], [], [2u8, 3u8, 4u8]],
+        [Vec.filled(127u64, 0x41u8), Vec.filled(128u64, 0x42u8), Vec.filled(16_384u64, 0x43u8), []],
+    ]
+    for sample in cases {
+        let ref_wire = blood_core.packed(sample)
+        let slab = test_operands(sample)
+        assert blood_core.packed(slab) == ref_wire
+        assert operands_len(slab) == sample.len()
+        for i in 0..sample.len() {
+            let eq = false
+            let want_i = sample[i].view_of()
+            operands_with(slab, i, |raw: [u8]| { eq = std.bytes.eq(raw, want_i) })?
+            assert eq
+            assert operands_get_cloned(slab, i)? == sample[i]
+        }
+        assert (try operands_get_cloned(slab, sample.len())) is .Err(.Damaged)
+
+        let r_ref = query_reader_within(ref_wire.view_of(), QUERY_UNPACK_LIMIT)?
+        let r_got = query_reader_within(ref_wire.view_of(), QUERY_UNPACK_LIMIT)?
+        let v_ref: Vec<Vec<u8>> = bind.Pack.unpack(ref_wire.view_of(), mut r_ref)?
+        let v_got: MemoOperands = bind.Pack.unpack(ref_wire.view_of(), mut r_got)?
+        assert r_got.at == r_ref.at && r_got.depth == r_ref.depth
+        assert bind.remaining_budget(r_got) == bind.remaining_budget(r_ref)
+        assert v_got == test_operands(v_ref)
+        assert (sample.is_empty()) == (v_got.slab is .None)
+        let hdr = blood_core.packed(sample.len())
+        assert operands_wire_len_hint(v_got) == ref_wire.len() - hdr.len()
+    }
+
+    // Malformed inputs: empty, truncated payload, non-canonical outer/inner varints, bogus count.
+    let bads: Vec<Vec<u8>> = [
+        [],
+        [1u8],
+        [1u8, 4u8, 0xAAu8, 0xBBu8],
+        [0x80u8, 0x00u8],
+        [1u8, 0x81u8, 0x00u8, 0xAAu8],
+        [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8],
+    ]
+    for bad in bads {
+        let r_ref = query_reader_within(bad.view_of(), QUERY_UNPACK_LIMIT)?
+        let r_got = query_reader_within(bad.view_of(), QUERY_UNPACK_LIMIT)?
+        let e_ref = try bind.Pack.unpack<Vec<Vec<u8>>>(bad.view_of(), mut r_ref)
+        let e_got = try bind.Pack.unpack<MemoOperands>(bad.view_of(), mut r_got)
+        assert e_ref.is_err() && e_got.is_err()
+        assert r_got.at == r_ref.at && r_got.depth == r_ref.depth
+    }
+
+    // Tight budget and near-limit depth (outer and inner frame) match `Vec<Vec<u8>>`.
+    let one_v: Vec<Vec<u8>> = [[1u8, 2u8, 3u8]]
+    let one = blood_core.packed(one_v)
+    let rt_ref = bind.reader_with_budget(0u64, 1u64, 64u64)
+    let rt_got = bind.reader_with_budget(0u64, 1u64, 64u64)
+    assert (try bind.Pack.unpack<Vec<Vec<u8>>>(one.view_of(), mut rt_ref)).is_err()
+    assert (try bind.Pack.unpack<MemoOperands>(one.view_of(), mut rt_got)).is_err()
+    assert rt_got.at == rt_ref.at && rt_got.depth == rt_ref.depth
+    for d in [199u64, 200u64] {
+        let rd_ref = query_reader_within(one.view_of(), QUERY_UNPACK_LIMIT)?
+        let rd_got = query_reader_within(one.view_of(), QUERY_UNPACK_LIMIT)?
+        rd_ref.depth = d
+        rd_got.depth = d
+        let er = try bind.Pack.unpack<Vec<Vec<u8>>>(one.view_of(), mut rd_ref)
+        let eg = try bind.Pack.unpack<MemoOperands>(one.view_of(), mut rd_got)
+        assert er.is_err() == eg.is_err() && rd_got.at == rd_ref.at && rd_got.depth == rd_ref.depth
+    }
+}
+
+test "MemoOperands: operands_replace overlay, Eq, pack splicing, clone, and OOB safety" {
+    let want: Vec<Vec<u8>> = [
+        [1u8, 2u8],
+        Vec.filled(200u64, 0x11u8),
+        [],
+        [9u8],
+        Vec.filled(300u64, 0x22u8),
+    ]
+    let ops = test_operands(want)
+    let snap = ops.clone()
+
+    // Out-of-bounds replace fails without dropping or altering the slab.
+    assert (try operands_replace(mut ops, 5u64, [0xEEu8])) is .Err(.Invariant)
+    assert ops == snap
+    let empty = MemoOperands {}
+    assert (try operands_replace(mut empty, 0u64, [1u8])) is .Err(.Invariant)
+
+    // Out-of-order patches covering last, first, shrink-to-empty, grow-across-varint, and overwrite.
+    let edits: Vec<(u64, Vec<u8>)> = [
+        (4u64, [0x77u8]),
+        (0u64, Vec.filled(300u64, 0x33u8)),
+        (1u64, []),
+        (2u64, Vec.filled(130u64, 0x44u8)),
+        (0u64, [0x55u8, 0x66u8]),
+    ]
+    for (idx, bytes) in move edits {
+        want[idx] = bytes.clone()
+        operands_replace(mut ops, idx, move bytes)?
+        let canon = test_operands(want)
+        assert ops == canon && canon == ops
+        assert ops != snap
+        let packed = blood_core.packed(ops)
+        let ref_packed = blood_core.packed(want)
+        assert packed == ref_packed
+        let hdr = blood_core.packed(want.len())
+        assert operands_wire_len_hint(ops) >= packed.len() - hdr.len()
+        let back: MemoOperands = blood_core.unpacked_within(packed.view_of(), QUERY_UNPACK_LIMIT)?
+        assert back == ops
+        if back.slab is .Some(b) { assert b.view_of()[0u64].patches.is_empty() } else { assert false }
+    }
+    // Patching back to original values restores equality with the unpatched clone.
+    let orig: Vec<Vec<u8>> = [
+        [1u8, 2u8],
+        Vec.filled(200u64, 0x11u8),
+        [],
+        [9u8],
+        Vec.filled(300u64, 0x22u8),
+    ]
+    for i in 0..orig.len() { operands_replace(mut ops, i, orig[i].clone())? }
+    assert ops == snap && snap == ops
+
+    // Slice verifier sees a differing overlay patch (idx 0) alongside an unpatched wire slot (idx 3),
+    // and rejects the stale pre-patch digest of idx 0.
+    let mixed = snap.clone()
+    operands_replace(mut mixed, 0u64, [0xABu8, 0xCDu8])?
+    let .Some(b) = mixed.slab else { fail NotFound {} }
+    let s = b.view_of()[0u64]
+    assert s.patches.len() == 1u64
+    let d0_old = blood_core.ready_digest(.DevRow, [1u8, 2u8])
+    let d0_new = blood_core.ready_digest(.DevRow, [0xABu8, 0xCDu8])
+    let d3 = blood_core.ready_digest(.DevRow, [9u8])
+    let dummy_p = member_product(blood_core.DefId { hi: 1, lo: 2 }, .Unit)
+    let pend: Vec<PendingOperand> = [
+        PendingOperand { idx: 0u64, key: output_key(dummy_p, .DevRow), digest: d0_new },
+        PendingOperand { idx: 3u64, key: output_key(dummy_p, .DevRow), digest: d3 },
+    ]
+    assert verify_pending_operands(s.wire.view_of(), s.spans.view_of(), s.patches.view_of(), pend.view_of())
+    let stale_pend: Vec<PendingOperand> = [
+        PendingOperand { idx: 0u64, key: output_key(dummy_p, .DevRow), digest: d0_old },
+    ]
+    assert !verify_pending_operands(s.wire.view_of(), s.spans.view_of(), s.patches.view_of(), stale_pend.view_of())
 }

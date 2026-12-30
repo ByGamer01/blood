@@ -127,7 +127,7 @@ priv fn pick_cutoff_minimum(
         let read_len = cache.rows[at].memos[si].reads.len()
         if read_len > SELECTION_CUTOFF_MAX_READS { return .None }
         let peer_len = cache.rows[at].memos[si].peers.len()
-        let op_len = cache.rows[at].memos[si].operands.len()
+        let op_len = operands_len(cache.rows[at].memos[si].operands)
         let out_len = cache.rows[at].memos[si].outputs.len()
         if cutoff_phase_eligible(p) && peer_len == 0 && op_len == 0 &&
             read_len != 0 && out_len != 0 &&

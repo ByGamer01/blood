@@ -729,7 +729,7 @@ priv fn prior_operand_bytes(
     let (row, slot) = prior_slot
     let product = cache.rows[row].memos[slot].probe.product
     let read_len = cache.rows[row].memos[slot].reads.len()
-    let operand_len = cache.rows[row].memos[slot].operands.len()
+    let operand_len = operands_len(cache.rows[row].memos[slot].operands)
     let at: u64 = 0
     for j in 0..read_len {
         let ref = cache.rows[row].memos[slot].reads[j]
@@ -747,11 +747,13 @@ priv fn prior_operand_bytes(
         let i = at
         at += 1
         if selector is .Output(k) && k == target {
-            let actual = blood_core.ready_digest(
-                k.facet, cache.rows[row].memos[slot].operands[i].view_of(),
-            )
-            if actual != expected { fail .Damaged }
-            return .Some(cache.rows[row].memos[slot].operands[i].clone())
+            let facet = k.facet
+            let matched: Option<Vec<u8>> = .None
+            operands_with(cache.rows[row].memos[slot].operands, i, |raw: [u8]| {
+                if blood_core.ready_digest(facet, raw) == expected { matched = .Some(raw.to_vec()) }
+            })?
+            let .Some(raw) = move matched else { fail .Damaged }
+            return .Some(move raw)
         }
     }
     .None
@@ -802,8 +804,10 @@ priv fn retain_operands(
 ) needs { std.sys.Fs } fails { CacheFault } {
     let product = memo.probe.product
     if !may_retain_operands(product) { return }
+    let slab = operands_into_slab(std.mem.replace(mut memo.operands, MemoOperands {}))
     if prior is .Some((pr, ps)) {
-        memo.operands.reserve(cache.rows[pr].memos[ps].operands.len())
+        let prior_ops = cache.rows[pr].memos[ps].operands
+        operand_slab_reserve(mut slab, operands_len(prior_ops), operands_wire_len_hint(prior_ops))
     }
     let want_input = product.phase is .Instance
     for i in 0..reads.len() {
@@ -811,7 +815,11 @@ priv fn retain_operands(
         let read = reads[i]
         if !retain_read(product, read.selector) { continue }
         let bytes = match read.selector {
-            .Input(k) => wave.parameters.get_cloned(k) ?? fail CacheFault.Invariant
+            .Input(k) => {
+                let .Some(raw) = wave.parameters.get_view(k) else { fail CacheFault.Invariant }
+                operand_slab_push(mut slab, raw.view_of())?
+                continue
+            }
             .Output(k) => {
                 let .Present(expected) = read.seen else { fail CacheFault.Invariant }
                 let found_answer: Option<blood_core.Answer> = .None
@@ -852,8 +860,9 @@ priv fn retain_operands(
                 raw
             }
         }
-        memo.operands.push(move bytes)
+        operand_slab_push(mut slab, bytes.view_of())?
     }
+    memo.operands = operands_from_slab(move slab)
 }
 
 priv const LINK_PREADMIT_INPUT_LIMIT: u64 = ADMIT_MEMO_LIMIT
@@ -877,25 +886,31 @@ priv struct PendingOperand {
 }
 
 priv fn verify_operand_slice(
-    operands: [Vec<u8>], pending: [PendingOperand], slice: WorkSlice,
+    wire: [u8], spans: [OperandSpan], patches: [OperandPatch],
+    pending: [PendingOperand], slice: WorkSlice,
 ) -> bool {
     for i in slice.lo..slice.hi {
         let idx = pending[i].idx
-        let got = blood_core.ready_digest(pending[i].key.facet, operands[idx].view_of())
+        if idx >= spans.len() { return false }
+        let got = blood_core.ready_digest(
+            pending[i].key.facet, operand_slices_get(wire, spans, patches, idx),
+        )
         if got != pending[i].digest { return false }
     }
     true
 }
 
-priv fn verify_pending_operands(operands: [Vec<u8>], pending: [PendingOperand]) -> bool {
+priv fn verify_pending_operands(
+    wire: [u8], spans: [OperandSpan], patches: [OperandPatch], pending: [PendingOperand],
+) -> bool {
     if pending.len() < LINK_OPERAND_VERIFY_PAR_MIN {
-        return verify_operand_slice(operands, pending, WorkSlice { lo: 0, hi: pending.len() })
+        return verify_operand_slice(wire, spans, patches, pending, WorkSlice { lo: 0, hi: pending.len() })
     }
     let parts: Vec<bool> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let width = std.num.min<u64>(std.tasks.Tasks.width(), LINK_OPERAND_VERIFY_WORKERS_MAX)
         let slices = work_slices(pending.len(), width)
         std.tasks.par_map(slices.view_of(), { s: WorkSlice =>
-            verify_operand_slice(operands, pending, s)
+            verify_operand_slice(wire, spans, patches, pending, s)
         })
     }
     for ok in parts { if !ok { return false } }
@@ -939,7 +954,7 @@ priv fn scan_link_prior(
 ) needs { std.sys.Fs } fails { CacheFault } {
     let product = cache.rows[row].memos[slot].probe.product
     let read_len = cache.rows[row].memos[slot].reads.len()
-    let op_len = cache.rows[row].memos[slot].operands.len()
+    let op_len = operands_len(cache.rows[row].memos[slot].operands)
     let restore_ops = restore && op_len != 0
     let seed_obs = may_compact_memos(cache, wave)
     if seed_obs { wave.obs.outs.reserve(read_len) }
@@ -993,12 +1008,17 @@ priv fn scan_link_prior(
     // (skipping `cache.objects` duplicate clones and LRU churn); `frontier_ticket` passes `f.saved`
     // back into `retain_operands` when storing the settled `.Link` memo.
     if !pending_ops.is_empty() {
-        let operands = cache.rows[row].memos[slot].operands.view_of()
-        if !verify_pending_operands(operands, pending_ops.view_of()) { fail CacheFault.Damaged }
+        let .Some(op_box) = cache.rows[row].memos[slot].operands.slab else { fail CacheFault.Damaged }
+        if op_box.is_empty() { fail CacheFault.Damaged }
+        let op_slab = op_box.view_of()[0u64]
+        let wire = op_slab.wire.view_of()
+        let spans = op_slab.spans.view_of()
+        let patches = op_slab.patches.view_of()
+        if !verify_pending_operands(wire, spans, patches, pending_ops.view_of()) { fail CacheFault.Damaged }
         saved.reserve(pending_ops.len())
         wave.memo.digests.reserve(pending_ops.len())
         for item in move pending_ops {
-            let raw = operands[item.idx].clone()
+            let raw = operand_slices_get(wire, spans, patches, item.idx).to_vec()
             wave.memo.digests.insert(item.key, item.digest)
             saved.insert(item.key, .Some(.Ready(move raw)))
         }
@@ -1019,24 +1039,36 @@ priv fn restore_operands(mut cache: Cache, mut wave: Wave, mut saved: Map<blood_
             }
         }
         if !retain_read(product, selector) { continue }
-        if at >= memo.operands.len() { fail CacheFault.Damaged }
+        if at >= operands_len(memo.operands) { fail CacheFault.Damaged }
         let i = at
         at += 1
         match selector {
             .Input(k) => {
                 let .Some(spec) = product.specialization else { fail CacheFault.Damaged }
-                if blood_core.digest(INSTANCE_DOMAIN, memo.operands[i].view_of()) != spec { fail CacheFault.Damaged }
-                if !wave.parameters.contains(k) { wave.parameters.insert(k, memo.operands[i].clone()) }
+                let need_insert = !wave.parameters.contains(k)
+                let ok = false
+                let copy: Option<Vec<u8>> = .None
+                operands_with(memo.operands, i, |raw: [u8]| {
+                    if blood_core.digest(INSTANCE_DOMAIN, raw) == spec {
+                        ok = true
+                        if need_insert { copy = .Some(raw.to_vec()) }
+                    }
+                })?
+                if !ok { fail CacheFault.Damaged }
+                match move copy {
+                    .Some(raw) => { wave.parameters.insert(k, move raw) }
+                    .None => ()
+                }
             }
             .Output(k) => {
                 if (k.provider.subject is .Member(id) && wave.removed.contains(id)) ||
                     wave.affected.contains(k.provider) || wave.target_affected.contains(k.provider) || wave.computed.contains(k.provider) { continue }
                 let .Output { seen: .Present(digest), .. } = node else { fail CacheFault.Damaged }
-                restore_output_operand(mut cache, mut wave, mut saved, k, digest, memo.operands[i].clone())?
+                restore_output_operand(mut cache, mut wave, mut saved, k, digest, operands_get_cloned(memo.operands, i)?)?
             }
         }
     }
-    if at != memo.operands.len() { fail CacheFault.Damaged }
+    if at != operands_len(memo.operands) { fail CacheFault.Damaged }
 }
 
 /// True when `key` still needs a cold disk admission for this recorder and wave: parameters
@@ -1178,7 +1210,7 @@ priv fn start_task(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave
         try {
             if read_memo_slot(mut cache, probe)? is .Some((row, slot)) {
                 let prior = cache.rows[row].memos[slot]
-                if prior.operands.len() != 0 { restore_operands(mut cache, mut wave, mut r.outputs, prior)? }
+                if !operands_is_empty(prior.operands) { restore_operands(mut cache, mut wave, mut r.outputs, prior)? }
             }
         } catch { fault => fail QueryFault.Cache(fault) }
     }
@@ -1605,7 +1637,7 @@ priv fn store_ticket(
             )?
         }
         let t1 = cache.stats.prof.now()
-        if memo.operands.len() == 0 && !sorted { sort_u32_vec(mut memo.reads) }
+        if operands_is_empty(memo.operands) && !sorted { sort_u32_vec(mut memo.reads) }
         cache.stats.prof.lap(PROF_SORT, t1)
         if cache.parent is .None {
             if wave.computed.len() >= std.u32.MAX.to_u64() { fail CacheFault.Exhausted }
@@ -1763,6 +1795,8 @@ priv enum MemoInstallMode {
     /// Clean-at-parent seed write during a read-only wave.
     SeedClean
     /// Caller already moved `reads`/`operands` out of `prior`, so `replace_memo_of` must always run.
+    /// If `wake_ring` or `splice_links` fails with `CacheFault`, `prior` is left emptied; callers
+    /// rely on `wave/engine.blood` resetting the cache via `reset_to_fresh` before retrying.
     PatchedInPlace
 }
 
@@ -5611,7 +5645,7 @@ fn ReadyFrontier.restore(mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
     let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
     let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return }
     let prior = cache.rows[row].memos[slot]
-    if prior.operands.len() == 0 { return }
+    if operands_is_empty(prior.operands) { return }
     restore_operands(mut cache, mut wave, mut f.saved, prior)?
 }
 
@@ -6065,7 +6099,7 @@ priv fn ReadyFrontier.pre_admit_link<S: blood_core.Stage<WaveRecorder>>(
         cache.rows[row].memos[slot].peers.len() != 0
     if empty {
         let _ = f.link_fresh.remove(i)
-        if restore && cache.rows[row].memos[slot].operands.len() != 0 {
+        if restore && !operands_is_empty(cache.rows[row].memos[slot].operands) {
             let prior = cache.rows[row].memos[slot]
             try { restore_operands(mut cache, mut wave, mut f.saved, prior)? } catch { fault => fail QueryFault.Cache(fault) }
         }
