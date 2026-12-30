@@ -288,8 +288,12 @@ test "bench-tui-stack time_exec exit code, silent missing file_bytes, and diagno
 
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tui-stack-diag")?
         defer std.r#test.TempDir.close_quiet(move td)
+        let is_win: bool = std.path.host_flavor() is .Windows
+        let ok_pwd: str = if is_win { "C:\\opt\\example\\logical-pwd" } else { "/opt/example/logical-pwd" }
+        let ok_pwd_file: str = if is_win { "C:\\opt\\example\\logical-pwd\\x" } else { "/opt/example/logical-pwd/x" }
+        let want_pwd_file: str = if is_win { "<cwd>\\x" } else { "<cwd>/x" }
         let log_path: str = std.path.join_in(std.path.host_flavor(), td.path(), "log.txt")
-        std.sys.write_text(log_path, "err in /opt/example/scratch-secret and /opt/example/repo-secret/bin and /opt/example/bb-secret/bbench pwd=/opt/example/logical-pwd/x home=/opt/example/home-secret/h tmp=/opt/example/tmp-secret/t user=alice_user host=NODE01 on work /home/bob/b /Users/carol/c\n")?
+        std.sys.write_text(log_path, "err in /opt/example/scratch-secret and /opt/example/repo-secret/bin and /opt/example/bb-secret/bbench pwd=${ok_pwd_file} home=/opt/example/home-secret/h tmp=/opt/example/tmp-secret/t user=alice_user host=NODE01 on work /home/bob/b /Users/carol/c\n")?
 
         let sink: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
         defer std.sync.Shared.release_mutex<Vec<str>>(move sink)
@@ -299,7 +303,7 @@ test "bench-tui-stack time_exec exit code, silent missing file_bytes, and diagno
         let after_missing: u64 = std.sync.Shared.with_mutex<Vec<str>, u64>(sink) { mut lines: Vec<str> => lines.len() }
         assert after_missing == 0
 
-        provide { TuiStackFixedEnv("node01.internal.example", "/opt/example/logical-pwd"), RefuseProcess, TuiStackCaptureStderr(sink) } {
+        provide { TuiStackFixedEnv("node01.internal.example", ok_pwd), RefuseProcess, TuiStackCaptureStderr(sink) } {
             let cenv: Vec<str> = tui_stack_make_child_env()
             assert cenv == ["KEEP=1", "LC_ALL=C"]
             tui_stack_print_sanitized_log_for([
@@ -310,18 +314,28 @@ test "bench-tui-stack time_exec exit code, silent missing file_bytes, and diagno
         }
         let got: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(sink) { mut lines: Vec<str> => lines.clone() }
         assert got.len() == 1
-        assert got[0] == "err in <work> and <repo>/bin and <bbench-dir>/bbench pwd=<cwd>/x home=<home>/h tmp=<tmp>/t user=<user> host=<host> on work ~/b ~/c"
+        assert got[0] == "err in <work> and <repo>/bin and <bbench-dir>/bbench pwd=${want_pwd_file} home=<home>/h tmp=<tmp>/t user=<user> host=<host> on work ~/b ~/c"
 
         // Relative and dot-segment PWD values are ignored rather than added as redaction rules.
+        let pwd_line: str = if is_win {
+            "home\\bob C:\\opt\\example\\..\\secret\\x C:\\opt\\example\\.\\secret\\y"
+        } else {
+            "home/bob /opt/example/../secret/x /opt/example/./secret/y"
+        }
+        let bad_pwds: Vec<str> = if is_win {
+            ["home", "C:\\opt\\example\\..\\secret", "C:\\opt\\example\\.\\secret"]
+        } else {
+            ["home", "/opt/example/../secret", "/opt/example/./secret"]
+        }
         let pwd_log: str = std.path.join_in(std.path.host_flavor(), td.path(), "pwd.txt")
-        std.sys.write_text(pwd_log, "home/bob /opt/example/../secret/x /opt/example/./secret/y\n")?
-        for bad_pwd in ["home", "/opt/example/../secret", "/opt/example/./secret"] {
+        std.sys.write_text(pwd_log, "${pwd_line}\n")?
+        for bad_pwd in bad_pwds {
             std.sync.Shared.with_mutex<Vec<str>, ()>(sink) { mut lines: Vec<str> => lines.clear() }
             provide { TuiStackFixedEnv("node01.internal.example", bad_pwd), RefuseProcess, TuiStackCaptureStderr(sink) } {
                 tui_stack_print_sanitized_log_for([], "/opt/example/call", pwd_log, 5)
             }
             let pgot: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(sink) { mut lines: Vec<str> => lines.clone() }
-            assert pgot == ["home/bob /opt/example/../secret/x /opt/example/./secret/y"]
+            assert pgot == [pwd_line.clone()]
         }
     }
 }
@@ -366,21 +380,39 @@ test "bench-tui-stack redaction applies longest-first, strips slashes, keeps /tm
     let al_host: BrHost = BrHost { work: "", home: "/home/al", users: [], hostname: "" }
     assert tui_stack_redact_tail("/home/alice/x /home/al/y /home/al /home/bob/z /Users/carol/c\n", home_rules, al_host, 5)
         == ["~/x <home>/y <home> ~/z ~/c"]
-    // Prefixed home roots, relative rules, and partial directory segments must not preempt br_redact_bytes.
+    // Prefixed home roots keep their tag and also scrub the following segment, hiding both a
+    // private parent prefix and any username; relative rules, bare roots, and partial segments do not match.
     let pref_rules: Vec<TuiStackRedactRule> = tui_stack_build_redact_rules([
         ("/var/home", "<cwd>"), ("/System/Volumes/Data/Users", "<cwd>"),
-        ("/var/home/al", "<home>"), ("/opt/node", "<repo>"), ("rel/dir", "<cwd>"), ("/", "<cwd>"),
+        ("/srv/private-project/home", "<repo>"), ("/var/home/al", "<home>"),
+        ("/opt/node", "<repo>"), ("rel/dir", "<cwd>"), ("/", "<cwd>"),
+        ("C:\\", "<cwd>"), ("C:rel", "<cwd>"),
     ])
-    assert pref_rules.len() == 2
+    assert pref_rules.len() == 5
     let pref_host: BrHost = BrHost { work: "", home: "/var/home/al", users: [], hostname: "node01.internal" }
     assert tui_stack_redact_tail(
         "/var/home/bob/x /var/home/alice/x /var/home/al/y /var/home/al.smith /System/Volumes/Data/Users/carol/c\n",
         pref_rules, pref_host, 5,
-    ) == ["/var~/x /var~/x <home>/y /var~ /System/Volumes/Data~/c"]
+    ) == ["<cwd>/<user>/x <cwd>/<user>/x <home>/y <cwd>/<user> <cwd>/<user>/c"]
     assert tui_stack_redact_tail(
-        "/opt/node01.internal /opt/node.bak /opt/node./x /opt/node/a see /opt/node. rel/dir\n",
+        "/srv/private-project/home/apps/bfzf /srv/private-project/home\n",
         pref_rules, pref_host, 5,
-    ) == ["/opt/<host> /opt/node.bak /opt/node./x <repo>/a see <repo>. rel/dir"]
+    ) == ["<repo>/<user>/bfzf <repo>"]
+    let only_al: Vec<TuiStackRedactRule> = tui_stack_build_redact_rules([("/var/home/al", "<home>")])
+    assert tui_stack_redact_tail("/var/home/alice/x /var/home/al/y\n", only_al, pref_host, 5)
+        == ["/var~/x <home>/y"]
+    assert tui_stack_redact_tail(
+        "/opt/node01.internal /opt/node.bak /opt/node./x /opt/node/a see /opt/node. /opt/node... rel/dir\n",
+        pref_rules, pref_host, 5,
+    ) == ["/opt/<host> /opt/node.bak /opt/node./x <repo>/a see <repo>. <repo>... rel/dir"]
+    // Fully qualified Windows directory rules stay active, trim trailing backslashes, and scrub Users children.
+    let win_rules: Vec<TuiStackRedactRule> = tui_stack_build_redact_rules([
+        ("C:\\work\\repo\\", "<repo>"), ("C:\\Users", "<cwd>"),
+    ])
+    assert tui_stack_redact_tail(
+        "C:\\work\\repo\\x C:\\work\\repo2\\x C:\\Users\\bob\\x\n",
+        win_rules, pref_host, 5,
+    ) == ["<repo>\\x C:\\work\\repo2\\x <cwd>\\<user>\\x"]
     // Emitted <tag> placeholders are never rewritten when hostname/user matches a tag word.
     let collide: BrHost = BrHost { work: "", home: "", users: ["repo", "host"], hostname: "work" }
     let cgot: Vec<str> = tui_stack_redact_tail("/opt/example/repo/work on work by repo and host\n", rules, collide, 5)

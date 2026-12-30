@@ -198,13 +198,24 @@ priv fn tui_stack_parse_blood_version(line: str) -> TuiStackBloodVersion {
 @derive(std.Eq, std.Show)
 priv struct TuiStackRedactRule { priv pat: str, priv rep: str }
 
+priv fn tui_stack_is_home_root(pat: str) -> bool {
+    pat.ends_with("/home") || pat.ends_with("/Users")
+        || pat.ends_with("\\home") || pat.ends_with("\\Users")
+}
+
 priv fn tui_stack_add_redact_rule(mut rules: Vec<TuiStackRedactRule>, raw: str, rep: str) {
-    let pat: str = std.path.trim_dir_in(.Posix, raw)
-    if pat.len() < 2 || !pat.starts_with("/") || (rep == "<tmp>" && pat == "/tmp")
-        || pat.ends_with("/home") || pat.ends_with("/Users")
-    {
+    let pat: str = if raw.starts_with("/") {
+        let trimmed: str = std.path.trim_dir_in(.Posix, raw)
+        if trimmed.len() < 2 { return }
+        trimmed
+    } else if std.path.is_fully_qualified_win(raw) {
+        let trimmed: str = std.path.trim_dir_in(.Windows, raw)
+        if trimmed.len() <= std.path.parse_win_prefix(trimmed).root_end { return }
+        trimmed
+    } else {
         return
     }
+    if (rep == "<tmp>" && pat == "/tmp") || pat == "/home" || pat == "/Users" { return }
     for i in 0..rules.len() { if rules[i].pat == pat { return } }
     rules.push(TuiStackRedactRule { pat, rep: rep.clone() })
 }
@@ -218,13 +229,16 @@ priv fn tui_stack_build_redact_rules(pairs: [(str, str)]) -> Vec<TuiStackRedactR
 
 /// True when `end` falls at a path-segment boundary in `bs`, avoiding partial matches such as
 /// `/var/home/al` inside `/var/home/alice` or `/opt/node` inside `/opt/node01.internal` before
-/// `br_redact_bytes` runs. A trailing `.` counts as a boundary only when not followed by another
-/// `br_home_byte` or `/`, so sentence-final punctuation still redacts.
+/// `br_redact_bytes` runs. Trailing `.` bytes count as a boundary only when not followed by
+/// another `br_home_byte` or path separator, so sentence-final punctuation and ellipses redact.
 priv fn tui_stack_at_segment_end(bs: [u8], end: u64) -> bool {
     if end >= bs.len() { return true }
     let b: u8 = bs[end]
     if !br_home_byte(b) { return true }
-    b == '.' && (end + 1 >= bs.len() || (!br_home_byte(bs[end + 1]) && bs[end + 1] != '/'))
+    if b != '.' { return false }
+    let after: u64 = end + 1
+    while after < bs.len() && bs[after] == '.' { after += 1 }
+    after >= bs.len() || (!br_home_byte(bs[after]) && bs[after] != '/' && bs[after] != '\\')
 }
 
 /// Applies longest-first directory tags in one pass and runs `br_redact_bytes` only on unmatched
@@ -249,6 +263,19 @@ priv fn tui_stack_redact_line(line: str, rules: [TuiStackRedactRule], host: BrHo
             }
             br_push_all(mut out, rules[r].rep)
             i += rules[r].pat.len()
+            // Keep prefixed home-root rules (such as /var/home or /srv/proj/home) so their parent
+            // prefix stays hidden, and also scrub the immediately following username segment.
+            if tui_stack_is_home_root(rules[r].pat)
+                && i + 1 < bs.len()
+                && (bs[i] == '/' || bs[i] == '\\')
+                && br_home_byte(bs[i + 1])
+            {
+                let sep: u8 = bs[i]
+                i += 1
+                while i < bs.len() && br_home_byte(bs[i]) { i += 1 }
+                out.push(sep)
+                br_push_all(mut out, "<user>")
+            }
             seg = i
         } else {
             i += 1
