@@ -35,7 +35,7 @@ namespace http
 /// each call).
 priv const STREAM_CANCEL_SLICE_NS: u64 = 50_000_000u64;
 
-/// Default maximum bytes pulled per underlying transport read (16 KiB).
+/// Default maximum bytes pulled per underlying transport read (64 KiB).
 pub const STREAM_READ_CHUNK_BYTES: u64 = CLIENT_READ_CHUNK_BYTES;
 
 /// Hard upper bound on `StreamConfig.read_chunk_bytes` (1 MiB) so an oversized caller setting

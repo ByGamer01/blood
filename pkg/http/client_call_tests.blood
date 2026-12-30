@@ -292,3 +292,202 @@ test "With header builder defers first InvalidHeader, clears headers, and fails 
 
     assert http.status_of(InvalidHeader.EmptyName) == 500u16
 }
+
+priv struct ScriptedCallState {
+    priv cap: BodyMintCap,
+    priv status: u16,
+    priv headers: ClientHeaders,
+    priv payload: Vec<u8>,
+    priv cursor: u64,
+    priv leading_empty: bool,
+    priv fail_after_first: bool,
+    priv sent_nonempty: bool,
+    priv reads: u64,
+    priv closes: u64,
+    priv last_ask: u64,
+    priv gen: u32,
+    priv live: bool,
+}
+
+priv fn scripted_call_store_new() -> std.sync.Shared<std.sync.Mutex<ScriptedCallState>> {
+    std.sync.Shared.new_mutex<ScriptedCallState>(ScriptedCallState {
+        cap: next_client_issuer(),
+        status: 200u16,
+        headers: ClientHeaders.new(),
+        payload: [],
+        cursor: 0u64,
+        leading_empty: false,
+        fail_after_first: false,
+        sent_nonempty: false,
+        reads: 0u64,
+        closes: 0u64,
+        last_ask: 0u64,
+        gen: 0u32,
+        live: false,
+    })
+}
+
+priv service ScriptedCallCtrl {
+    fn arm(status: u16, move headers: ClientHeaders, move payload: Vec<u8>, leading_empty: bool, fail_after_first: bool);
+    fn stats() -> (u64, u64, u64);
+}
+
+priv layer ScriptedCall: Call, ScriptedCallCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<ScriptedCallState>> = scripted_call_store_new()
+
+    fn open(_req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        let (cap, gen, status, hdrs): (BodyMintCap, u32, u16, ClientHeaders) =
+            store.with_mutex { mut st =>
+                st.gen += 1u32
+                st.cursor = 0u64
+                st.sent_nonempty = false
+                st.live = true
+                let h: ClientHeaders = std.mem.replace<ClientHeaders>(mut st.headers, ClientHeaders.new())
+                (st.cap, st.gen, st.status, move h)
+            }
+        OpenedResponse.new(status, move hdrs, BodyHandle.mint(cap, 0u32, gen))
+    }
+
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        let res: Result<ClientBodyChunk, ClientError> = store.with_mutex { mut st =>
+            if BodyHandle.parts(st.cap, handle) is .None || !st.live {
+                .Err(invalid_body_handle_error(Method.Get, "http://script.test/", "bad handle"))
+            } else {
+                st.reads += 1u64
+                st.last_ask = max_bytes
+                if st.leading_empty {
+                    st.leading_empty = false
+                    .Ok(ClientBodyChunk { data: [], done: false })
+                } else if st.fail_after_first && st.sent_nonempty {
+                    .Err(ClientError.Request {
+                        method: Method.Get,
+                        url: "http://script.test/",
+                        kind: RequestError.BodyRead { detail: "boom" },
+                    })
+                } else {
+                    let total: u64 = st.payload.len()
+                    let cur: u64 = st.cursor
+                    let rem: u64 = if cur < total { total - cur } else { 0u64 }
+                    let take: u64 = if max_bytes < rem { max_bytes } else { rem }
+                    if take > 0u64 {
+                        let data: Vec<u8> = Vec.with_capacity_u8(take)
+                        data.push_bytes(st.payload.view_of()[cur..cur + take])
+                        let next_cur: u64 = cur + take
+                        st.cursor = next_cur
+                        st.sent_nonempty = true
+                        let done: bool = !st.fail_after_first && next_cur >= total
+                        .Ok(ClientBodyChunk { data, done })
+                    } else {
+                        .Ok(ClientBodyChunk { data: [], done: !st.fail_after_first && cur >= total })
+                    }
+                }
+            }
+        }
+        res?
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        let cap: BodyMintCap = store.with_mutex { mut st =>
+            st.live = false
+            st.closes += 1u64
+            st.cap
+        }
+        let _ = BodyHandle.unpack(cap, move handle)
+    }
+
+    fn arm(status: u16, move headers: ClientHeaders, move payload: Vec<u8>, leading_empty: bool, fail_after_first: bool) {
+        store.with_mutex { mut st =>
+            st.status = status
+            st.headers = move headers
+            st.payload = move payload
+            st.cursor = 0u64
+            st.leading_empty = leading_empty
+            st.fail_after_first = fail_after_first
+            st.sent_nonempty = false
+            st.reads = 0u64
+            st.closes = 0u64
+            st.last_ask = 0u64
+        }
+    }
+
+    fn stats() -> (u64, u64, u64) {
+        store.with_mutex { mut st => (st.reads, st.closes, st.last_ask) }
+    }
+}
+
+priv fn call_test_headers(pairs: [(str, str)]) -> ClientHeaders fails { InvalidHeader } {
+    let h: ClientHeaders = ClientHeaders.new()
+    for (k, v) in pairs {
+        h.append(k, v)?
+    }
+    h
+}
+
+test "Call.execute reads 64 KiB chunks, adopts single-chunk bodies, and keeps BodyTooLarge" {
+    assert CLIENT_READ_CHUNK_BYTES == 65_536u64
+    provide { ScriptedCall } {
+        // Single-chunk exact 64 KiB body finishes in one read_body call.
+        let one_hdrs = call_test_headers([("Content-Length", "65536")])?
+        ScriptedCallCtrl.arm(200u16, move one_hdrs, Vec.filled<u8>(65_536u64, 0x41u8), false, false)
+        let r_one = Call.execute(ClientRequest.get("http://script.test/one"))?
+        assert r_one.body.len() == 65_536u64
+        assert r_one.body[0u64] == 0x41u8 && r_one.body[65_535u64] == 0x41u8
+        assert ScriptedCallCtrl.stats() == (1u64, 1u64, 65_536u64)
+
+        // Exact-fit max_response_bytes == 65_536 also succeeds in one read (done on first chunk).
+        let fit_hdrs = call_test_headers([("Content-Length", "65536")])?
+        ScriptedCallCtrl.arm(200u16, move fit_hdrs, Vec.filled<u8>(65_536u64, 0x42u8), false, false)
+        let r_fit = Call.execute(ClientRequest.get("http://script.test/fit").with_max_response_bytes(65_536u64))?
+        assert r_fit.body.len() == 65_536u64
+        assert ScriptedCallCtrl.stats() == (1u64, 1u64, 65_536u64)
+
+        // Multi-chunk 160 KiB body (64 + 64 + 32 KiB) takes 3 reads.
+        let total: u64 = 163_840u64
+        let multi: Vec<u8> = Vec.from_fn<u8>(total, |i: u64| -> u8 { (i & 0xffu64).to_u8() })
+        let m_hdrs = call_test_headers([("Content-Length", "163840")])?
+        ScriptedCallCtrl.arm(200u16, move m_hdrs, move multi, false, false)
+        let r_multi = Call.execute(ClientRequest.get("http://script.test/multi"))?
+        assert r_multi.body.len() == total
+        assert r_multi.body.cap() >= total
+        assert r_multi.body[0u64] == 0u8 && r_multi.body[65_536u64] == 0u8 && r_multi.body[total - 1u64] == 255u8
+        assert ScriptedCallCtrl.stats() == (3u64, 1u64, 65_536u64)
+
+        // Lying Content-Length with immediate EOF or leading empty chunk allocates 0 bytes.
+        for leading_empty in [false, true] {
+            let lie_hdrs = call_test_headers([("Content-Length", "8388608")])?
+            ScriptedCallCtrl.arm(200u16, move lie_hdrs, [], leading_empty, false)
+            let r_lie = Call.execute(ClientRequest.get("http://script.test/lie"))?
+            assert r_lie.body.len() == 0u64
+            assert r_lie.body.cap() == 0u64
+        }
+
+        // HEAD with large Content-Length and empty body allocates 0 bytes.
+        let head_hdrs = call_test_headers([("Content-Length", "8388608")])?
+        ScriptedCallCtrl.arm(200u16, move head_hdrs, [], false, false)
+        let r_head = Call.execute(ClientRequest.head("http://script.test/head"))?
+        assert r_head.body.len() == 0u64
+        assert r_head.body.cap() == 0u64
+
+        // BodyTooLarge stays exact both when Content-Length exceeds limit and when it lies short.
+        let over_hdrs = call_test_headers([("Content-Length", "100000")])?
+        ScriptedCallCtrl.arm(200u16, move over_hdrs, Vec.filled<u8>(100_000u64, 0x43u8), false, false)
+        let req_over = ClientRequest.get("http://script.test/over").with_max_response_bytes(70_000u64)
+        assert (try Call.execute(req_over))
+            is .Err(.Response { kind: .BodyTooLarge { seen: 70_001u64, max: 70_000u64 }, .. })
+        assert ScriptedCallCtrl.stats().1 == 1u64
+
+        let short_hdrs = call_test_headers([("Content-Length", "10")])?
+        ScriptedCallCtrl.arm(200u16, move short_hdrs, Vec.filled<u8>(100u64, 0x44u8), false, false)
+        let req_short = ClientRequest.get("http://script.test/short").with_max_response_bytes(50u64)
+        assert (try Call.execute(req_short))
+            is .Err(.Response { kind: .BodyTooLarge { seen: 51u64, max: 50u64 }, .. })
+        assert ScriptedCallCtrl.stats().1 == 1u64
+
+        // Error after first non-empty chunk propagates cleanly and closes the handle.
+        let err_hdrs = call_test_headers([("Content-Length", "200000")])?
+        ScriptedCallCtrl.arm(200u16, move err_hdrs, Vec.filled<u8>(16u64, 0x45u8), false, true)
+        assert (try Call.execute(ClientRequest.get("http://script.test/err")))
+            is .Err(.Request { kind: .BodyRead, .. })
+        assert ScriptedCallCtrl.stats() == (2u64, 1u64, 65_536u64)
+    }
+}

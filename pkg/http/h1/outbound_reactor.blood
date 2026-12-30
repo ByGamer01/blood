@@ -8,7 +8,7 @@
 /// (`pkg/http/h1/outbound_reactor_pool.blood`).
 namespace http
 
-/// Default per-read transport chunk size (16 KiB, matching `CLIENT_READ_CHUNK_BYTES`).
+/// Default per-read transport chunk size (16 KiB).
 pub const CLIENT_REACTOR_READ_CHUNK: u64 = 16_384u64
 /// Hard ceiling on a single streaming `read_body` request (1 MiB).
 pub const CLIENT_REACTOR_MAX_READ_CHUNK: u64 = 1_048_576u64

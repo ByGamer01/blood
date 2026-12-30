@@ -60,7 +60,7 @@ with no capabilities and `tls` with `caps: [.Fs]` are test-only dependencies).
   Duplicate custom headers are kept. `User-Agent` defaults to `otel.USER_AGENT` when no caller
   header sets `User-Agent` (case-insensitively); caller-supplied `User-Agent` headers are kept as
   given.
-- Responses are read in chunks up to `http.CLIENT_READ_CHUNK_BYTES` (16 KiB) and capped at
+- Responses are read in chunks up to `http.CLIENT_READ_CHUNK_BYTES` (64 KiB) and capped at
   `max_response_bytes`. A 2xx response exceeding `max_response_bytes` fails immediately without
   retrying (`"OTLP response too large"`).
 - Retries apply to `429`, `502`, `503`, `504` (honoring RFC 9110 `Retry-After` delay-seconds and

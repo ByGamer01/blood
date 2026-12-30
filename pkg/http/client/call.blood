@@ -68,7 +68,13 @@ pub fn Call.execute(req: ClientRequest) -> ClientResponse needs { Call } fails {
             }
         }
         if n > 0u64 {
-            out.push_bytes(data.view_of())
+            if have == 0u64 && done {
+                // Single-chunk response: adopt `data`'s buffer directly without copying or
+                // wiping twice; `wipe_transfer` leaves `data` empty for its `defer`.
+                std.crypto.Wipe.wipe_transfer(mut data, mut out)
+            } else {
+                out.push_bytes(data.view_of())
+            }
         }
         if done {
             break
