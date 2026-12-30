@@ -555,9 +555,14 @@ priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum, mut st: EvalState) -> Opt
         return .Some(mul_mod_u64(rem, p, divisor) == 0)
     }
     // Arbitrary-precision divisor (`> u64.MAX`): reuse `std.bigint.BigInt` rem + modpow.
+    // Charge O(la^2 + lb^2 + la * lb) because base-10 `BigInt.parse` is quadratic in limbs.
     let la = (a.digits.len() + 18) / 19
     let lb = (b.digits.len() + 18) / 19
-    let rem_cost = (la.checked_mul(lb) ?? std.u64.MAX).checked_add(1) ?? std.u64.MAX
+    let la2 = la.checked_mul(la) ?? std.u64.MAX
+    let lb2 = lb.checked_mul(lb) ?? std.u64.MAX
+    let lab = la.checked_mul(lb) ?? std.u64.MAX
+    let parse_cost = la2.checked_add(lb2) ?? std.u64.MAX
+    let rem_cost = (parse_cost.checked_add(lab) ?? std.u64.MAX).checked_add(1) ?? std.u64.MAX
     if !charge_steps(mut st.steps_left, mut st.limit_hit, rem_cost) {
         return .None
     }
@@ -571,7 +576,6 @@ priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum, mut st: EvalState) -> Opt
     if sd.len() == 0 {
         return .Some(false)
     }
-    let lb2 = lb.checked_mul(lb) ?? std.u64.MAX
     let pow_cost = (sd.len().checked_mul(8) ?? std.u64.MAX).checked_mul(lb2) ?? std.u64.MAX
     if !charge_steps(mut st.steps_left, mut st.limit_hit, pow_cost) {
         return .None

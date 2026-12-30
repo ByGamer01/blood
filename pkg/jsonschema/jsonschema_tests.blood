@@ -359,10 +359,14 @@ test "multipleOf above u64.MAX uses exact bigint modpow and honors max_steps" {
         Options { max_steps: 5 },
     )?
     assert tight_u64.validate(parse_json("1234567890")?) is .LimitExceeded { kind: .Steps }
+    // Quadratic BigInt.parse cost rejects huge-digit dividends under default max_steps.
+    let huge_digits = std.text.repeat("9", 12_000)
+    let big_div = Schema.compile(parse_json("{\"multipleOf\":${div}}")?)?
+    assert big_div.validate(parse_json(huge_digits)?) is .LimitExceeded { kind: .Steps }
 }
 
-test "regex compile caps pattern size, deduplicates, and format regex is syntax-only" {
-    let big = std.text.repeat("a", 4_097)
+test "regex compile caps pattern size and unroll, deduplicates, and format regex is syntax-only" {
+    let big = std.text.repeat("a", 65_537)
     let big_sv = parse_json("{\"pattern\":\"${big}\"}")?
     let refused: bool = try {
         let _ = Schema.compile(big_sv)?
@@ -372,11 +376,29 @@ test "regex compile caps pattern size, deduplicates, and format regex is syntax-
     }
     assert refused
 
+    // Nested repetition bomb is rejected by the unroll cap before Runtime compile.
+    let bomb_sv = parse_json(r##"{"pattern":"(a{1000}){1000}"}"##)?
+    let bomb_refused: bool = try {
+        let _ = Schema.compile(bomb_sv)?
+        false
+    } catch {
+        Error { kind, .. } => kind is .LimitExceeded,
+    }
+    assert bomb_refused
+
+    // Real-world >4 KiB patterns and `{1,256}` URL-style quantifiers compile.
+    let med = std.text.repeat("a", 10_000)
+    let _ = Schema.compile(parse_json("{\"pattern\":\"${med}\"}")?)?
+    let url_re = Schema.compile(
+        parse_json(r##"{"pattern":"^https?://[a-zA-Z0-9.-]{1,256}(/[a-zA-Z0-9._-]{1,256})*$"}"##)?,
+    )?
+    assert url_re.is_valid(parse_json(r##""https://example.com/a/b""##)?)
+
     // Repeated identical patterns deduplicate and stay under MAX_TOTAL_PATTERN_BYTES.
-    let pat = std.text.repeat("a", 2_000)
+    let pat = std.text.repeat("a", 10_000)
     let ks = std.buf.new<str>()
     let vs = std.buf.new<std.json.Value>()
-    for i in 0..40u64 {
+    for i in 0..30u64 {
         ks.push("p${i}")
         vs.push(parse_json("{\"pattern\":\"${pat}\"}")?)
     }

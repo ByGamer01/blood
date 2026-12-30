@@ -52,12 +52,14 @@ Pure-Blood, zero-`unsafe` JSON Schema compiler and validator (`namespace jsonsch
   (1677-09-21 through 2262-04-11).
 - Custom `$vocabulary` metaschemas that disable standard vocabularies are not
   evaluated; all Draft 2020-12 validation and applicator keywords stay active.
-- `pattern` and `patternProperties` use `pkg/regex` syntax under
-  `BudgetMode.ConstBounded` (backreferences and over-budget patterns are refused
-  with `Error.Kind.InvalidPattern`), deduplicated per schema and capped at 4,096
-  bytes per pattern, 1,024 distinct patterns, and 65,536 total distinct pattern
-  bytes. `format: "regex"` uses syntax-only `regex.parse_unicode` (charged to
-  `max_steps`).
+- `pattern` and `patternProperties` use `pkg/regex` syntax (backreferences and
+  over-budget patterns are refused with `Error.Kind.InvalidPattern`), deduplicated
+  per schema and capped at 65,536 bytes per pattern, 1,024 distinct patterns,
+  262,144 total distinct pattern bytes, and a conservative `{m,n}` unroll
+  estimate of 131,072 (charged to compile `max_steps`). Patterns up to 4,096
+  bytes try `BudgetMode.ConstBounded` first and fall back to `BudgetMode.Runtime`
+  only within those caps. `format: "regex"` uses syntax-only
+  `regex.parse_unicode` (charged to `max_steps`).
 - `multipleOf` charges `max_steps` on both the `u64` and `> u64.MAX` paths;
   divisors above `u64.MAX` use `std.bigint.BigInt` remainder and modular
   exponentiation (`10^shift mod b`) with no fixed exponent-gap cutoff, returning
