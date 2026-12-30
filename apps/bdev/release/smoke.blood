@@ -31,16 +31,14 @@ priv struct ReleaseSmokeRawCli {
 }
 
 priv enum ReleaseSmokeMode {
+    // std.sys.Command requires UTF-8 text, so --check-std keeps the binary path as str.
     CheckStd { blood: str },
-    Archive { archive: str, expected_version: str, compile_run: bool },
+    Archive { archive: std.path.OsPath, expected_version: str, compile_run: bool },
 }
 
 priv enum ReleaseSmokeParsed { Help { text: str }, Run { mode: ReleaseSmokeMode } }
 
-@derive(Copy, std.Eq)
-priv enum ReleaseSmokeCapture { Merged, MergedAppend, StdoutOnly }
-
-priv struct ReleaseSmokeDirMeta { priv path: str, priv mode: u32, priv mtime: i64, priv mtime_nsec: u32 }
+priv enum ReleaseSmokeCapture { Merged, MergedAppend, StdoutOnly, Split { err_path: str } }
 
 priv struct ReleaseSmokeLayout { priv work: str, priv home: str, priv tmp: str, priv blood_bin: str }
 
@@ -60,8 +58,7 @@ priv fn release_smoke_parse_args_bytes(args: [std.bytes.Bytes]) -> ReleaseSmokeP
         if !blood.starts_with("/") { fail bench_die("--check-std requires an absolute path to blood") }
         return .Run { mode: .CheckStd { blood } }
     }
-    let archive: str = bench_require_utf8_path(raw.target, "archive")?
-    .Run { mode: .Archive { archive, expected_version: raw.expected_version ?? "", compile_run: raw.compile_run } }
+    .Run { mode: .Archive { archive: raw.target, expected_version: raw.expected_version ?? "", compile_run: raw.compile_run } }
 }
 
 /// Entrypoint for `blood-dev release-smoke` called from [[exec_words]].
@@ -96,7 +93,7 @@ priv fn release_smoke_run_cli(raw: [std.bytes.Bytes]) -> u8 needs { IuRunner } f
 
 priv fn release_smoke_execute(move mode: ReleaseSmokeMode, watch: Option<std.sys.SignalWatcher>)
     needs { IuRunner } fails { BenchDie } {
-    let caller_path: str = try { opt_env_str("PATH")? ?? "" } catch { err => fail release_smoke_tool_die(err) }
+    let caller_path: str = try { opt_env_str("PATH")? ?? "" } catch { err => fail release_smoke_tool_die(err, 2u8) }
     match move mode {
         .CheckStd { blood } => release_smoke_check_std(blood, caller_path, watch)?,
         .Archive { archive, expected_version, compile_run } =>
@@ -104,9 +101,9 @@ priv fn release_smoke_execute(move mode: ReleaseSmokeMode, watch: Option<std.sys
     }
 }
 
-priv fn release_smoke_tool_die(err: ToolError) -> BenchDie {
+priv fn release_smoke_tool_die(err: ToolError, fail_code: u8) -> BenchDie {
     match err {
-        .Usage { message } | .Runtime { message } => bench_die(message),
+        .Usage { message } | .Runtime { message } => bench_die_code(fail_code, message),
         .Interrupted { sig } => bench_die_code(signal_exit_code(sig), "interrupted by signal"),
     }
 }
@@ -125,14 +122,36 @@ priv fn release_smoke_cleanup(work: str) needs { std.sys.Fs, std.sys.Stdio } {
     ci_remove_tree_quiet(work)
 }
 
-priv fn release_smoke_make_work(prefix: str) -> str
+priv fn release_smoke_make_work(prefix: str, fail_code: u8) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BenchDie } {
-    let tmp_root: str = try { resolve_tmp_root()? } catch { err => fail release_smoke_tool_die(err) }
+    let rel_tmp: Option<str> = if std.path.host_flavor() is .Windows {
+        .None
+    } else {
+        let raw_opt: Option<str> = try { opt_env_str("TMPDIR")? }
+            catch { err => fail release_smoke_tool_die(err, fail_code) }
+        if raw_opt is .Some(raw_tmp) && !std.path.is_abs(raw_tmp) { .Some(raw_tmp) } else { .None }
+    }
+    let tmp_root: str = match rel_tmp {
+        .Some(raw_tmp) => {
+            let resolved: str = try { std.sys.Fs.resolve(raw_tmp)? } catch {
+                std.sys.IoError { kind, .. } =>
+                    fail bench_die_code(fail_code, "cannot resolve TMPDIR ${bdev_escape_path(raw_tmp)} ($kind)"),
+            }
+            if !bench_is_dir(resolved) {
+                fail bench_die_code(fail_code, "TMPDIR is not a directory: ${bdev_escape_path(raw_tmp)}")
+            }
+            resolved
+        },
+        .None => try { resolve_tmp_root()? } catch { err => fail release_smoke_tool_die(err, fail_code) },
+    }
     let td: std.r#test.TempDir = try { create_stage_dir(tmp_root, prefix)? }
-        catch { err => fail release_smoke_tool_die(err) }
+        catch { err => fail release_smoke_tool_die(err, fail_code) }
     let raw: str = std.r#test.TempDir.keep(move td)
     try { std.sys.Fs.resolve(raw)? } catch {
-        std.sys.IoError { .. } => { release_smoke_cleanup(raw); fail bench_die("cannot resolve temporary directory") },
+        std.sys.IoError { .. } => {
+            release_smoke_cleanup(raw)
+            fail bench_die_code(fail_code, "cannot resolve temporary directory")
+        },
     }
 }
 
@@ -144,13 +163,17 @@ priv fn release_smoke_mkdir(path: str, code: u8, what: str) needs { std.sys.Fs }
 priv fn release_smoke_run_file(
     argv: [str], cwd: str, env: Vec<str>, out_path: str,
     capture: ReleaseSmokeCapture, watch: Option<std.sys.SignalWatcher>,
-) -> Option<u64> needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { BenchDie } {
+) -> Result<u64, std.sys.IoKind> needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { BenchDie } {
     let stdout: std.sys.Stream = .File { path: out_path.clone(), append: capture is .MergedAppend }
-    let stderr: std.sys.Stream = if capture is .StdoutOnly { .Null } else { .MergeStdout }
+    let stderr: std.sys.Stream = match capture {
+        .StdoutOnly => .Null,
+        .Split { err_path } => .File { path: err_path.clone(), append: false },
+        .Merged | .MergedAppend => .MergeStdout,
+    }
     match iu_run_watched_timed(argv, cwd, env, move stdout, move stderr, watch, .Abort, .None)? {
-        .Exited { rc, .. } => .Some(rc),
-        .TimedOut { .. } => .Some(124u64),
-        .SpawnFailed { .. } => .None,
+        .Exited { rc, .. } => .Ok(rc),
+        .TimedOut { .. } => .Ok(124u64),
+        .SpawnFailed { kind } => .Err(kind),
     }
 }
 
@@ -213,7 +236,7 @@ priv fn release_smoke_validate_test_list(output: str, rc: u64) -> Result<(), str
 priv fn release_smoke_check_std(blood: str, caller_path: str, watch: Option<std.sys.SignalWatcher>)
     needs { IuRunner } fails { BenchDie } {
     if !blood.starts_with("/") { fail bench_die("--check-std requires an absolute path to blood") }
-    let work: str = release_smoke_make_work("blood-proof")?
+    let work: str = release_smoke_make_work("blood-proof", 1u8)?
     let work_clean: str = work.clone()
     defer release_smoke_cleanup(work_clean)
 
@@ -222,20 +245,24 @@ priv fn release_smoke_check_std(blood: str, caller_path: str, watch: Option<std.
     release_smoke_mkdir(home, 1u8, "probe home directory")?
     try {
         std.sys.Fs.write(bench_join(app, "package.blood"), b"Package { name: \"probe\" }\n")?
-        std.sys.Fs.write(bench_join(app, "main.blood"), b"namespace probe\nfn size(text: str) -> u64 { text.len() }\n")?
+        std.sys.Fs.write(bench_join(app, "main.blood"), b"namespace probe\npub fn size(text: str) -> u64 { text.len() }\n")?
     } catch { std.sys.IoError { kind, .. } => fail bench_die_code(1u8, "cannot write probe package ($kind)") }
 
     let profile_path: str = bench_join(work, "profile")
     let check_env: Vec<str> = [
         "PATH=${caller_path}", "HOME=${home}", "XDG_CACHE_HOME=${home}/.cache", "BLOOD_QUERY_PROFILE=1",
     ]
-    let check_rc: Option<u64> = release_smoke_run_file(
+    let check_rc: Result<u64, std.sys.IoKind> = release_smoke_run_file(
         [blood.clone(), "--db", db.clone(), "check"], app, check_env, profile_path, .Merged, watch,
     )?
     let profile: str = bench_read_text(profile_path).ok() ?? ""
-    if !(check_rc is .Some(0u64)) {
-        release_smoke_dump_stderr(profile)
-        fail bench_die_code(1u8, if check_rc is .None { "cannot start ${bdev_escape_path(blood)}" } else { "" })
+    match check_rc {
+        .Ok(0u64) => (),
+        .Ok(_) => { release_smoke_dump_stderr(profile); fail bench_die_code(1u8, "") },
+        .Err(kind) => {
+            release_smoke_dump_stderr(profile)
+            fail bench_die_code(1u8, "cannot start ${bdev_escape_path(blood)} ($kind)")
+        },
     }
     let .Some(proof_lines) = release_smoke_validate_profile(profile) else {
         release_smoke_dump_stderr(profile)
@@ -245,9 +272,12 @@ priv fn release_smoke_check_std(blood: str, caller_path: str, watch: Option<std.
 
     let tests_path: str = bench_join(work, "tests")
     let list_env: Vec<str> = ["PATH=${caller_path}", "HOME=${home}", "XDG_CACHE_HOME=${home}/.cache"]
-    let list_rc: u64 = release_smoke_run_file(
+    let list_rc: u64 = match release_smoke_run_file(
         [blood.clone(), "--db", db, "test", "--list", "."], app, list_env, tests_path, .Merged, watch,
-    )? ?? 127u64
+    )? {
+        .Ok(rc) => rc,
+        .Err(kind) => fail bench_die_code(1u8, "cannot start ${bdev_escape_path(blood)} ($kind)"),
+    }
     let tests_out: str = bench_read_text(tests_path).ok() ?? ""
     if release_smoke_validate_test_list(tests_out, list_rc) is .Err(reason) {
         release_smoke_dump_stderr(tests_out)
@@ -282,7 +312,17 @@ priv fn release_smoke_check_bdev_version(first: str) -> Result<(), str> {
     .Err("packaged blood-dev --version printed '$first', expected bdev ... or blood-dev ...")
 }
 
+priv fn release_smoke_infer_version_bytes(base: [u8]) -> Result<str, str> {
+    if (try std.bytes.to_str(base)) is .Ok(text) { return release_smoke_infer_version(text) }
+    if std.bytes.starts_with(base, b"blood-") && std.bytes.ends_with(base, b".tar.gz") {
+        let shown: str = std.path.OsPath.from_bytes(base).display_safe()
+        return .Err("cannot infer version from unrecognized archive target '$shown'; pass [expected-version]")
+    }
+    .Ok("")
+}
+
 /// Extracts the major version from a `clang --version` line (matching greedy `.*clang version ([0-9]+)`).
+/// Kept local because tools/build-bdev.sh keeps bdev off compiler/drive_core/toolchain/link_toolchain.blood (upstream-gap #13205).
 priv fn release_smoke_clang_major(line: str) -> Option<u64> {
     let needle: str = "clang version "
     let at: u64 = try { std.text.rfind(line, needle)? } catch { std.NotFound { .. } => return .None }
@@ -292,129 +332,58 @@ priv fn release_smoke_clang_major(line: str) -> Option<u64> {
     if end == start { .None } else { ci_parse_u64(line[start..end]).ok() }
 }
 
-priv fn release_smoke_timestamp(sec: i64, nsec: u32) -> Result<std.time.Timestamp, str> {
-    try {
-        let base: i64 = sec.checked_mul(1_000_000_000i64)?
-        .Ok(std.time.Timestamp { ns: base.checked_add(nsec.to_i64())? })
-    } catch { std.Overflow { .. } => .Err("archive entry mtime out of range") }
+/// Opens `archive` once (following symlinks, non-blocking) and reads a regular file up to
+/// [[RELEASE_MAX_EXPANDED]] bytes so hashing and decompression inspect the exact same snapshot.
+priv fn release_smoke_read_archive(archive: std.path.OsPath, shown: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { BenchDie } {
+    let fd: std.os.Fd = try { std.sys.Fs.open_os(archive, .ReadNonBlock)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir | .IsDir { fail bench_die("no such archive: $shown") }
+            fail bench_die("cannot open archive $shown ($kind)")
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.read_regular_bounded_fd(fd, RELEASE_MAX_EXPANDED)? } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .IsDir => fail bench_die("no such archive: $shown"),
+            .Invalid => fail bench_die("archive $shown is not a regular file or exceeds ${RELEASE_MAX_EXPANDED} bytes"),
+            _ => fail bench_die("cannot read archive $shown ($kind)"),
+        },
+    }
 }
 
-priv fn release_smoke_feed_tar(mut reader: tar.Reader, expanded: [u8], mut offset: u64) {
-    if offset >= expanded.len() { reader.finish(); return }
-    let end: u64 = std.num.min<u64>(offset + STAGE_CHUNK_BYTES, expanded.len())
-    reader.push(expanded[offset..end])
-    offset = end
-}
-
-priv fn release_smoke_write_tar_file(
-    mut reader: tar.Reader, expanded: [u8], mut offset: u64,
-    dst: str, mode: u32, mtime: std.time.Timestamp, mut total_bytes: u64,
-) -> Result<(), str> needs { std.sys.Fs } {
-    if std.path.parent_view_in(.Posix, dst) is .Some(parent) {
-        try { std.sys.Fs.make_dir_all(parent.to_owned())? }
-            catch { std.sys.IoError { kind, .. } => return .Err("cannot create parent directory ($kind)") }
-    }
-    let fd: std.os.Fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst), .CreateNew, 0o600u32)? }
-        catch { std.sys.IoError { kind, .. } => return .Err("cannot create extracted file ($kind)") }
-    let status: Result<(), str> = loop {
-        let step: tar.Step = try { reader.next()? } catch { err => break .Err("malformed tar stream ($err)") }
-        match step {
-            .NeedMore => release_smoke_feed_tar(mut reader, expanded, mut offset),
-            .Data { at, len } => {
-                if len > RELEASE_MAX_EXPANDED - total_bytes {
-                    break .Err("archive exceeds ${RELEASE_MAX_EXPANDED} expanded bytes")
-                }
-                total_bytes += len
-                if (try std.sys.Fs.write_all(fd, reader.buffer()[at..(at + len)])) is .Err(e) {
-                    break .Err("cannot write extracted file (${e.kind})")
-                }
-            },
-            .EntryEnd => break .Ok(()),
-            .Entry { .. } | .End => break .Err("unexpected tar state inside regular file"),
-        }
-    }
-    if status is .Err(why) { std.sys.Fs.close_quiet(move fd); return .Err(why) }
-    let meta: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.set_times_fd(fd, .Omit, .At { value: mtime })?
-        std.sys.set_file_mode(fd, mode & 0o777u32)?
-    }
-    if meta is .Err(e) { std.sys.Fs.close_quiet(move fd); return .Err("cannot set extracted file metadata (${e.kind})") }
-    try { std.sys.Fs.close(move fd)? }
-        catch { std.sys.IoError { kind, .. } => return .Err("cannot close extracted file ($kind)") }
-    .Ok(())
-}
-
-/// Decompresses a `.tar.gz` release archive (bounded by [[RELEASE_MAX_EXPANDED]]) and extracts
-/// regular files and directories with `pkg/tar` `Options.extract()`, rejecting links and escaping
-/// paths while preserving `0o777` mode bits (including `0444`/`0555` `std-store/` files) and `mtime`.
-priv fn release_smoke_extract_tar_gz(archive: str, dst_root: str, watch: Option<std.sys.SignalWatcher>)
-    needs { std.sys.Fs, std.sys.Signals } fails { BenchDie } {
-    let shown: str = bdev_escape_path(archive)
-    let expanded: Vec<u8> = {
-        let raw: Vec<u8> = try { std.sys.Fs.read(archive)? }
-            catch { std.sys.IoError { kind, .. } => fail bench_die("cannot extract $shown ($kind)") }
-        try { std.compress.gzip.decompress(raw.view_of(), RELEASE_MAX_EXPANDED)? }
+/// Decompresses `compressed` (bounded by [[RELEASE_MAX_EXPANDED]]) to a private scratch tar outside
+/// `pkg_dir`, unpacks it via [[unpack_git_archive_tar]] in `.Preserve` mode, and removes the scratch tar.
+priv fn release_smoke_extract_tar_gz(
+    move compressed: std.bytes.Bytes, shown: str, tar_path: str, pkg_dir: str,
+    watch: Option<std.sys.SignalWatcher>,
+) needs { std.sys.Fs, std.sys.Signals } fails { BenchDie } {
+    {
+        let expanded: Vec<u8> = try { std.compress.gzip.decompress(compressed.view_of(), RELEASE_MAX_EXPANDED)? }
             catch { err => fail bench_die("cannot extract $shown: malformed gzip stream ($err)") }
-    }
-    let reader: tar.Reader = tar.Reader.with_options(tar.Options.extract())
-    let (offset, seen_entries, total_bytes): (u64, u64, u64) = (0u64, 0u64, 0u64)
-    let dirs: Vec<ReleaseSmokeDirMeta> = []
-    loop {
-        let step: tar.Step = try { reader.next()? }
-            catch { err => fail bench_die("cannot extract $shown: malformed tar stream ($err)") }
-        match step {
-            .NeedMore => release_smoke_feed_tar(mut reader, expanded.view_of(), mut offset),
-            .Entry { header } => {
-                iu_check_signals(watch)?
-                if seen_entries >= RELEASE_MAX_ENTRIES {
-                    fail bench_die("cannot extract $shown: exceeds ${RELEASE_MAX_ENTRIES} entries")
-                }
-                seen_entries += 1u64
-                match header.kind {
-                    .Symlink => fail bench_die("cannot extract $shown: archive contains symlink '${header.path}'"),
-                    .Hardlink => fail bench_die("cannot extract $shown: archive contains hardlink '${header.path}'"),
-                    .Directory => {
-                        let dir: str = std.path.join(dst_root, header.path)
-                        release_smoke_mkdir(dir, 2u8, "extracted directory")?
-                        dirs.push(ReleaseSmokeDirMeta {
-                            path: dir, mode: header.mode & 0o777u32, mtime: header.mtime, mtime_nsec: header.mtime_nsec,
-                        })
-                    },
-                    .Regular => {
-                        let ts: std.time.Timestamp = match release_smoke_timestamp(header.mtime, header.mtime_nsec) {
-                            .Ok(t) => t, .Err(why) => fail bench_die("cannot extract $shown: $why"),
-                        }
-                        let dst: str = std.path.join(dst_root, header.path)
-                        if release_smoke_write_tar_file(
-                            mut reader, expanded.view_of(), mut offset, dst, header.mode, ts, mut total_bytes,
-                        ) is .Err(why) { fail bench_die("cannot extract $shown: $why") }
-                    },
-                }
-            },
-            .Data { .. } | .EntryEnd => (),
-            .End => break,
-        }
-    }
-    while offset < expanded.len() {
-        release_smoke_feed_tar(mut reader, expanded.view_of(), mut offset)
-        let _ = try { reader.next()? } catch { err => fail bench_die("cannot extract $shown: trailing data ($err)") }
-    }
-    try { reader.expect_end()? } catch { err => fail bench_die("cannot extract $shown: trailing data ($err)") }
-    // Apply directory mtimes and modes in reverse archive order after writing all children.
-    let i: u64 = dirs.len()
-    while i > 0u64 {
-        i -= 1u64
-        let d: ReleaseSmokeDirMeta = dirs[i]
-        let ts: std.time.Timestamp = match release_smoke_timestamp(d.mtime, d.mtime_nsec) {
-            .Ok(t) => t, .Err(why) => fail bench_die("cannot extract $shown: $why"),
-        }
+        let _ = move compressed
+        iu_check_signals(watch)?
         try {
-            std.sys.Fs.set_times_nofollow(d.path, .Omit, .At { value: ts })?
-            let dfd: std.os.Fd = std.sys.Fs.open(d.path, .ReadNonBlockNoFollow)?
-            defer std.sys.Fs.close_quiet(move dfd)
-            std.sys.set_file_mode(dfd, d.mode)?
-        } catch { std.sys.IoError { kind, .. } => fail bench_die("cannot extract $shown: directory metadata ($kind)") }
+            let tfd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tar_path), .CreateNew, 0o600u32)?
+            if (try std.sys.Fs.write_all(tfd, expanded.view_of())) is .Err(we) {
+                std.sys.Fs.close_quiet(move tfd)
+                fail we
+            }
+            std.sys.Fs.close(move tfd)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail bench_die("cannot extract $shown: scratch tar write ($kind)"),
+        }
     }
+    iu_check_signals(watch)?
+    let limits: GitArchiveLimits = GitArchiveLimits {
+        max_entries: RELEASE_MAX_ENTRIES,
+        max_file_bytes: RELEASE_MAX_EXPANDED,
+        max_total_bytes: .Some(RELEASE_MAX_EXPANDED),
+    }
+    let res: Result<(), str> = unpack_git_archive_tar(tar_path, pkg_dir, limits, .AllRegular, .Preserve)
+    std.sys.Fs.remove(tar_path) ?? ()
+    iu_check_signals(watch)?
+    if res is .Err(why) { fail bench_die("cannot extract $shown: $why") }
 }
 
 priv fn release_smoke_check_layout(work: str) needs { std.sys.Fs } fails { BenchDie } {
@@ -434,12 +403,12 @@ priv fn release_smoke_check_layout(work: str) needs { std.sys.Fs } fails { Bench
 priv fn release_smoke_run_checked(
     argv: [str], cwd: str, env: Vec<str>, out_path: str, label: str, watch: Option<std.sys.SignalWatcher>,
 ) -> str needs { IuRunner } fails { BenchDie } {
-    let rc: Option<u64> = release_smoke_run_file(argv, cwd, env, out_path, .Merged, watch)?
+    let rc: Result<u64, std.sys.IoKind> = release_smoke_run_file(argv, cwd, env, out_path, .Merged, watch)?
     let out: str = bench_read_text(out_path).ok() ?? ""
     match rc {
-        .Some(0u64) => out,
-        .Some(code) => { release_smoke_dump_stderr(out); fail bench_die("$label exited $code") },
-        .None => fail bench_die("cannot start $label"),
+        .Ok(0u64) => out,
+        .Ok(code) => { release_smoke_dump_stderr(out); fail bench_die("$label exited $code") },
+        .Err(kind) => fail bench_die("cannot start $label ($kind)"),
     }
 }
 
@@ -458,6 +427,7 @@ priv fn release_smoke_compile_run(
 ) needs { IuRunner } fails { BenchDie } {
     let probe_out: str = bench_join(layout.tmp, "tool.out")
     let tool_env: Vec<str> = ["PATH=${caller_path}", "LC_ALL=C"]
+    // std.sys.which (and cli_find_bin) intentionally skips relative PATH entries on POSIX.
     let clang_version: str = ""
     for name in RELEASE_SMOKE_CLANG_NAMES {
         let .Some(path) = std.sys.which(name, .BinaryOnly) else { continue }
@@ -485,16 +455,33 @@ priv fn release_smoke_compile_run(
         ([layout.blood_bin.clone(), "build", "hello.main", "-o", "hello"], hello_dir.clone(), .MergedAppend, "packaged blood build hello.main failed"),
     ]
     for (argv, cwd, cap, err_msg) in steps {
-        let rc: Option<u64> = release_smoke_run_file(argv.view_of(), cwd, native_env, native_log, cap, watch)?
-        if !(rc is .Some(0u64)) {
-            release_smoke_dump_stderr(bench_read_text(native_log).ok() ?? "")
-            fail bench_die(err_msg)
+        let rc: Result<u64, std.sys.IoKind> = release_smoke_run_file(argv.view_of(), cwd, native_env, native_log, cap, watch)?
+        match rc {
+            .Ok(0u64) => (),
+            .Ok(_) => {
+                release_smoke_dump_stderr(bench_read_text(native_log).ok() ?? "")
+                fail bench_die(err_msg)
+            },
+            .Err(kind) => {
+                release_smoke_dump_stderr(bench_read_text(native_log).ok() ?? "")
+                fail bench_die("cannot start ${bdev_escape_path(argv[0u64])} ($kind): $err_msg")
+            },
         }
     }
     if !bench_is_exec(bench_join(hello_dir, "hello")) { fail bench_die("packaged blood did not write an executable hello") }
     let hello_out_path: str = bench_join(layout.tmp, "hello.out")
-    let hello_rc: Option<u64> = release_smoke_run_file(["./hello"], hello_dir, min_env, hello_out_path, .StdoutOnly, watch)?
-    if !(hello_rc is .Some(0u64)) { fail bench_die("the built hello program failed") }
+    let hello_err_path: str = bench_join(layout.tmp, "hello.err")
+    let hello_rc: Result<u64, std.sys.IoKind> = release_smoke_run_file(
+        ["./hello"], hello_dir, min_env, hello_out_path, .Split { err_path: hello_err_path.clone() }, watch,
+    )?
+    match hello_rc {
+        .Ok(0u64) => (),
+        .Ok(_) => {
+            release_smoke_dump_stderr(bench_read_text(hello_err_path).ok() ?? "")
+            fail bench_die("the built hello program failed")
+        },
+        .Err(kind) => fail bench_die("cannot start ./hello ($kind)"),
+    }
     let hello_out: str = bench_chomp(bench_read_text(hello_out_path).ok() ?? "")
     if hello_out != "hello from hello" { fail bench_die("hello printed '$hello_out', expected 'hello from hello'") }
     release_smoke_write_out(
@@ -503,53 +490,50 @@ priv fn release_smoke_compile_run(
 }
 
 priv fn release_smoke_archive(
-    archive: str, expected_version: str, compile_run: bool,
+    archive: std.path.OsPath, expected_version: str, compile_run: bool,
     caller_path: str, watch: Option<std.sys.SignalWatcher>,
 ) needs { IuRunner } fails { BenchDie } {
-    if !bench_is_file(archive) { fail bench_die("no such archive: ${bdev_escape_path(archive)}") }
-    let base: str = cli_basename(archive)
-    if base.is_empty() { fail bench_die("cannot resolve archive path") }
-    let parent_raw: str = match std.path.parent_view_in(.Posix, archive) {
-        .Some(p) => if p.is_empty() { "." } else { p.to_owned() },
-        .None => ".",
-    }
-    let parent: str = try { std.sys.Fs.resolve(parent_raw)? }
-        catch { std.sys.IoError { .. } => fail bench_die("cannot resolve archive path") }
-    let abs_archive: str = bench_join(parent, base)
+    // display_safe() emits \xHH for invalid UTF-8; bdev_escape_diag keeps '\' verbatim so avoid bdev_escape_path here.
+    let shown: str = archive.display_safe()
+    iu_check_signals(watch)?
+    let compressed: std.bytes.Bytes = release_smoke_read_archive(archive, shown)?
+    iu_check_signals(watch)?
+    let .Some(base_raw) = archive.file_name_in(.Posix) else { fail bench_die("cannot resolve archive path") }
+    let base_shown: str = bdev_escape_diag(std.path.OsPath.from_bytes(base_raw).display_safe())
     let want: str = if expected_version.is_empty() {
-        match release_smoke_infer_version(base) { .Ok(v) => v, .Err(why) => fail bench_die(why) }
+        match release_smoke_infer_version_bytes(base_raw) { .Ok(v) => v, .Err(why) => fail bench_die(why) }
     } else { expected_version.clone() }
-    let sha: str = match cli_sha256_file(abs_archive) {
-        .Ok(h) => h, .Err(why) => fail bench_die("cannot hash archive ${bdev_escape_path(abs_archive)}: $why"),
-    }
+    let sha: str = cli_sha256_hex(compressed.view_of())
 
-    let work: str = release_smoke_make_work("blood-compiler-smoke")?
+    let work: str = release_smoke_make_work("blood-compiler-smoke", 2u8)?
     let work_clean: str = work.clone()
     defer release_smoke_cleanup(work_clean)
-    let (home, tmp): (str, str) = (bench_join(work, "home"), bench_join(work, "tmp"))
+    let (pkg_dir, home, tmp): (str, str, str) = (bench_join(work, "pkg"), bench_join(work, "home"), bench_join(work, "tmp"))
+    let tar_path: str = bench_join(work, "archive.tar")
+    release_smoke_mkdir(pkg_dir, 2u8, "smoke package directory")?
     release_smoke_mkdir(home, 2u8, "smoke home directory")?
     release_smoke_mkdir(tmp, 2u8, "smoke tmp directory")?
-    release_smoke_extract_tar_gz(abs_archive, work, watch)?
-    release_smoke_check_layout(work)?
+    release_smoke_extract_tar_gz(move compressed, shown, tar_path, pkg_dir, watch)?
+    release_smoke_check_layout(pkg_dir)?
 
     let cmd_out: str = bench_join(tmp, "cmd.out")
     let libc: str = match std.sys.which("ldd", .BinaryOnly) {
-        .Some(ldd) => release_smoke_probe_line(ldd, work, ["PATH=${caller_path}", "LC_ALL=C"], cmd_out, .Merged, watch)?,
+        .Some(ldd) => release_smoke_probe_line(ldd, pkg_dir, ["PATH=${caller_path}", "LC_ALL=C"], cmd_out, .Merged, watch)?,
         .None => "",
     }
     let min_env: Vec<str> = ["PATH=${RELEASE_SMOKE_MIN_PATH}", "HOME=${home}", "TMPDIR=${tmp}"]
-    let ver_out: str = release_smoke_run_checked(["./blood", "--version"], work, min_env, cmd_out, "packaged blood --version", watch)?
+    let ver_out: str = release_smoke_run_checked(["./blood", "--version"], pkg_dir, min_env, cmd_out, "packaged blood --version", watch)?
     let first: str = cli_first_line(ver_out, ver_out.len())
     if release_smoke_check_blood_version(first, want) is .Err(why) { fail bench_die(why) }
-    let bdev_out: str = release_smoke_run_checked(["./blood-dev", "--version"], work, min_env, cmd_out, "packaged blood-dev --version", watch)?
+    let bdev_out: str = release_smoke_run_checked(["./blood-dev", "--version"], pkg_dir, min_env, cmd_out, "packaged blood-dev --version", watch)?
     let bdev_first: str = cli_first_line(bdev_out, bdev_out.len())
     if release_smoke_check_bdev_version(bdev_first) is .Err(why) { fail bench_die(why) }
-    let _ = release_smoke_run_checked(["./blood-dev", "--help"], work, min_env, cmd_out, "packaged blood-dev --help", watch)?
+    let _ = release_smoke_run_checked(["./blood-dev", "--help"], pkg_dir, min_env, cmd_out, "packaged blood-dev --help", watch)?
 
     release_smoke_write_out(
-        "smoke: archive ${base} sha256 ${sha}\nsmoke: runtime ${libc}\nsmoke: packaged blood --version: ${first}\nsmoke: packaged blood-dev --version: ${bdev_first}\n",
+        "smoke: archive ${base_shown} sha256 ${sha}\nsmoke: runtime ${libc}\nsmoke: packaged blood --version: ${first}\nsmoke: packaged blood-dev --version: ${bdev_first}\n",
     )?
-    let blood_bin: str = bench_join(work, "blood")
+    let blood_bin: str = bench_join(pkg_dir, "blood")
     if (try release_smoke_check_std(blood_bin, caller_path, watch)) is .Err(err) {
         if err.code >= 128u8 { fail err }
         if !err.msg.is_empty() { std.sys.Stdio.eprintln("${RELEASE_SMOKE_PROG}: ${bdev_escape_diag(err.msg)}") }

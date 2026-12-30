@@ -58,7 +58,11 @@ case "${1:-}" in
         exit 0
         ;;
     build)
-        printf '#!/bin/sh\nprintf "hello from hello\\n"\n' > hello
+        if [ "$mode" = "hellofail" ]; then
+            printf '#!/bin/sh\nprintf "hello boom\\n" >&2\nexit 3\n' > hello
+        else
+            printf '#!/bin/sh\nprintf "hello from hello\\n"\n' > hello
+        fi
         chmod 0755 hello
         ;;
     *)
@@ -100,14 +104,14 @@ priv struct ReleaseSmokeTarOpts {
     priv include_license: bool = true,
     priv sysroot_bytes: str = "manifest",
     priv bdev_mode: u32 = 0o755u32,
+    priv std_store_mode: u32 = 0o555u32,
     priv mtime: i64 = 1_700_000_000i64,
     priv add_symlink: bool = false,
+    priv locked_mode: Option<u32> = .None,
+    priv stub_mode: str = "",
 }
 
-priv fn release_smoke_write_tar_gz(path: str, opts: ReleaseSmokeTarOpts)
-    needs { std.sys.Fs }
-    fails { std.sys.IoError, tar.Error }
-{
+priv fn release_smoke_build_tar_gz(opts: ReleaseSmokeTarOpts) -> Vec<u8> fails { tar.Error } {
     let w: tar.Writer = tar.Writer.new()
     let raw: Vec<u8> = []
     let entries: Vec<(str, str, u32)> = [
@@ -121,8 +125,11 @@ priv fn release_smoke_write_tar_gz(path: str, opts: ReleaseSmokeTarOpts)
     if opts.include_license {
         entries.push(("LICENSE", "mit\n", 0o644u32))
     }
+    if !opts.stub_mode.is_empty() {
+        entries.push(("mode", "${opts.stub_mode}\n", 0o644u32))
+    }
     w.write_entry(
-        tar.Header { path: "std-store", kind: .Directory, mode: 0o755u32, mtime: opts.mtime },
+        tar.Header { path: "std-store", kind: .Directory, mode: opts.std_store_mode, mtime: opts.mtime },
         [],
         mut raw,
     )?
@@ -134,12 +141,22 @@ priv fn release_smoke_write_tar_gz(path: str, opts: ReleaseSmokeTarOpts)
             mut raw,
         )?
     }
+    if opts.locked_mode is .Some(lm) {
+        w.write_entry(tar.Header { path: "locked", kind: .Directory, mode: lm, mtime: opts.mtime }, [], mut raw)?
+        w.write_entry(tar.Header { path: "locked/data", size: 1u64, mode: 0o644u32, mtime: opts.mtime }, b"x", mut raw)?
+    }
     if opts.add_symlink {
         w.write_entry(tar.Header.symlink("evil", "blood"), [], mut raw)?
     }
     tar.Writer.finish(move w, mut raw)?
-    let gz: Vec<u8> = std.compress.gzip.compress(raw.view_of())
-    std.sys.Fs.write(path, gz)?
+    std.compress.gzip.compress(raw.view_of())
+}
+
+priv fn release_smoke_write_tar_gz(path: str, opts: ReleaseSmokeTarOpts)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, tar.Error }
+{
+    std.sys.Fs.write(path, release_smoke_build_tar_gz(opts)?)?
 }
 
 test "release-smoke infers versions, checks version lines, and parses clang major" {
@@ -246,6 +263,28 @@ test "release-smoke --check-std verifies proof, scrubs env, and rejects failures
             }
         }
         assert std.sys.Fs.list(tmp_dir)?.is_empty()
+
+        // Nonexistent TMPDIR exits 1 for --check-std; relative TMPDIR resolves against caller cwd.
+        std.sys.Fs.write(mode_file, b"ok\n")?
+        let missing_env = std.sys.EnvMap.from_in(.Exact, [
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", bench_join(root, "no-such-tmp")),
+        ])?
+        provide { std.sys.Env = std.sys.Env.Fixed(move missing_env), std.sys.Stdio.Capture } {
+            assert release_smoke_words(["--check-std", stub.clone()]) == 1u8
+        }
+        let cwd: str = std.sys.Fs.resolve(".")?
+        let rel_td: std.r#test.TempDir = std.r#test.TempDir.new_in(cwd, "bdev-rs-reltmp")?
+        defer std.r#test.TempDir.close_quiet(move rel_td)
+        let rel_abs: str = std.r#test.TempDir.path(rel_td)
+        let rel_env = std.sys.EnvMap.from_in(.Exact, [
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", "./${cli_basename(rel_abs)}"),
+        ])?
+        provide { std.sys.Env = std.sys.Env.Fixed(move rel_env), std.sys.Stdio.Capture } {
+            assert release_smoke_words(["--check-std", stub.clone()]) == 0u8
+        }
+        assert std.sys.Fs.list(rel_abs)?.is_empty()
     }
 }
 
@@ -264,25 +303,50 @@ test "release-smoke archive extraction preserves modes and mtime and runs smoke 
         let empty_sys: str = bench_join(root, "empty-sys.tar.gz")
         let no_exec: str = bench_join(root, "no-exec.tar.gz")
         let with_link: str = bench_join(root, "with-link.tar.gz")
+        let lock_000: str = bench_join(root, "lock-000.tar.gz")
+        let lock_400: str = bench_join(root, "lock-400.tar.gz")
+        let hello_fail: str = bench_join(root, "hello-fail.tar.gz")
         release_smoke_write_tar_gz(good, ReleaseSmokeTarOpts {})?
         release_smoke_write_tar_gz(custom, ReleaseSmokeTarOpts {})?
         release_smoke_write_tar_gz(no_lic, ReleaseSmokeTarOpts { include_license: false })?
         release_smoke_write_tar_gz(empty_sys, ReleaseSmokeTarOpts { sysroot_bytes: "" })?
         release_smoke_write_tar_gz(no_exec, ReleaseSmokeTarOpts { bdev_mode: 0o644u32 })?
         release_smoke_write_tar_gz(with_link, ReleaseSmokeTarOpts { add_symlink: true })?
+        release_smoke_write_tar_gz(lock_000, ReleaseSmokeTarOpts { locked_mode: .Some(0o000u32) })?
+        release_smoke_write_tar_gz(lock_400, ReleaseSmokeTarOpts { locked_mode: .Some(0o400u32) })?
+        release_smoke_write_tar_gz(hello_fail, ReleaseSmokeTarOpts { stub_mode: "hellofail" })?
 
-        // Verify pure-Blood extraction preserves 0444 sealed mode, 0755 exec bit, and mtime.
-        let unpacked: str = bench_join(root, "unpacked")
+        // Verify .Preserve keeps 0555 dir + 0444 file + 0755 exec modes and fractional PAX mtime.
+        let pax_tar: str = bench_join(root, "pax.tar")
+        let pw: tar.Writer = tar.Writer.new()
+        let pax_raw: Vec<u8> = []
+        pw.write_entry(
+            tar.Header { path: "std-store", kind: .Directory, mode: 0o555u32, mtime: 1_700_000_000i64, mtime_nsec: 123_456_789u32 },
+            [], mut pax_raw,
+        )?
+        pw.write_entry(
+            tar.Header { path: "std-store/sysroot.k2", size: 2u64, mode: 0o444u32, mtime: 1_700_000_000i64, mtime_nsec: 987_654_321u32 },
+            b"ok", mut pax_raw,
+        )?
+        pw.write_entry(tar.Header { path: "blood", size: 1u64, mode: 0o755u32, mtime: 1_700_000_000i64 }, b"x", mut pax_raw)?
+        tar.Writer.finish(move pw, mut pax_raw)?
+        std.sys.Fs.write(pax_tar, pax_raw)?
+        let unpacked: str = bench_join(tmp_dir, "unpacked")
         std.sys.Fs.make_dir_all(unpacked)?
-        let no_watch: Option<std.sys.SignalWatcher> = .None
-        defer bench_close_signals(move no_watch)
-        release_smoke_extract_tar_gz(good, unpacked, no_watch)?
+        let limits: GitArchiveLimits = GitArchiveLimits {
+            max_entries: 16u64, max_file_bytes: 1024u64, max_total_bytes: .Some(4096u64),
+        }
+        assert unpack_git_archive_tar(pax_tar, unpacked, limits, .AllRegular, .Preserve) is .Ok(())
+        let dir_st: std.sys.Stat = std.sys.Fs.lstat(bench_join(unpacked, "std-store"))?
+        assert (dir_st.mode.to_u32() & 0o777u32) == 0o555u32
+        assert dir_st.modified.ns == 1_700_000_000_123_456_789i64
         let sys_st: std.sys.Stat = std.sys.Fs.lstat(bench_join(unpacked, "std-store/sysroot.k2"))?
         assert (sys_st.mode.to_u32() & 0o777u32) == 0o444u32
-        assert sys_st.modified.ns == 1_700_000_000_000_000_000i64
+        assert sys_st.modified.ns == 1_700_000_000_987_654_321i64
         let bin_st: std.sys.Stat = std.sys.Fs.lstat(bench_join(unpacked, "blood"))?
         assert (bin_st.mode.to_u32() & 0o777u32) == 0o755u32
-        tls_bogo_make_writable_rec(unpacked, 0u64)
+        provide { std.sys.Stdio.Capture } { release_smoke_cleanup(unpacked) }
+        assert std.sys.Fs.list(tmp_dir)?.is_empty()
 
         let tools_ok: str = bench_join(root, "tools-ok")
         let tools_old: str = bench_join(root, "tools-old")
@@ -314,12 +378,22 @@ test "release-smoke archive extraction preserves modes and mtime and runs smoke 
             assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("archive has no sysroot manifest (sysroot.k2)")
             assert release_smoke_words([no_exec.clone()]) == 2u8
             assert release_smoke_words([with_link.clone()]) == 2u8
+            for locked in [lock_000, lock_400] {
+                std.sys.Stdio.Capture.clear_stderr()
+                assert release_smoke_words([locked.clone()]) == 2u8
+                assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("lacks owner read/search permission")
+                assert std.sys.Fs.list(tmp_dir)?.is_empty()
+            }
 
             std.sys.Stdio.Capture.clear_stdout()
             assert release_smoke_words(["--compile-run", good.clone()]) == 0u8
             let cr_out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
             assert cr_out.contains("smoke: native toolchain Ubuntu clang version 18.1.3 (1ubuntu1); LLD 18.1.3")
             assert cr_out.contains("smoke: native run hello -> hello from hello\n")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            assert release_smoke_words(["--compile-run", hello_fail.clone()]) == 2u8
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("hello boom")
         }
 
         // Only Clang 15 on PATH (exclude /usr/bin so a host clang cannot satisfy the probe).
@@ -330,6 +404,47 @@ test "release-smoke archive extraction preserves modes and mtime and runs smoke 
         provide { std.sys.Env = std.sys.Env.Fixed(move env_old), std.sys.Stdio.Capture } {
             assert release_smoke_words(["--compile-run", good.clone()]) == 2u8
             assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("--compile-run needs Clang 16+ on PATH")
+        }
+        assert std.sys.Fs.list(tmp_dir)?.is_empty()
+    }
+}
+
+test "release-smoke keeps non-UTF-8 archive OsPath distinct from U+FFFD sibling" {
+    if !std.os.linux() { std.r#test.skip("Linux-only non-UTF-8 filename test"); return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bdev-rs-ospath")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let tmp_dir: str = bench_join(root, "tmp")
+        std.sys.Fs.make_dir_all(tmp_dir)?
+
+        let base: std.path.OsPath = std.path.OsPath.from_str(root)
+        let dir_ff: std.path.OsPath = base.join(b"dir-\xff")
+        let dir_fffd: std.path.OsPath = base.join(b"dir-\xef\xbf\xbd")
+        std.sys.Fs.create_dir_os(dir_ff)?
+        std.sys.Fs.create_dir_os(dir_fffd)?
+
+        let gz: Vec<u8> = release_smoke_build_tar_gz(ReleaseSmokeTarOpts {})?
+        let arc_ff: std.path.OsPath = dir_ff.join(b"arc-\xff.tar.gz")
+        let bad_name: std.path.OsPath = base.join(b"blood-\xff.tar.gz")
+        std.sys.Fs.write_os(arc_ff, gz)?
+        std.sys.Fs.write_os(dir_fffd.join(b"arc-\xef\xbf\xbd.tar.gz"), std.bytes.of_str("not-gzip"))?
+        std.sys.Fs.write_os(dir_ff.join(b"arc-\xef\xbf\xbd.tar.gz"), std.bytes.of_str("not-gzip"))?
+        std.sys.Fs.write_os(bad_name, gz)?
+
+        let env_map = std.sys.EnvMap.from_in(.Exact, [
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", tmp_dir.clone()),
+        ])?
+        provide { std.sys.Env = std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+            assert release_smoke_raw([iu_raw(arc_ff.view_of())]) == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("smoke: archive arc-\\xff.tar.gz sha256 ")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            assert release_smoke_raw([iu_raw(bad_name.view_of())]) == 2u8
+            let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err.contains("unrecognized archive target 'blood-\\xff.tar.gz'")
         }
         assert std.sys.Fs.list(tmp_dir)?.is_empty()
     }
