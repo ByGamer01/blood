@@ -5,10 +5,13 @@ priv const STAGE_SHARE_DIR_MODE: u32 = 0o755u32
 priv const STAGE_SHARE_EPOCH_MAX: u64 = tar.MAX_OCTAL_SIZE
 priv const STAGE_SHARE_UPGRADE_MAX_BYTES: u64 = 65_536u64
 priv const STAGE_SHARE_MIGRATION_MAX_BYTES: u64 = 16_777_216u64
-priv const STAGE_SHARE_GUIDE_TOPICS_MAX_BYTES: u64 = 65_536u64
 priv const STAGE_SHARE_GUIDE_CARD_MAX_BYTES: u64 = 131_072u64
 priv const STAGE_SHARE_GZIP_LEVEL: u8 = 9u8
 priv const STAGE_SHARE_MANAGED_DIRS: [str; 3] = ["skill", "migrations", "guide"]
+priv const STAGE_SHARE_SOURCE_FILES: [str; 2] = [
+    "README.md",
+    ".oss-export-exclude",
+]
 priv const STAGE_SHARE_SOURCE_DIRS: [str; 6] = [
     "docs/guide",
     "skills/blood",
@@ -173,7 +176,7 @@ priv fn stage_share_mode_stage(args: [std.bytes.Bytes]) -> u8
         fail .Runtime { message: "cannot normalize share-out path" }
     }
     stage_share_reject_output_collisions(flavor, share_cmp, cwd_phys, outputs)?
-    stage_share_reject_source_collisions(
+    let _ = stage_share_reject_source_collisions(
         StageShareCollisionBase {
             flavor,
             base_ns: ci_trim_trailing_slashes(share_cmp),
@@ -193,7 +196,7 @@ priv fn stage_share_mode_stage(args: [std.bytes.Bytes]) -> u8
         fail .Runtime { message: "cannot normalize share-out path" }
     }
     stage_share_reject_output_collisions(flavor, share_phys, cwd_phys, outputs)?
-    stage_share_reject_source_collisions(
+    let protected_file_ids: std.BTreeSet<std.sys.FileId> = stage_share_reject_source_collisions(
         StageShareCollisionBase {
             flavor,
             base_ns: ci_trim_trailing_slashes(share_phys),
@@ -224,21 +227,25 @@ priv fn stage_share_mode_stage(args: [std.bytes.Bytes]) -> u8
         fail .Runtime { message: "invalid staged SKILL.md path: ${bdev_escape_path(skill_md)}" }
     }
     stage_share_stamp_doc(.Skill, parsed.version, skill_md_os, skill_md_os, skill_md_parents.view_of())?
+    let written_ids: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
     let readme_src: std.path.OsPath = std.path.OsPath.from_str(std.path.join_in(flavor, root_abs, "README.md"))
+    stage_share_check_unwritten_output(outputs.readme.path, protected_file_ids, written_ids)?
     stage_share_stamp_doc(.Readme, parsed.version, readme_src, outputs.readme.path, outputs.readme.parents.view_of())?
+    stage_share_record_written_output(outputs.readme.path, mut written_ids)?
     let ver_path: std.path.OsPath = std.path.OsPath.from_str(std.path.join_in(flavor, skill_dst, ".version"))
     stage_share_write_atomic(ver_path, "${parsed.version}\n")?
 
     let new_std: str = std.path.join_in(flavor, skill_dst, "std.sig")
     let new_pkg: str = std.path.join_in(flavor, skill_dst, "pkg.sig")
     let root_rules: Vec<SigExclude> = stage_share_load_excludes(exclude_from)?
-    stage_share_gen_sig(root_abs, "std", root_rules.view_of(), new_std)?
-    stage_share_gen_sig(root_abs, "pkg", root_rules.view_of(), new_pkg)?
+    let new_std_text: str = stage_share_gen_sig(root_abs, "std", root_rules.view_of(), new_std)?
+    let new_pkg_text: str = stage_share_gen_sig(root_abs, "pkg", root_rules.view_of(), new_pkg)?
 
     let upgrade_dst: str = std.path.join_in(flavor, mig_dst, "UPGRADE.md")
-    let pending: StageSharePendingUpgrade = stage_share_install_pending_docs(
-        flavor, root_abs, parsed.version, parsed.upgrade_policy, upgrade_dst,
-    )?
+    let (pending, upgrade_bytes): (StageSharePendingUpgrade, std.bytes.Bytes) =
+        stage_share_install_pending_docs(
+            flavor, root_abs, parsed.version, parsed.upgrade_policy, upgrade_dst,
+        )?
     stage_share_install_migrations(flavor, root_abs, mig_dst)?
     stage_share_install_guide(flavor, root_abs, work_dir, share_abs)?
 
@@ -258,22 +265,30 @@ priv fn stage_share_mode_stage(args: [std.bytes.Bytes]) -> u8
         )?
     }
 
-    for check_file in [api_diff.clone(), new_std.clone(), new_pkg.clone()] {
-        stage_share_check_release_file(
-            check_file, 0u64, "leak check failed for ${bdev_escape_path(check_file)}",
-        )?
-    }
+    let api_diff_bytes: std.bytes.Bytes =
+        stage_share_read_regular(std.path.OsPath.from_str(api_diff))?
+    stage_share_check_release_bytes(
+        api_diff, api_diff_bytes.view_of(), 0u64,
+        "leak check failed for ${bdev_escape_path(api_diff)}",
+    )?
+    stage_share_check_release_text(
+        new_std, new_std_text, 0u64, "leak check failed for ${bdev_escape_path(new_std)}",
+    )?
+    stage_share_check_release_text(
+        new_pkg, new_pkg_text, 0u64, "leak check failed for ${bdev_escape_path(new_pkg)}",
+    )?
 
     stage_share_normalize_managed_modes(flavor, share_abs)?
 
     if outputs.upgrade is .Some(target) {
-        stage_share_copy_to_target(upgrade_dst, target)?
+        stage_share_publish_file_output(target, upgrade_bytes.view_of(), protected_file_ids, mut written_ids)?
     }
     if outputs.diff is .Some(target) {
-        stage_share_copy_to_target(api_diff, target)?
+        stage_share_publish_file_output(target, api_diff_bytes.view_of(), protected_file_ids, mut written_ids)?
     }
     if outputs.sigs_tar is .Some(target) {
-        stage_share_write_sigs_tar(new_pkg, new_std, parsed.epoch, target)?
+        let gz: Vec<u8> = stage_share_build_sigs_tar(new_pkg_text, new_std_text, parsed.epoch)?
+        stage_share_publish_file_output(target, gz.view_of(), protected_file_ids, mut written_ids)?
     }
     0u8
 }
@@ -827,6 +842,14 @@ priv fn stage_share_check_managed_overlap(
     }
 }
 
+/// Protected input comparison keys and existing identities checked against file output targets.
+priv struct StageShareProtectedInputs {
+    priv dir_cmps: Vec<(str, str)>,
+    priv dir_ids: std.BTreeSet<std.sys.FileId>,
+    priv file_cmps: Vec<(str, str)>,
+    priv file_ids: std.BTreeSet<std.sys.FileId>,
+}
+
 priv fn stage_share_protect_source_dir(
     base: StageShareCollisionBase,
     src_path: str,
@@ -834,26 +857,27 @@ priv fn stage_share_protect_source_dir(
     label: str,
     out_anc: std.BTreeSet<std.sys.FileId>,
     mut protected: std.BTreeSet<std.sys.FileId>,
-) needs { std.sys.Fs } fails { ToolError } {
+) -> Option<(str, std.BTreeSet<std.sys.FileId>)> needs { std.sys.Fs } fails { ToolError } {
     let src_ns: str = ci_trim_trailing_slashes(src_cmp)
     stage_share_check_managed_overlap(base, src_ns, label)?
     let .Some(st) = stage_share_lstat_optional(std.path.OsPath.from_str(src_path))? else {
-        return
+        return .None
     }
-    if !(st.kind is .Dir) && !(st.kind is .Symlink) { return }
+    if !(st.kind is .Dir) && !(st.kind is .Symlink) { return .None }
     let real: str = std.sys.Fs.resolve(src_path) catch {
         std.sys.IoError { .. } => fail .Runtime {
             message: "cannot resolve source directory: ${bdev_escape_path(src_path)}",
         },
     }
     let .Some(rst) = stage_share_lstat_optional(std.path.OsPath.from_str(real))? else {
-        return
+        return .None
     }
-    if !(rst.kind is .Dir) { return }
+    if !(rst.kind is .Dir) { return .None }
     let .Some(phys_cmp) = stage_share_cmp_path(base.flavor, real, base.cwd)? else {
         fail .Runtime { message: "cannot normalize source directory: ${bdev_escape_path(src_path)}" }
     }
-    stage_share_check_managed_overlap(base, ci_trim_trailing_slashes(phys_cmp), label)?
+    let phys_ns: str = ci_trim_trailing_slashes(phys_cmp)
+    stage_share_check_managed_overlap(base, phys_ns, label)?
     let src_tree: std.BTreeSet<std.sys.FileId> = stage_share_tree_dir_ids(base.flavor, real, .AllDevices)?
     if stage_share_ids_intersect(out_anc, src_tree) {
         fail .Runtime {
@@ -862,6 +886,65 @@ priv fn stage_share_protect_source_dir(
     }
     for id in src_tree.to_vec_cloned() { let _ = protected.insert(id) }
     stage_share_add_ancestors(base.flavor, real, mut protected)?
+    .Some((phys_ns, src_tree))
+}
+
+priv fn stage_share_record_protected_dir(
+    label: str,
+    src_cmp: str,
+    resolved: Option<(str, std.BTreeSet<std.sys.FileId>)>,
+    mut inputs: StageShareProtectedInputs,
+) {
+    let src_ns: str = ci_trim_trailing_slashes(src_cmp)
+    inputs.dir_cmps.push((label.clone(), src_ns.clone()))
+    if resolved is .Some((phys_ns, tree)) {
+        if phys_ns != src_ns {
+            inputs.dir_cmps.push((label.clone(), phys_ns.clone()))
+        }
+        for id in tree.to_vec_cloned() { let _ = inputs.dir_ids.insert(id) }
+    }
+}
+
+priv fn stage_share_reject_output_input_collision(
+    flavor: std.path.PathFlavor,
+    cwd: str,
+    out_raw: str,
+    out_abs: str,
+    inputs: StageShareProtectedInputs,
+) needs { std.sys.Fs } fails { ToolError } {
+    let .Some(out_cmp) = stage_share_cmp_path(flavor, out_raw, cwd)? else {
+        fail .Runtime { message: "cannot normalize output path: ${bdev_escape_path(out_raw)}" }
+    }
+    let out_ns: str = ci_trim_trailing_slashes(out_cmp)
+    for (label, file_ns) in inputs.file_cmps {
+        if out_ns == file_ns {
+            fail .Runtime {
+                message: "refusing output target overlapping source file $label: ${bdev_escape_path(out_raw)}",
+            }
+        }
+    }
+    for (label, dir_ns) in inputs.dir_cmps {
+        if !dir_ns.is_empty() && (out_ns == dir_ns || out_ns.starts_with("${dir_ns}/")) {
+            fail .Runtime {
+                message: "refusing output target overlapping source directory $label: ${bdev_escape_path(out_raw)}",
+            }
+        }
+    }
+    if stage_share_lstat_optional(std.path.OsPath.from_str(out_raw))? is .Some(st) {
+        let out_id: std.sys.FileId = stage_share_require_id(st, out_raw)?
+        if inputs.file_ids.contains(out_id) {
+            fail .Runtime {
+                message: "refusing output target overlapping source file: ${bdev_escape_path(out_raw)}",
+            }
+        }
+    }
+    let out_ids: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
+    stage_share_add_ancestors(flavor, out_abs, mut out_ids)?
+    if stage_share_ids_intersect(out_ids, inputs.dir_ids) {
+        fail .Runtime {
+            message: "refusing output target overlapping source directory: ${bdev_escape_path(out_raw)}",
+        }
+    }
 }
 
 priv fn stage_share_reject_source_collisions(
@@ -869,7 +952,7 @@ priv fn stage_share_reject_source_collisions(
     root_abs: str,
     prev_root: Option<str>,
     outputs: StageShareOutputs,
-) needs { std.sys.Fs } fails { ToolError } {
+) -> std.BTreeSet<std.sys.FileId> needs { std.sys.Fs } fails { ToolError } {
     let flavor: std.path.PathFlavor = base.flavor
     let base_ns: str = base.base_ns
     let cwd: str = base.cwd
@@ -901,17 +984,37 @@ priv fn stage_share_reject_source_collisions(
     }
     let protected: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
     stage_share_add_ancestors(flavor, root_abs, mut protected)?
+    let inputs: StageShareProtectedInputs = StageShareProtectedInputs {
+        dir_cmps: [],
+        dir_ids: std.BTreeSet.new(),
+        file_cmps: [],
+        file_ids: std.BTreeSet.new(),
+    }
 
+    for rel in STAGE_SHARE_SOURCE_FILES {
+        let file_path: str = join_rel_in(flavor, root_abs, rel)
+        let .Some(file_cmp) = stage_share_cmp_path(flavor, file_path, cwd)? else {
+            fail .Runtime { message: "cannot normalize source file: ${bdev_escape_path(file_path)}" }
+        }
+        inputs.file_cmps.push((rel.clone(), ci_trim_trailing_slashes(file_cmp)))
+        if stage_share_lstat_optional(std.path.OsPath.from_str(file_path))? is .Some(st) {
+            let _ = inputs.file_ids.insert(stage_share_require_id(st, file_path)?)
+        }
+    }
     for rel in STAGE_SHARE_SOURCE_DIRS {
         let src_path: str = join_rel_in(flavor, root_abs, rel)
         let src_cmp: str = "${root_ns}/${rel}"
-        stage_share_protect_source_dir(base, src_path, src_cmp, rel, out_anc, mut protected)?
+        let resolved: Option<(str, std.BTreeSet<std.sys.FileId>)> =
+            stage_share_protect_source_dir(base, src_path, src_cmp, rel, out_anc, mut protected)?
+        stage_share_record_protected_dir(rel, src_cmp, resolved, mut inputs)
     }
     if prev_root is .Some(prev_abs) {
         let .Some(prev_cmp) = stage_share_cmp_path(flavor, prev_abs, cwd)? else {
             fail .Runtime { message: "cannot normalize prev-dir path" }
         }
-        stage_share_protect_source_dir(base, prev_abs, prev_cmp, "prev-dir", out_anc, mut protected)?
+        let resolved: Option<(str, std.BTreeSet<std.sys.FileId>)> =
+            stage_share_protect_source_dir(base, prev_abs, prev_cmp, "prev-dir", out_anc, mut protected)?
+        stage_share_record_protected_dir("prev-dir", prev_cmp, resolved, mut inputs)
     }
     for out_raw in stage_share_collect_output_targets(outputs) {
         let out_abs: str = if std.path.is_abs_in(flavor, out_raw) {
@@ -919,6 +1022,7 @@ priv fn stage_share_reject_source_collisions(
         } else {
             std.path.join_in(flavor, cwd, out_raw)
         }
+        stage_share_reject_output_input_collision(flavor, cwd, out_raw, out_abs, inputs)?
         let parent: str = (try std.path.parent_in(flavor, out_abs)).ok() ?? ""
         if !parent.is_empty() {
             stage_share_add_ancestors(flavor, parent, mut protected)?
@@ -958,6 +1062,7 @@ priv fn stage_share_reject_source_collisions(
             }
         }
     }
+    inputs.file_ids
 }
 
 priv fn stage_share_clear_managed_dir(
@@ -1109,7 +1214,7 @@ priv fn stage_share_gen_sig(
     mode: str,
     rules: [SigExclude],
     out_path: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
     let scanned: SigTreeOutput = match sig_render_tree(root, mode, rules) {
         .Ok(res) => res,
         .Err(.Walk { message, .. }) | .Err(.Read { message }) => {
@@ -1139,22 +1244,33 @@ priv fn stage_share_gen_sig(
         },
     }
     stage_share_write_atomic(std.path.OsPath.from_str(out_path), scanned.text)?
+    scanned.text
 }
 
-priv fn stage_share_check_release_file(path: str, max_bytes: u64, fail_msg: str)
-    needs { std.sys.Fs, std.sys.Stdio }
+priv fn stage_share_check_release_text(path: str, text: str, max_bytes: u64, fail_msg: str)
+    needs { std.sys.Stdio }
     fails { ToolError }
 {
-    if run_release_diff([], [], .None, .Some(path.clone()), max_bytes) != 0u8 {
+    if release_diff_check_text(path, text, max_bytes) != 0u8 {
+        fail .Runtime { message: fail_msg.clone() }
+    }
+    let line: str = "blood-dev release-diff: ${path}: ok (${text.len()} bytes)\n"
+    if sig_write_out(line) is .Some(_) {
         fail .Runtime { message: fail_msg.clone() }
     }
 }
 
-priv fn stage_share_has_non_space(raw: [u8]) -> bool {
-    for b in raw {
-        if b != '\n' && !stage_share_is_posix_space(b) { return true }
+priv fn stage_share_check_release_bytes(path: str, raw: [u8], max_bytes: u64, fail_msg: str)
+    needs { std.sys.Stdio }
+    fails { ToolError }
+{
+    let text: str = try { std.bytes.to_str(raw)? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("blood-dev release-diff: ${path} is not UTF-8")
+            fail .Runtime { message: fail_msg.clone() }
+        },
     }
-    false
+    stage_share_check_release_text(path, text, max_bytes, fail_msg)?
 }
 
 priv fn stage_share_install_pending_docs(
@@ -1163,13 +1279,13 @@ priv fn stage_share_install_pending_docs(
     version: str,
     policy: StageShareUpgradePolicy,
     upgrade_dst: str,
-) -> StageSharePendingUpgrade needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+) -> (StageSharePendingUpgrade, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
     let pending_dir: str = join_rel_in(flavor, root_abs, "releases/pending")
     let pending_upgrade: str = std.path.join_in(flavor, pending_dir, "v${version}.upgrade.md")
     let pending_up_os: std.path.OsPath = std.path.OsPath.from_str(pending_upgrade)
     let upgrade_dst_os: std.path.OsPath = std.path.OsPath.from_str(upgrade_dst)
 
-    let pending: StageSharePendingUpgrade = match stage_share_lstat_optional(pending_up_os)? {
+    let (pending, upgrade_bytes): (StageSharePendingUpgrade, std.bytes.Bytes) = match stage_share_lstat_optional(pending_up_os)? {
         .Some(st) => {
             if !(st.kind is .File) {
                 fail .Runtime {
@@ -1177,23 +1293,14 @@ priv fn stage_share_install_pending_docs(
                 }
             }
             let raw: std.bytes.Bytes = stage_share_read_regular(pending_up_os)?
-            if raw.is_empty() {
-                fail .Runtime {
-                    message: "pending upgrade guide is empty: ${bdev_escape_path(pending_upgrade)}",
-                }
-            }
-            if std.bytes.find_byte_opt(raw.view_of(), 0u8).is_some() {
-                fail .Runtime {
-                    message: "pending upgrade guide contains NUL bytes: ${bdev_escape_path(pending_upgrade)}",
-                }
-            }
-            stage_share_check_release_file(
+            stage_share_check_release_bytes(
                 pending_upgrade,
+                raw.view_of(),
                 STAGE_SHARE_UPGRADE_MAX_BYTES,
                 "release-diff validation failed for ${bdev_escape_path(pending_upgrade)}",
             )?
             stage_share_write_atomic(upgrade_dst_os, raw.view_of())?
-            .Present
+            (.Present, raw)
         },
         .None => {
             if policy is .Required {
@@ -1202,13 +1309,16 @@ priv fn stage_share_install_pending_docs(
                 }
             }
             let placeholder: str = "# Upgrading to Blood ${version}\n\nDraft check build: `releases/pending/v${version}.upgrade.md` has not been added yet.\n"
-            stage_share_write_atomic(upgrade_dst_os, placeholder)?
-            stage_share_check_release_file(
+            stage_share_check_release_text(
                 upgrade_dst,
+                placeholder,
                 STAGE_SHARE_UPGRADE_MAX_BYTES,
                 "release-diff validation failed for placeholder UPGRADE.md",
             )?
-            .Absent
+            stage_share_write_atomic(upgrade_dst_os, placeholder)?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(placeholder.len())
+            buf.push_bytes(placeholder)
+            (.Absent, buf)
         },
     }
 
@@ -1222,18 +1332,9 @@ priv fn stage_share_install_pending_docs(
                 }
             }
             let raw: std.bytes.Bytes = stage_share_read_regular(pending_notes_os)?
-            if raw.is_empty() || !stage_share_has_non_space(raw.view_of()) {
-                fail .Runtime {
-                    message: "pending release notes are empty: ${bdev_escape_path(pending_notes)}",
-                }
-            }
-            if std.bytes.find_byte_opt(raw.view_of(), 0u8).is_some() {
-                fail .Runtime {
-                    message: "pending release notes contain NUL bytes: ${bdev_escape_path(pending_notes)}",
-                }
-            }
-            stage_share_check_release_file(
+            stage_share_check_release_bytes(
                 pending_notes,
+                raw.view_of(),
                 0u64,
                 "release-diff validation failed for ${bdev_escape_path(pending_notes)}",
             )?
@@ -1246,7 +1347,7 @@ priv fn stage_share_install_pending_docs(
             }
         },
     }
-    pending
+    (pending, upgrade_bytes)
 }
 
 priv fn stage_share_install_migrations(
@@ -1286,29 +1387,13 @@ priv fn stage_share_install_migrations(
             }
         }
         let raw: std.bytes.Bytes = stage_share_read_regular(mp_os)?
-        if raw.is_empty() {
-            fail .Runtime { message: "release migration is empty: ${bdev_escape_path(mp)}" }
-        }
-        if std.bytes.find_byte_opt(raw.view_of(), 0u8).is_some() {
-            fail .Runtime { message: "release migration contains NUL bytes: ${bdev_escape_path(mp)}" }
-        }
-        stage_share_check_release_file(
-            mp, STAGE_SHARE_MIGRATION_MAX_BYTES, "leak check failed for ${bdev_escape_path(mp)}",
+        stage_share_check_release_bytes(
+            mp, raw.view_of(), STAGE_SHARE_MIGRATION_MAX_BYTES,
+            "leak check failed for ${bdev_escape_path(mp)}",
         )?
         let dst: std.path.OsPath = std.path.OsPath.from_str(std.path.join_in(flavor, mig_dst, name))
         stage_share_write_atomic(dst, raw.view_of())?
     }
-}
-
-priv fn stage_share_is_guide_card_id(id: str) -> bool {
-    if id.is_empty() || !std.text.is_ascii_lower(id.byte(0u64)) { return false }
-    let raw: [u8] = id
-    for b in raw {
-        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-') {
-            return false
-        }
-    }
-    true
 }
 
 priv fn stage_share_install_guide(
@@ -1350,10 +1435,10 @@ priv fn stage_share_install_guide(
         let gp_os: std.path.OsPath = std.path.OsPath.from_str(gp)
         stage_share_require_regular_file(gp, "staged guide entry is not a regular file: ${bdev_escape_path(gp)}")?
         let max_bytes: u64 = if name == "topics.tsv" {
-            STAGE_SHARE_GUIDE_TOPICS_MAX_BYTES
+            GUIDE_TOPICS_MAX_BYTES
         } else if name.ends_with(".md") {
             let id: str = name[0u64..name.len() - 3u64].clone()
-            if !stage_share_is_guide_card_id(id) {
+            if !guide_valid_id(id) {
                 fail .Runtime { message: "invalid staged guide card filename: ${bdev_escape_path(name)}" }
             }
             cards += 1u64
@@ -1362,13 +1447,9 @@ priv fn stage_share_install_guide(
             fail .Runtime { message: "unexpected file under staged guide: ${bdev_escape_path(name)}" }
         }
         let raw: std.bytes.Bytes = stage_share_read_regular(gp_os)?
-        if raw.is_empty() {
-            fail .Runtime { message: "staged guide file is empty: ${bdev_escape_path(gp)}" }
-        }
-        if std.bytes.find_byte_opt(raw.view_of(), 0u8).is_some() {
-            fail .Runtime { message: "staged guide file contains NUL bytes: ${bdev_escape_path(gp)}" }
-        }
-        stage_share_check_release_file(gp, max_bytes, "leak check failed for ${bdev_escape_path(gp)}")?
+        stage_share_check_release_bytes(
+            gp, raw.view_of(), max_bytes, "leak check failed for ${bdev_escape_path(gp)}",
+        )?
         verified.push((name.clone(), raw))
     }
     if cards == 0u64 {
@@ -1413,8 +1494,8 @@ priv fn stage_share_write_api_diff(
             let rules: Vec<SigExclude> = stage_share_load_excludes(exclude)?
             let old_std: str = std.path.join_in(flavor, work_dir, "prev-std.sig")
             let old_pkg: str = std.path.join_in(flavor, work_dir, "prev-pkg.sig")
-            stage_share_gen_sig(root, "std", rules.view_of(), old_std)?
-            stage_share_gen_sig(root, "pkg", rules.view_of(), old_pkg)?
+            let _ = stage_share_gen_sig(root, "std", rules.view_of(), old_std)?
+            let _ = stage_share_gen_sig(root, "pkg", rules.view_of(), old_pkg)?
             let rc: u8 = run_release_diff(
                 [old_std.clone(), old_pkg.clone()],
                 [new_sigs.std_sig.clone(), new_sigs.pkg_sig.clone()],
@@ -1538,13 +1619,48 @@ priv fn stage_share_normalize_managed_modes(flavor: std.path.PathFlavor, share_a
     }
 }
 
-priv fn stage_share_copy_to_target(src: str, target: StageShareFileTarget)
-    needs { std.sys.Fs }
-    fails { ToolError }
-{
-    let raw: std.bytes.Bytes = stage_share_read_regular(std.path.OsPath.from_str(src))?
+/// Rejects `out_os` when it already exists and aliases a protected input file or an earlier output.
+priv fn stage_share_check_unwritten_output(
+    out_os: std.path.OsPath,
+    protected_file_ids: std.BTreeSet<std.sys.FileId>,
+    written: std.BTreeSet<std.sys.FileId>,
+) needs { std.sys.Fs } fails { ToolError } {
+    if stage_share_lstat_optional(out_os)? is .Some(st) {
+        let shown: str = stage_share_show_path(out_os)
+        let id: std.sys.FileId = stage_share_require_id(st, shown)?
+        if protected_file_ids.contains(id) {
+            fail .Runtime { message: "refusing output target overlapping source file: ${shown}" }
+        }
+        if written.contains(id) {
+            fail .Runtime { message: "duplicate output target (aliases an earlier output): ${shown}" }
+        }
+    }
+}
+
+/// Records the materialized `FileId` of `out_os` after writing it, failing closed if missing.
+priv fn stage_share_record_written_output(
+    out_os: std.path.OsPath,
+    mut written: std.BTreeSet<std.sys.FileId>,
+) needs { std.sys.Fs } fails { ToolError } {
+    let shown: str = stage_share_show_path(out_os)
+    let .Some(st) = stage_share_lstat_optional(out_os)? else {
+        fail .Runtime { message: "output target disappeared after write: ${shown}" }
+    }
+    let id: std.sys.FileId = stage_share_require_id(st, shown)?
+    let _ = written.insert(id)
+}
+
+/// Creates parents, re-checks `FileId` aliasing, writes `bytes` atomically, and records the output.
+priv fn stage_share_publish_file_output(
+    target: StageShareFileTarget,
+    bytes: [u8],
+    protected_file_ids: std.BTreeSet<std.sys.FileId>,
+    mut written: std.BTreeSet<std.sys.FileId>,
+) needs { std.sys.Fs } fails { ToolError } {
     stage_share_ensure_parents(target.path, target.parents.view_of())?
-    stage_share_write_atomic(target.path, raw.view_of())?
+    stage_share_check_unwritten_output(target.path, protected_file_ids, written)?
+    stage_share_write_atomic(target.path, bytes)?
+    stage_share_record_written_output(target.path, mut written)?
 }
 
 priv fn stage_share_sig_header(name: str, size: u64, mtime: i64) -> tar.Header {
@@ -1561,26 +1677,23 @@ priv fn stage_share_sig_header(name: str, size: u64, mtime: i64) -> tar.Header {
     }
 }
 
-priv fn stage_share_write_sigs_tar(
-    pkg_sig_path: str,
-    std_sig_path: str,
+priv fn stage_share_build_sigs_tar(
+    pkg_bytes: [u8],
+    std_bytes: [u8],
     epoch: u64,
-    target: StageShareFileTarget,
-) needs { std.sys.Fs } fails { ToolError } {
-    let pkg_bytes: std.bytes.Bytes = stage_share_read_regular(std.path.OsPath.from_str(pkg_sig_path))?
-    let std_bytes: std.bytes.Bytes = stage_share_read_regular(std.path.OsPath.from_str(std_sig_path))?
+) -> Vec<u8> fails { ToolError } {
     let mtime: i64 = epoch.to_i64()
     let raw_tar: Vec<u8> = Vec.new()
     try {
         let writer: tar.Writer = tar.Writer.for_format(.Ustar, tar.Options.standard())
         writer.write_entry(
             stage_share_sig_header("pkg.sig", pkg_bytes.len(), mtime),
-            pkg_bytes.view_of(),
+            pkg_bytes,
             mut raw_tar,
         )?
         writer.write_entry(
             stage_share_sig_header("std.sig", std_bytes.len(), mtime),
-            std_bytes.view_of(),
+            std_bytes,
             mut raw_tar,
         )?
         writer.finish(mut raw_tar)?
@@ -1590,9 +1703,8 @@ priv fn stage_share_write_sigs_tar(
     let gz: Vec<u8> = std.compress.gzip.compress_level(raw_tar.view_of(), STAGE_SHARE_GZIP_LEVEL)
     let (got_std, got_pkg): (Vec<u8>, Vec<u8>) =
         stage_share_extract_sigs_tar_gz(gz.view_of(), STAGE_SHARE_DOC_MAX_BYTES)?
-    if got_std.view_of() != std_bytes.view_of() || got_pkg.view_of() != pkg_bytes.view_of() {
+    if got_std.view_of() != std_bytes || got_pkg.view_of() != pkg_bytes {
         fail .Runtime { message: "generated sigs archive verification mismatch" }
     }
-    stage_share_ensure_parents(target.path, target.parents.view_of())?
-    stage_share_write_atomic(target.path, gz.view_of())?
+    gz
 }

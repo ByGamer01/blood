@@ -93,6 +93,39 @@ priv fn stage_share_stage_test_set_mode(path: str, mode: u32)
     std.sys.set_file_mode(fd, mode)?
 }
 
+priv fn stage_share_stage_test_map_alias(
+    alias: str,
+    target: str,
+    path: std.path.OsPath,
+) -> std.path.OsPath {
+    let alias_bytes: [u8] = alias
+    if path.eq_bytes(alias_bytes) {
+        std.path.OsPath.from_str(target)
+    } else {
+        path.clone()
+    }
+}
+
+/// Maps one exact alias path onto `target` to model non-ASCII case-folding filesystems.
+priv layer StageShareAliasLeafFs(alias: str, target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_os(stage_share_stage_test_map_alias(alias, target, path))?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(stage_share_stage_test_map_alias(alias, target, path), how, mode)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.remove_os(stage_share_stage_test_map_alias(alias, target, path))?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(
+            stage_share_stage_test_map_alias(alias, target, from),
+            stage_share_stage_test_map_alias(alias, target, to),
+        )?
+    }
+    ..
+}
+
 test "stage-compiler-share --stage cli parsing and validation" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
         for flag in ["-h", "--help"] {
@@ -284,6 +317,76 @@ test "stage-compiler-share --stage path comparison and collision guards" {
         )
         assert rc_prev == 1u8 && err_prev.contains("overlapping")
         assert stage_share_fetch_test_read_str(sentinel) == "keep-me\n"
+
+        // File outputs colliding with protected inputs fail before any write or dir creation.
+        let pending_dir: str = "${repo}/releases/pending"
+        let pending_up: str = "${pending_dir}/v1.2.3.upgrade.md"
+        assert !stage_share_test_exists(pending_dir)
+        let (rc_pa, _, err_pa) = stage_share_stage_test_invoke(
+            StageShareTestCall { root: repo.clone(), version: "1.2.3", share: share.clone(), readme: pending_up.clone() },
+            ["--require-upgrade"],
+        )
+        assert rc_pa == 1u8 && err_pa.contains("overlapping")
+        assert !stage_share_test_exists(pending_up)
+        assert !stage_share_test_exists(pending_dir)
+        assert stage_share_fetch_test_read_str(sentinel) == "keep-me\n"
+
+        std.sys.Fs.make_dir_all(pending_dir)?
+        stage_share_test_write("${pending_dir}/v1.2.3.md", "# Blood 1.2.3\n\nNotes.\n")?
+        let (rc_pp, _, err_pp) = stage_share_stage_test_invoke(
+            StageShareTestCall { root: repo.clone(), version: "1.2.3", share: share.clone(), readme: pending_up.clone() },
+            ["--require-upgrade"],
+        )
+        assert rc_pp == 1u8 && err_pp.contains("overlapping")
+        assert !stage_share_test_exists(pending_up)
+        assert stage_share_fetch_test_read_str(sentinel) == "keep-me\n"
+
+        let repo_readme: str = "${repo}/README.md"
+        let orig_readme: str = stage_share_fetch_test_read_str(repo_readme)
+        let (rc_rm, _, err_rm) = stage_share_stage_test_invoke(
+            StageShareTestCall { root: repo.clone(), version: "1.2.3", share: share.clone(), readme: repo_readme.clone() },
+            [],
+        )
+        assert rc_rm == 1u8 && err_rm.contains("overlapping")
+        assert stage_share_fetch_test_read_str(repo_readme) == orig_readme
+        assert stage_share_fetch_test_read_str(sentinel) == "keep-me\n"
+
+        let prev_ok: str = "${base}/prev-ok"
+        std.sys.Fs.make_dir_all(prev_ok)?
+        stage_share_test_write("${prev_ok}/none", "")?
+        let prev_out: str = "${prev_ok}/new.txt"
+        let (rc_po, _, err_po) = stage_share_stage_test_invoke(
+            StageShareTestCall { root: repo.clone(), version: "1.2.3", share: share.clone(), readme: "${base}/README.md" },
+            ["--prev-dir", prev_ok, "--diff-out", prev_out.clone()],
+        )
+        assert rc_po == 1u8 && err_po.contains("overlapping")
+        assert !stage_share_test_exists(prev_out)
+        assert stage_share_fetch_test_read_str(sentinel) == "keep-me\n"
+
+        // Unrelated subdirectory inside root remains allowed.
+        let target_readme: str = "${repo}/target/README.md"
+        let (rc_tgt, _, err_tgt) = stage_share_stage_test_invoke(
+            StageShareTestCall { root: repo.clone(), version: "1.2.3", share: "${base}/share-ok", readme: target_readme.clone() },
+            [],
+        )
+        std.r#test.assert_msg(rc_tgt == 0u8, "target readme failed: ${err_tgt}")
+        assert stage_share_fetch_test_read_str(target_readme) == orig_readme
+
+        // Non-ASCII case-folding alias between two initially absent outputs is caught before overwrite.
+        let alias_dir: str = "${base}/alias"
+        std.sys.Fs.make_dir_all(alias_dir)?
+        let upper_out: str = "${alias_dir}/É.md"
+        let lower_out: str = "${alias_dir}/é.md"
+        assert !stage_share_test_exists(upper_out)
+        assert !stage_share_test_exists(lower_out)
+        let (rc_al, _, err_al) = provide { StageShareAliasLeafFs(lower_out, upper_out) } {
+            stage_share_stage_test_invoke(
+                StageShareTestCall { root: repo.clone(), version: "1.2.3", share: "${base}/share-alias", readme: upper_out.clone() },
+                ["--diff-out", lower_out.clone()],
+            )
+        }
+        assert rc_al == 1u8 && err_al.contains("duplicate output target")
+        assert stage_share_fetch_test_read_str(upper_out) == orig_readme
     }
 }
 
