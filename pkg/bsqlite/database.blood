@@ -94,27 +94,24 @@ pub fn Database.open(
             db
         }
         .Write { admission, scratch, create_parents } => {
-            let trusted = admission is .Trusted
             // Validate scratch before creating any parent directory.
             if scratch is .Some(dir) {
                 if dir.len() == 0 || until_nul(dir).len() != dir.len() { fail Error.Usage }
             }
-            if create_parents {
+            let fallback = if create_parents {
                 let flavor = std.path.host_flavor()
                 if path.len() == 0 || until_nul(path).len() != path.len() ||
                     std.path.is_sep_in(flavor, path.byte(path.len() - 1)) ||
                     std.path.file_name_view_in(flavor, path) is .None {
                     fail Error.Io
                 }
-                let parent = ensure_parent_dir(path, flavor)?
-                return match scratch {
-                    .Some(dir) => open_writer_in(path, dir, trusted, key)?,
-                    .None => open_writer_in(path, parent, trusted, key)?,
-                }
+                ensure_parent_dir(path, flavor)?
+            } else {
+                ""
             }
             match scratch {
-                .Some(dir) => open_writer_in(path, dir, trusted, key)?,
-                .None => open_writer_in(path, "", trusted, key)?,
+                .Some(dir) => open_writer_in(path, dir, admission, key)?,
+                .None => open_writer_in(path, fallback, admission, key)?,
             }
         }
     }
@@ -148,9 +145,8 @@ priv fn ensure_parent_dir(path: str, flavor: std.path.PathFlavor) -> str needs {
     parent
 }
 
-priv fn open_writer_in(path: str, scratch: str, trusted: bool, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
-    if until_nul(scratch).len() != scratch.len() { fail Error.Usage }
-    let session = if trusted { write_session_trusted_with_key(path, scratch, key)? } else { write_session_with_key(path, scratch, key)? }
+priv fn open_writer_in(path: str, scratch: str, admission: Database.Admission, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+    let session = write_session_in(path, scratch, admission, key)?
     session.boundary = .Statement
     let db = Database { session, reads: [] }
     sync_shm_map(mut db)

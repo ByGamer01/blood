@@ -19,8 +19,8 @@ Migration {
         .Note { symbol: "bsqlite.Database.open_rw_with_key", message: "removed; call Database.open(path, mode: .Write { create_parents: true }, hash_key: .Some(key))", origin: .Blood }
         .Note { symbol: "bsqlite.Database.open_with_key", message: "removed; call Database.open(path, hash_key: .Some(key))", origin: .Blood }
         .Note { symbol: "bsqlite.Database.open_writer", message: "removed; call Database.open(path, mode: .Write { scratch: .Some(dir) }) or mode: .Write {} for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
-        .Note { symbol: "bsqlite.Database.open_writer_trusted", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, scratch: .Some(dir) }) or omit scratch for the database parent", origin: .Blood }
-        .Note { symbol: "bsqlite.Database.open_writer_trusted_with_key", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, scratch: .Some(dir) }, hash_key: .Some(key))", origin: .Blood }
-        .Note { symbol: "bsqlite.Database.open_writer_with_key", message: "removed; call Database.open(path, mode: .Write { scratch: .Some(dir) }, hash_key: .Some(key))", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_writer_trusted", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, scratch: .Some(dir) }) or omit scratch for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_writer_trusted_with_key", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, scratch: .Some(dir) }, hash_key: .Some(key)) or omit scratch for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_writer_with_key", message: "removed; call Database.open(path, mode: .Write { scratch: .Some(dir) }, hash_key: .Some(key)) or omit scratch for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
     ]
 }

@@ -1,7 +1,8 @@
 namespace bsqlite
 
-// Private volumes run on MemoryBase alone. Under MmNoFs every file-service
-// call is counted and refused, so a passing run made none.
+// Private volumes run on MemoryBase alone. Database.open_memory provides
+// std.sys.Fs.Empty internally; under MmNoFs every post-open file-service call
+// is counted and refused, so a passing run made none after open.
 
 shareable service MmCalls {
     fn bump()

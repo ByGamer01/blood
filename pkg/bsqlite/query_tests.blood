@@ -2745,9 +2745,9 @@ priv fn q_text(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { E
     b.to_str() ?? ""
 }
 
-test "correlated scalar subqueries defer runtime errors per correlation key (b631)" {
+test "correlated scalar subqueries defer runtime errors per correlation key" {
     provide { std.sys.MemFs } {
-        let db = Database.open("/b631", mode: .Write {})?
+        let db = Database.open("/corr_scalar_defer.db", mode: .Write {})?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE op(k INT); CREATE TABLE op2(k INT); CREATE TABLE op_empty(k INT); CREATE TABLE op_null(k INT); CREATE TABLE op_f(k INT, f INT); INSERT INTO op VALUES (1); INSERT INTO op2 VALUES (2); INSERT INTO op_null VALUES (NULL); INSERT INTO op_f VALUES (1, 1), (2, 0);")?
         let _ = db.exec("CREATE TABLE ic(k INT, x INT); INSERT INTO ic VALUES (1, 5), (2, -9223372036854775808); CREATE TABLE ic_null(k INT, x INT); INSERT INTO ic_null VALUES (NULL, -9223372036854775808);")?
