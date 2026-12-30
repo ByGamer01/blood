@@ -2,7 +2,7 @@ namespace bsqlite
 
 test "UPDATE SET column-name-list tuples, swaps, single-column, and errors" {
     provide { std.sys.MemFs } {
-        let db = Database.open_writer("/set_row.db", "")?
+        let db = Database.open("/set_row.db", mode: .Write {})?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE u(a INT, b INT, g INT GENERATED ALWAYS AS (a + b) VIRTUAL)")?
         let _ = db.exec("INSERT INTO u(a, b) VALUES (1, 2)")?
@@ -71,7 +71,7 @@ test "UPDATE SET column-name-list tuples, swaps, single-column, and errors" {
 
 test "UPDATE SET column-name-list subqueries, correlation, params, upsert, and trigger" {
     provide { std.sys.MemFs } {
-        let db = Database.open_writer("/set_row_sub.db", "")?
+        let db = Database.open("/set_row_sub.db", mode: .Write {})?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, b TEXT)")?
         let _ = db.exec("INSERT INTO u VALUES (1, 10, 'x'), (2, 20, 'y')")?

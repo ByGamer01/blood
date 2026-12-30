@@ -259,7 +259,7 @@ priv layer Fs.Probe: std.sys.Fs needs { std.sys.Fs, OpenProbe } {
 }
 
 priv fn seed_rollback_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = bsqlite.Database.open(path, mode: .Write { create_parents: true })?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("CREATE TABLE t(n INTEGER NOT NULL); INSERT INTO t(n) VALUES (10);")?
 }
@@ -344,7 +344,7 @@ priv fn hold_exclusive_tx(
     done: std.sync.WaitFlag,
 ) -> i32 needs { std.sys.Fs, OpenProbe } {
     let keep_open = supports_wal_readers()
-    let db = match move (try bsqlite.Database.open_rw(path)) {
+    let db = match move (try bsqlite.Database.open(path, mode: .Write { create_parents: true })) {
         .Ok(d) => move d,
         .Err(_) => {
             locked.notify_all()
@@ -487,7 +487,7 @@ test "sql.sqlite.Open enforces zero and expired deadlines without retrying or le
         std.sys.Fs.make_dir_all("/zero_scratch")?
 
         {
-            let holder = bsqlite.Database.open_rw("/zero.db")?
+            let holder = bsqlite.Database.open("/zero.db", mode: .Write { create_parents: true })?
             defer bsqlite.Database.close(move holder)
             let _ = holder.exec("BEGIN EXCLUSIVE; INSERT INTO t(n) VALUES (99);")?
 
@@ -549,7 +549,7 @@ test "sql.sqlite.Open enforces zero and expired deadlines without retrying or le
             assert e1 == .Some(.Busy) && s1.faults_hit == 1 && s1.db_opens == 1
             assert s1.opens > 0 && s1.opens == s1.closes
 
-            let keep = bsqlite.Database.open_rw("/wal_zero.db")?
+            let keep = bsqlite.Database.open("/wal_zero.db", mode: .Write { create_parents: true })?
             defer bsqlite.Database.close(move keep)
             let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT);")?
 
@@ -648,7 +648,7 @@ test "sql.sqlite.Open retries exact faults, avoids rollback reopen, and applies 
                 assert sc.opens > 0 && sc.opens == sc.closes
             }
 
-            let keep = bsqlite.Database.open_rw("/wal_readers.db")?
+            let keep = bsqlite.Database.open("/wal_readers.db", mode: .Write { create_parents: true })?
             defer bsqlite.Database.close(move keep)
             let _ = keep.exec(
                 "PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);",
@@ -756,7 +756,7 @@ test "sql.sqlite.Open real-time timeout smoke checks and shared writer-reader bu
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         seed_rollback_db("/rt_timeout.db")?
         {
-            let holder = bsqlite.Database.open_rw("/rt_timeout.db")?
+            let holder = bsqlite.Database.open("/rt_timeout.db", mode: .Write { create_parents: true })?
             defer bsqlite.Database.close(move holder)
             let _ = holder.exec("BEGIN EXCLUSIVE; INSERT INTO t(n) VALUES (99);")?
 
@@ -791,7 +791,7 @@ test "sql.sqlite.Open real-time timeout smoke checks and shared writer-reader bu
             assert elapsed_rb >= RT_SMOKE_MIN_NS && elapsed_rb < RT_SMOKE_MAX_NS
             assert s2.opens > 0 && s2.opens == s2.closes
 
-            let keep = bsqlite.Database.open_rw("/rt_wal.db")?
+            let keep = bsqlite.Database.open("/rt_wal.db", mode: .Write { create_parents: true })?
             defer bsqlite.Database.close(move keep)
             let _ = keep.exec(
                 "PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);",
@@ -940,7 +940,7 @@ test "begin_with_foreign_keys handles early begin failure and restore failure by
     // (including prior == .Off), or poisons the pool when replacement also fails.
     if !supports_wal_readers() { return }
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
-        let keep = bsqlite.Database.open_rw("/fk_restore.db")?
+        let keep = bsqlite.Database.open("/fk_restore.db", mode: .Write { create_parents: true })?
         defer bsqlite.Database.close(move keep)
         let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);")?
 

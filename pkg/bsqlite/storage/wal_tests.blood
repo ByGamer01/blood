@@ -187,7 +187,7 @@ test "wal header rejects an unknown magic, an unsupported version and an invalid
 test "wal torn header recovers as empty log for readers and writers and stays typed when pinned" {
     provide { std.sys.MemFs } {
         {
-            let b = Database.open_writer("/seed", "/")?
+            let b = Database.open("/seed", mode: .Write { scratch: .Some("/") })?
             defer Database.close(move b)
             let _ = b.exec("CREATE TABLE t(v); INSERT INTO t VALUES(10); PRAGMA journal_mode=WAL")?
         }
@@ -212,7 +212,7 @@ test "wal torn header recovers as empty log for readers and writers and stays ty
             let _ = try std.sys.Fs.remove("${path}-shm")
             std.sys.Fs.write("${path}-wal", cases[i])?
             {
-                let w = Database.open_writer(path, "/")?
+                let w = Database.open(path, mode: .Write { scratch: .Some("/") })?
                 defer Database.close(move w)
                 assert connection_int(mut w, "SELECT v FROM t")? == 10
                 let _ = w.exec("INSERT INTO t VALUES(20)")?
@@ -404,7 +404,7 @@ priv fn wal_peer_v(mut db: Database, mut st: Statement) -> i64 needs { std.sys.F
 }
 
 priv fn wal_peer_full(path: str) needs { std.sys.Fs } fails { Error } {
-    let b = Database.open_writer(path, "/")?
+    let b = Database.open(path, mode: .Write { scratch: .Some("/") })?
     defer Database.close(move b)
     let _ = b.exec("PRAGMA wal_checkpoint(FULL)")?
 }
@@ -415,7 +415,7 @@ test "wal a peer's completed backfill retires stale main frames when this writer
         // backfills the whole log, and A then retires the log with each mode.
         for mode in ["TRUNCATE", "RESTART"] {
             let path = "/${mode}"
-            let a = Database.open_writer(path, "/")?
+            let a = Database.open(path, mode: .Write { scratch: .Some("/") })?
             defer Database.close(move a)
             let _ = a.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10); PRAGMA wal_checkpoint(TRUNCATE)")?
             let st = a.prepare("SELECT v FROM t WHERE id=?1")?
@@ -475,7 +475,7 @@ test "wal_cksum unrolled loop matches scalar reference across endianness, tails 
 
 test "count_cells memo keeps WAL snapshot isolation, warms hits, and bypasses uncommitted edits" {
     provide { std.sys.MemFs } {
-        let a = Database.open_writer("/cnt-iso", "/")?
+        let a = Database.open("/cnt-iso", mode: .Write { scratch: .Some("/") })?
         defer Database.close(move a)
         let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB); BEGIN;"
         for i in 0..160u64 { seed.push(" INSERT INTO t VALUES(${i}, zeroblob(180));") }
