@@ -19,7 +19,7 @@ target/bproto check --grpc --proto-path schema --out src/generated v1/service.pr
 
 Operands are relative to `--proto-path`; `--out` gets deterministic `.pb.blood`, `.grpc.blood` and `bproto.manifest`. See [`apps/bproto/README.md`](../../apps/bproto/README.md) for CLI, safety and exit codes.
 
-**Deps.** Generated messages use `proto`; service sidecars use `grpc` and `proto`; methods carry `needs { std.sys.Net, std.sys.Poll, std.sys.Clock }`. Run `blood pkg add proto` and `blood pkg add grpc`. The second changes nothing at first and prints the `Dep` and `Grant` lines it needs. Paste those into the `deps` and `grants` lists in `package.blood` (in a workspace, `grants` go in `workspace.blood`), then run `blood pkg lock`. Packages in this repository use `Dep { name: "grpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }` and `Dep { name: "proto", caps: [] }`. A package that sets its own `caps` needs those six there too. Add `http`, `tls`, `tls.io` (pure Blood, no `allow_ffi: true`) only when wiring sockets/TLS; `ffi: Ffi {}` is only for native FFI. `bproto` is the generator, not a runtime dependency.
+**Deps.** Generated messages use `proto`; service sidecars use `grpc` and `proto`; methods carry `needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }`. Run `blood pkg add proto` and `blood pkg add grpc`. The second changes nothing at first and prints the `Dep` and `Grant` lines it needs. Paste those into the `deps` and `grants` lists in `package.blood` (in a workspace, `grants` go in `workspace.blood`), then run `blood pkg lock`. Packages in this repository use `Dep { name: "grpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }` and `Dep { name: "proto", caps: [] }`. A package that sets its own `caps` needs those six there too. Add `http`, `tls`, `tls.io` (pure Blood, no `allow_ffi: true`) only when wiring sockets/TLS; `ffi: Ffi {}` is only for native FFI. `bproto` is the generator, not a runtime dependency.
 
 ## Typed client
 
@@ -33,7 +33,7 @@ let client = buildlog.v1.BuildLogClient.new(move channel)
 defer buildlog.v1.BuildLogClient.close(move client)
 ```
 
-Functions using these calls declare the named services; the app wires host layers with `provide`.
+Functions using these calls declare the named services; the app wires host layers with `provide`. Cleartext-only apps provide `tls.Disabled`; TLS apps provide their TLS implementation.
 
 **Unary.** `<method>` returns reply; `<method>_with` takes `CallOptions`; `_reply`/`_reply_with` return `grpc.TypedUnary<T>` (`value`, `headers`, `trailers`). Exactly one response message; zero/multiple fail `Internal`; decode failure maps to `Internal("invalid response message")`; server/transport statuses propagate unchanged.
 
@@ -78,7 +78,7 @@ For blocking effects, accept sockets yourself and drive one `grpc.ServiceConnect
 per `PoolTasks` task. Wrap an accepted streaming `http.H2Socket` with
 `grpc.ServiceConnection.new(move socket)` and provide the layer around `poll(until)`
 and `close()`. Poll until `is_closed()` and always close. Pass explicit limits and a
-unique third argument when sharing state across connections (default ID zero).
+unique third argument when sharing state across connections (default ID zero). `poll` and `close` declare `tls.Tls`; provide `tls.Disabled` for cleartext-only drivers.
 
 ## Server handlers and lifecycle
 

@@ -532,7 +532,7 @@ priv fn channel_flush_socket(mut ch: Channel, deadline: u64) -> ()
 }
 
 priv fn channel_write_socket(mut ch: Channel, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Status } {
     try {
         wire_flush(mut ch.socket, deadline)?
     } catch { err => {

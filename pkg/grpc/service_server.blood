@@ -315,7 +315,7 @@ pub fn ServiceConnection.is_closed(c: ServiceConnection) -> bool { c.wire.failed
 
 /// A stream fault resets just that RPC. A transport failure is terminal for the caller.
 priv fn ServiceConnection.step(mut c: ServiceConnection, until: u64) -> http.H2Poll
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError } {
     try { c.wire.socket.poll_stream(until)? } catch {
         http.H2Error { stream, code } => {
             if stream == 0 { return .Eof }
@@ -328,7 +328,7 @@ priv fn ServiceConnection.step(mut c: ServiceConnection, until: u64) -> http.H2P
 
 /// Advance one socket event. Allow a minimum 1 ms I/O budget to flush pending responses.
 pub fn ServiceConnection.poll(mut c: ServiceConnection, wait_until: u64)
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if c.is_closed() { return }
     let now = std.sys.Clock.now()
     let next = c.streams.sweep(mut c.wire, now)
@@ -365,7 +365,7 @@ pub fn ServiceConnection.poll(mut c: ServiceConnection, wait_until: u64)
 
 /// Notify any remaining calls before releasing the socket.
 pub fn ServiceConnection.close(move c: ServiceConnection)
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     c.streams.disconnect()
     let ServiceConnection { wire, .. } = move c
     let ServiceSocket { socket, .. } = move wire

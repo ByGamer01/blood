@@ -66,7 +66,7 @@ priv fn client_record_send_h2_error(mut ch: Channel, idx: u64, code: http.H2Code
 /// H2Conn debits flow credit as it frames DATA and has no rollback API. On that path,
 /// do the final deadline check before framing, rather than after it as on H2Socket.
 priv fn client_check_enqueue(mut ch: Channel, idx: u64, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Status } {
     if ch.socket is .Routed && deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
         let status = Status.deadline_exceeded("deadline exceeded")
         channel_abort_call(mut ch, idx, status)

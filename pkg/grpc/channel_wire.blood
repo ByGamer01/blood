@@ -71,7 +71,7 @@ priv fn routed_error(move err: std.sys.IoError) -> http.FetchError {
 }
 
 priv fn routed_transport(config: ChannelConfig, deadline: u64) -> http.Socket
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { http.FetchError } {
     let name = tls.ServerName.parse(config.url.host) ?? fail http.FetchError.BadUrl { url: config.url.host.clone() }
     if config.url.scheme is .Http {
@@ -102,7 +102,9 @@ priv fn routed_transport(config: ChannelConfig, deadline: u64) -> http.Socket
     let seed = tls.array32(bytes.view_of())
     bytes.zeroize()
     let settings = tls.ClientConfig { server_name: name, roots: config.roots.clone(), alpn: ["h2"] }
-    let handshake = tls.io.Handshake.client_manual(move settings, move fd, seed, std.sys.Clock.wall())
+    let handshake = try { tls.io.Handshake.client_manual(move settings, move fd, seed, std.sys.Clock.wall())? } catch {
+        err => { std.mem.volatile_zero(mut seed); fail http.FetchError.Tls(move err) },
+    }
     std.mem.volatile_zero(mut seed)
     let socket = try { http.Socket.handshake(move handshake, deadline)? } catch {
         std.sys.IoError { kind, path } => fail routed_error(std.sys.IoError { kind, path }),
@@ -116,7 +118,7 @@ priv fn routed_transport(config: ChannelConfig, deadline: u64) -> http.Socket
 }
 
 priv fn open_routed_socket(config: ChannelConfig, deadline: u64) -> RoutedSocket
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { http.FetchError } {
     let io = routed_transport(config, deadline)?
     let output = std.bytes.Bytes.new()
@@ -124,7 +126,7 @@ priv fn open_routed_socket(config: ChannelConfig, deadline: u64) -> RoutedSocket
     RoutedSocket { io, conn, output }
 }
 
-priv fn close_routed_socket(move socket: RoutedSocket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn close_routed_socket(move socket: RoutedSocket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let RoutedSocket { io, input, output, .. } = move socket
     input.zeroize()
     output.zeroize()
@@ -132,7 +134,7 @@ priv fn close_routed_socket(move socket: RoutedSocket) needs { std.sys.Net, std.
 }
 
 priv fn RoutedSocket.flush(mut socket: RoutedSocket, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError } {
     try { socket.io.write_all(socket.output.view_of(), deadline)? } catch {
         std.sys.IoError { kind, path } => fail routed_error(std.sys.IoError { kind, path }),
         err => fail http.FetchError.Tls(move err),
@@ -141,7 +143,7 @@ priv fn RoutedSocket.flush(mut socket: RoutedSocket, deadline: u64)
 }
 
 priv fn RoutedSocket.poll_stream(mut socket: RoutedSocket, deadline: u64) -> http.H2Poll
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError, http.H2Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
     socket.flush(deadline)?
     if socket.at == socket.input.len() {
         // The flushed H2 buffer is empty until receive_stream produces control frames.
@@ -283,7 +285,7 @@ impl ChannelIO for ChannelWire {
 }
 
 priv fn wire_poll_stream(mut wire: ChannelWire, deadline: u64) -> http.H2Poll
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError, http.H2Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
     let current = move wire
     match move current {
         .Origin(s) => {
@@ -298,7 +300,7 @@ priv fn wire_poll_stream(mut wire: ChannelWire, deadline: u64) -> http.H2Poll
 }
 
 priv fn wire_flush(mut wire: ChannelWire, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError } {
     let current = move wire
     match move current {
         .Origin(s) => {
