@@ -419,7 +419,7 @@ priv fn exercise_window(port: u16)
     defer client.close()
     let id = client.open_stream(tt_request_headers(port, "/test/window", .None), true)?
     let end = http.read_deadline(std.sys.Clock.now(), 2_000)
-    let body = std.bytes.Bytes.new()
+    let body: Vec<u8> = []
     loop {
         let .Some(event) = client.next_stream(end)? else { fail Status.internal("early EOF") }
         match move event {
