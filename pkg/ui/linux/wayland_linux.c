@@ -1120,6 +1120,9 @@ static void apply_wayland_configure(
     s->acked_fixed = fixed;
     s->acked_exact = exact;
     s->configured = true;
+    // Defer bare min-size commits until a presented frame attaches a buffer matching the newly
+    // acked bounded/exact geometry, even when wl_buffer_scale stays unchanged.
+    if (fixed && (cap_changed || !was_configured)) s->wl_scale_pending = true;
     uint32_t old_w = s->w_pt, old_h = s->h_pt;
     if (cfg_w > 0u || cfg_h > 0u) {
         uint32_t nw = cfg_w > 0u ? wayland_points_for(s, cfg_w, bound_w) : s->w_pt;

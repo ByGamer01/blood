@@ -132,7 +132,7 @@ typedef struct LinuxShell {
     struct wl_compositor *wl_comp;
     uint32_t              wl_comp_ver;
     int32_t               wl_buffer_scale;
-    bool                  wl_scale_pending; // a new buffer scale (or blocked commit) awaits a fitting buffer
+    bool                  wl_scale_pending; // new buffer scale, bounded configure, or blocked commit awaits a buffer
     bool                  wl_exact_oversize; // acked exact configure exceeds GPU max_dim even at 1x
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;

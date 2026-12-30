@@ -556,6 +556,26 @@ int main(void) {
     assert(blood_linux_present(h, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0) == 1uLL);
     assert(g_render_calls == 1 && !s.wl_scale_pending);
 
+    // Tiled 5120x1440 stepped down to 1x -> move to 1x output -> MAXIMIZED 3840x2160 keeps
+    // buffer_scale=1, yet set_min_size must not bare-commit the old buffer before present.
+    send_top_cfg(&s, 5120, 1440, tiled4, 4u);
+    surf_l.configure(&s, s.xdg_surf, 331u);
+    assert(s.wl_buffer_scale == 1 && g_gpu_pw == 5120u && g_gpu_ph == 1440u && s.wl_scale_pending);
+    assert(blood_linux_present(h, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0) == 1uLL);
+    assert(!s.wl_scale_pending);
+    g_wl_bs_calls = 0; g_wl_commits = 0;
+    s.scale = 1.0f;
+    resize_gpu_for_shell(&s);
+    send_top_cfg(&s, 3840, 2160, max_st, 1u);
+    surf_l.configure(&s, s.xdg_surf, 332u);
+    assert(s.wl_buffer_scale == 1 && g_wl_bs_calls == 0 && s.wl_scale_pending);
+    assert(g_gpu_pw == 3840u && g_gpu_ph == 2160u);
+    assert(blood_ui_set_min_size(h, 200.0f, 150.0f) == 1uLL && g_wl_commits == 0);
+    assert(blood_linux_present(h, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0) == 1uLL);
+    assert(!s.wl_scale_pending && g_wl_commits == 0);
+    assert(blood_ui_set_min_size(h, 0.0f, 0.0f) == 1uLL && g_wl_commits == 1);
+    s.scale = 2.0f;
+
     // Cap-only 8192 -> 8193 at 1.75x (both 4681 pt) blocks present and bare commit, then 8192 recovers.
     send_top_cfg(&s, 8192, 1440, max_st, 1u);
     surf_l.configure(&s, s.xdg_surf, 34u);
