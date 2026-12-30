@@ -41,6 +41,11 @@ priv fn write_synthetic_bytes_std(ws: str) needs { std.sys.Fs } {
         pub fn std.Vec.push<T>(mut v: std.Vec<T>, move x: T) { v.items.push(move x) }
         pub fn std.Vec.reserve<T>(mut v: std.Vec<T>, spare: u64) { let _ = spare }
         pub fn std.Vec.reverse<T>(mut v: std.Vec<T>) {}
+        pub fn std.Vec.fold<T, U>(v: std.Vec<T>, move init: U, f: |U, T| -> U from { f }) -> U {
+            let acc = move init
+            for x in std.buf.slice(v.items, 0, v.items.len()) { acc = f(acc, x) }
+            acc
+        }
         pub fn std.Vec.view_of<T>(v: std.Vec<T>) -> [T] { std.buf.slice(v.items, 0, v.items.len()) }
         pub fn std.Vec.set<T>(mut v: std.Vec<T>, i: u64, move x: T) fails { std.NotFound } {
             if i >= v.items.len() { fail std.NotFound {} }
@@ -455,6 +460,46 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         let r10g = run_bytes_to_vec_pass(mut disk, ws10, db, .Commit, ["app"], .Compact)
         assert r10g.code == 1 && r10g.text.contains("app/infer.blood:")
         assert std.sys.Fs.read_text("$ws10/app/infer.blood")? == gen_src
+        // Stripping `from_vec` must also reject silent generic type-argument flips (e.g. `Vec<u8>`
+        // -> `[u8; 2]` with zero type errors) across calls, defaulted nominals, `Vec.fold`, and
+        // recursive `SelfRef` calls, while keeping `Bytes` -> `Vec<u8>` (including 2-hop slots).
+        let flip_cases: [(str, str); 4] = [
+            (
+                "namespace app\npub fn id<T>(move x: T) -> T { x }\npub trait Tag { fn mark(x: Self) -> u64 }\nimpl Tag for std.bytes.Bytes { fn mark(x: Self) -> u64 { let _ = x; 1 } }\nimpl Tag for [u8; 2] { fn mark(x: Self) -> u64 { let _ = x; 2 } }\npub fn f() -> u64 { let b = std.bytes.Bytes.from_vec(id([1u8, 2u8])); b.mark() }\n",
+                "app.id",
+            ),
+            (
+                "namespace app\npub trait Make { fn make() -> Self }\nimpl Make for Vec<u8> { fn make() -> Vec<u8> { Vec.new<u8>() } }\nimpl Make for [u8; 2] { fn make() -> [u8; 2] { [1u8, 2u8] } }\npub enum Pick<T = [u8; 2]> { A, B(T) }\npub fn mk_pick<T: Make>(p: Pick<T>) -> T { let _ = p; T.make() }\npub fn f() -> u64 { let b = std.bytes.Bytes.from_vec(mk_pick(Pick.A)); b.len() }\n",
+                "app.mk_pick",
+            ),
+            (
+                "namespace app\npub fn f(xs: Vec<u8>) -> u64 { let b = std.bytes.Bytes.from_vec(xs.fold([1u8, 2u8], { a, _ => a.clone() })); b.len() }\n",
+                "std.Vec.fold",
+            ),
+            (
+                "namespace app\npub fn rec<T>(move x: T, n: u64) -> T { if n > 0 { let b = std.bytes.Bytes.from_vec(rec([1u8, 2u8], 0)); let _ = b }; x }\n",
+                "self",
+            ),
+        ]
+        for (src, want_sym) in flip_cases {
+            b2b_put(ws10, "app/infer.blood", src)
+            let bi = workspace_issues(mut disk, ws10, db)
+            if bi != "" { assert "ws10 ($want_sym) baseline issues: $bi" == "" }
+            let rf = run_bytes_to_vec_pass(mut disk, ws10, db, .Commit, ["app"], .Compact)
+            let want_msg = "call to `$want_sym` changed target or type arguments"
+            if !(rf.code == 1 && rf.text.contains("app/infer.blood:") && rf.text.contains(want_msg)) {
+                assert "ws10 ($want_sym) code=${rf.code}: ${rf.text}" == ""
+            }
+            if want_sym == "app.id" && !rf.text.contains("call to `app.Tag.mark` changed target or type arguments") {
+                assert "ws10 (app.id) missing app.Tag.mark: ${rf.text}" == ""
+            }
+            assert std.sys.Fs.read_text("$ws10/app/infer.blood")? == src
+        }
+        b2b_put(ws10, "app/infer.blood", "namespace app\npub fn id<T>(move x: T) -> T { x }\npub fn mk_b() -> std.bytes.Bytes { std.bytes.Bytes.new() }\npub fn keep(move v: Vec<u8>) -> u64 { let a = std.bytes.Bytes.from_vec(id(move v)); let b = id(std.bytes.Bytes.new()); a.len() + b.len() }\n")
+        b2b_put(ws10, "app/hop.blood", "namespace app\npub fn hop() -> u64 { let x = id(mk_b()); x.len() }\n")
+        let r10_ok = run_bytes_to_vec_pass(mut disk, ws10, db, .Commit, ["app"], .Compact)
+        if r10_ok.code != 0 { assert "ws10_ok code=${r10_ok.code}: ${r10_ok.text}" == "" }
+        assert workspace_issues(mut disk, ws10, db) == ""
 
         let ws11 = "${tmp.path}/ws11"
         write_synthetic_bytes_std(ws11)
