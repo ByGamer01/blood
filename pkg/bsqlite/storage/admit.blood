@@ -719,12 +719,8 @@ priv fn proof_walk(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: Adm
 }
 
 priv fn proof_walk_live(
-    mut p: Pager, mut a: Admission, spec: TreeSpec,
+    mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink,
 ) -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    let sink = admit_sink()
-    for i in 0..spec.slots.len() {
-        if spec.slots[i] is .NullAlias { sink.alias = .Some(i) }
-    }
     try {
         .Some(proof_walk_in(mut p, mut a, spec, mut sink, true)?)
     } catch {
