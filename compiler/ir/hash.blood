@@ -196,6 +196,8 @@ priv const UNIT_SOURCE_SOME_CV: [u32; 8] = std.hash.derive_key_cv_short(UNIT_SOU
 priv const UNIT_SOURCE_NONE_DOMAIN: str = "blood.emit.unit-source.none.v1"
 priv const UNIT_SOURCE_NONE_CV: [u32; 8] = std.hash.derive_key_cv_short(UNIT_SOURCE_NONE_DOMAIN)
 
+/// Domain tag for source-derived `quote { ... }` site markers (`blood.check.r#quote`).
+pub const QUOTE_SITE_DOMAIN: str = "blood.check.quote-site.v1"
 /// Reusable domain-separated BLAKE3 hasher for indexed wire chunks. Kept non-`Copy` because
 /// `std.hash.Blake3` holds the full chaining-value stack (~1.9 KiB).
 pub struct ChunkHasher {
