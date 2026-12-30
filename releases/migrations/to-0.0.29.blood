@@ -63,6 +63,13 @@
 //   The renamed `arrow.NullBuffer.from_buffer` and `arrow.NullView.from_slice`
 //   also target 4-argument `from_parts` (defaulted `null_count: Option<u64> =
 //   .None`), so 3-argument function-value references need adapters.
+// - `Ffi.symbols` in `package.blood` is now optional (matching `Package.caps`).
+//   Omitting `symbols` (for example `ffi: Ffi {}`) now derives FFI symbols from
+//   a local package's own source, and locks observed symbols for external
+//   dependencies in `package.lock` (`ffi_symbols`, exact match, fail closed
+//   when missing). Write `symbols: []` to forbid own `extern service`,
+//   `@export`, `@c_fn`, and `@indirect` symbols while keeping `std.os.Libc` or
+//   `std.Unsafe`.
 
 Migration {
     schema_version: 1
