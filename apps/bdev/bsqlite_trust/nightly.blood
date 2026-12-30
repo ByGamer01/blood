@@ -202,23 +202,14 @@ priv fn nightly_run_to_log(
     // Open (and truncate when requested) before spawning so log I/O failures propagate
     // instead of being recorded as a child launch failure.
     nightly_write_log(log_path, "", mode)?
-    let cmd: std.sys.Command = bsqlite_trust_make_command(program, args, "", env, 0u64)
     let stream = std.sys.Stream.File { path: log_path.clone(), append: true }
-    let spawn_options = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: stream.clone(),
-        stderr: stream,
-        own_group: true,
-        reset_sigpipe: true,
-    }
-    let child = std.sys.spawn_io(cmd, spawn_options) catch {
-        std.sys.IoError { kind, path } => {
+    match bsqlite_trust_try_run_child(program, args, "", env, b"", stream, stream, 0u64, label, watch)? {
+        .Ok(status) => exit_code_of(status),
+        .Err(std.sys.IoError { kind, path }) => {
             nightly_write_log(log_path, "nightly: failed to launch $label ($path): $kind\n", .Append)?
-            return if kind is .NotFound { 127u8 } else { 126u8 }
+            if kind is .NotFound { 127u8 } else { 126u8 }
         },
     }
-    let status = bsqlite_trust_wait_child(move child, 0u64, label, watch)?
-    exit_code_of(status)
 }
 
 priv fn nightly_env_with(base: [str], keys: [str], vals: [str]) -> Vec<str> {
@@ -559,19 +550,35 @@ priv fn nightly_gate_test_abi(context: NightlyContext, mut state: NightlyState, 
         nightly_record_gate(context, mut state, "test_abi", .Fail, 2u8, 0u64, .Required, nightly_reason_object("test_abi_c_missing"))?
         return
     }
-    let probe = bsqlite_trust_run_child(
+    let probe = bsqlite_trust_try_run_child(
         context.cc_bin, ["-E", "-x", "c", "-"], "", context.base_env.view_of(),
         b"#include <sqlite3.h>\n", .Null, .Null, 0u64, "sqlite3.h probe", watch,
     )?
-    if !is_exit_zero(probe) {
-        nightly_record_skip(context, mut state, "test_abi", .Required, "sqlite3_h_not_found")?
-        return
+    match probe {
+        .Ok(status) if is_exit_zero(status) => (),
+        .Ok(_) => {
+            nightly_record_skip(context, mut state, "test_abi", .Required, "sqlite3_h_not_found")?
+            return
+        },
+        .Err(std.sys.IoError { kind, path }) => {
+            nightly_record_skip(context, mut state, "test_abi", .Required, "sqlite3_h_not_found")?
+            nightly_write_log(log, "nightly: failed to launch sqlite3.h probe ($path): $kind\n", .Append)?
+            return
+        },
     }
     let t0: u64 = std.sys.Clock.now()
     let abi_lib_dir: str = match context.config.bin_dir { .Some(dir) => "$dir/lib", .None => "${context.scratch}/abi-lib" }
     bsqlite_trust_ensure_real_dir(abi_lib_dir)?
     let link_path: str = "$abi_lib_dir/${context.paths.default_lib_name}"
-    if context.paths.lib_path != link_path {
+    let same_lib: bool = context.paths.lib_path == link_path
+        || match (bench_stat(context.paths.lib_path), bench_stat(link_path)) {
+            (.Some(src_st), .Some(dst_st)) => match (src_st.file_id(), dst_st.file_id()) {
+                (.Some(a), .Some(b)) => a == b,
+                _ => false,
+            },
+            _ => false,
+        }
+    if !same_lib {
         bsqlite_trust_remove_if_present(link_path)?
         std.sys.Fs.symlink(context.paths.lib_path, link_path) catch {
             std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot link $link_path: $kind" },

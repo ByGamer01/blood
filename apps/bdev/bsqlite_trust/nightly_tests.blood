@@ -487,3 +487,87 @@ test "bsqlite-trust nightly stubbed end-to-end skip-build and scratch cleanup" {
         assert !std.sys.Fs.exists(ro_path)?
     }
 }
+
+test "bsqlite-trust nightly build mode handles unlaunchable CC and aliased --lib" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-nightly-abi")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let repo: str = std.path.join(base, "repo")
+        let bin_dir: str = std.path.join(base, "bins")
+        let lib_dir: str = std.path.join(bin_dir, "lib")
+        let tmp_root: str = std.path.join(base, "tmp")
+        nightly_test_make_repo(repo)?
+        std.sys.Fs.make_dir_all(lib_dir)?
+        std.sys.Fs.make_dir_all(tmp_root)?
+        std.sys.write_text(std.path.join(repo, "pkg/bsqlite/compat/test_abi.c"), "int main(void){return 0;}\n")?
+        std.sys.write_text(std.path.join(repo, "tools/bsqlite-trust/build_diff.sh"), "#!/bin/sh\nexit 1\n")?
+        std.sys.write_text(std.path.join(repo, "tools/bsqlite-trust/oracle/acid.sh"), "#!/bin/sh\nexit 0\n")?
+        std.sys.write_text(std.path.join(repo, "tools/bsqlite-trust/run_dst.sh"), "#!/bin/sh\nexit 0\n")?
+
+        let lib_name: str = if std.os.target() is .MacOs { "libsqlite3.0.dylib" } else { "libsqlite3.so.0" }
+        let lib_file: str = std.path.join(lib_dir, lib_name)
+        std.sys.write_text(lib_file, "keep-these-lib-bytes")?
+
+        let fake_blood: str = std.path.join(base, "fake-blood")
+        bsqlite_trust_test_write_mode(fake_blood, "#!/bin/sh\nexit 0\n", 0o755u32)?
+        let bad_cc: str = std.path.join(base, "bad-cc")
+        bsqlite_trust_test_write_mode(bad_cc, "#!/nonexistent/bsqlite-trust-cc\n", 0o755u32)?
+
+        // 1. Missing-interpreter CC records test_abi as skipped and still writes summary.json.
+        let out_bad_cc: str = std.path.join(base, "out-bad-cc")
+        let env_bad = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", tmp_root.clone()),
+            ("CC", bad_cc),
+        ])?
+        provide { std.sys.Env.Fixed(move env_bad) } {
+            let rc: u8 = bsqlite_trust_dispatch([
+                "nightly", "--repo", repo.clone(), "--out", out_bad_cc.clone(),
+                "--blood", fake_blood.clone(), "--lib", lib_file.clone(),
+                "--bin-dir", bin_dir.clone(), "--profile", "pr", "--jobs", "1",
+            ])
+            assert rc == 1u8
+        }
+        let doc_bad = std.json.Value.parse(std.sys.Fs.read_text("$out_bad_cc/summary.json")?)?
+        let g_diff = nightly_test_find_gate(doc_bad, "build_diff") ?? std.json.Value.Null
+        assert jstr_is(jget(g_diff, "status"), "fail")
+        let g_abi = nightly_test_find_gate(doc_bad, "test_abi") ?? std.json.Value.Null
+        assert jstr_is(jget(g_abi, "status"), "skipped")
+        assert jstr_is(jget(jget(g_abi, "metrics"), "reason"), "sqlite3_h_not_found")
+        assert std.sys.Fs.read_text("$out_bad_cc/logs/test_abi.log")?.contains("failed to launch sqlite3.h probe")
+
+        // 2. Aliased --lib spelling (./ segment and trailing slash on --bin-dir) keeps the real file intact.
+        let ok_cc: str = std.path.join(base, "ok-cc")
+        let cc_script: str = "#!/bin/sh\n"
+        cc_script.push("out=''\nprev=''\nfor a in \"$$@\"; do\n")
+        cc_script.push("  if [ \"$$a\" = '-E' ]; then cat >/dev/null; exit 0; fi\n")
+        cc_script.push("  if [ \"$$prev\" = '-o' ]; then out=$$a; fi\n")
+        cc_script.push("  prev=$$a\ndone\n")
+        cc_script.push("printf '#!/bin/sh\\necho \"PASS abi (7 checks)\"\\n' > \"$$out\"\n")
+        cc_script.push("chmod 0755 \"$$out\"\n")
+        bsqlite_trust_test_write_mode(ok_cc, cc_script, 0o755u32)?
+
+        let out_alias: str = std.path.join(base, "out-alias")
+        let aliased_lib: str = "$base/./bins/lib/$lib_name"
+        let env_ok = std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", tmp_root.clone()),
+            ("CC", ok_cc),
+        ])?
+        provide { std.sys.Env.Fixed(move env_ok) } {
+            let _ = bsqlite_trust_dispatch([
+                "nightly", "--repo", repo, "--out", out_alias.clone(),
+                "--blood", fake_blood, "--lib", aliased_lib,
+                "--bin-dir", "$bin_dir/", "--profile", "pr", "--jobs", "1",
+            ])
+        }
+        let doc_alias = std.json.Value.parse(std.sys.Fs.read_text("$out_alias/summary.json")?)?
+        let g_abi_ok = nightly_test_find_gate(doc_alias, "test_abi") ?? std.json.Value.Null
+        assert jstr_is(jget(g_abi_ok, "status"), "pass")
+        let st = lstat_optional(lib_file)?
+        assert st is .Some(s) && s.kind == std.sys.FileKind.File
+        assert std.sys.Fs.read_text(lib_file)? == "keep-these-lib-bytes"
+    }
+}
