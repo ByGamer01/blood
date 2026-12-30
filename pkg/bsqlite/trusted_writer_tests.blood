@@ -977,16 +977,6 @@ priv fn write_single_row_table_leaf(mut img: Vec<u8>, pg: u32, page_sz: u64, row
     img[off + cell_off + 3] = 8u8
 }
 
-priv fn read_table_root(path: str, name: str) -> u32 needs { std.sys.Fs } fails { Error } {
-    let p = Pager.open(path)?
-    defer Pager.close(move p)
-    let s = load_schema(mut p)?
-    for t in s.tables {
-        if name_eq(t.name, name) { return t.root }
-    }
-    fail Error.NotFound
-}
-
 priv fn append_zero_page(mut img: Vec<u8>, page_sz: u64) -> u32 {
     for _ in 0..page_sz { img.push(0u8) }
     let pages = (img.len() / page_sz).to_u32()
@@ -1151,7 +1141,7 @@ test "trusted writer: rejects duplicate roots, bad freelist headers, and aliased
             let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, pad BLOB);")?
             let _ = db.exec("INSERT INTO t VALUES(10, zeroblob(180)), (20, zeroblob(180)), (30, zeroblob(180)), (40, zeroblob(180));")?
         }
-        let sroot = read_table_root("/tw_split.db", "t")?
+        let sroot = jp_table_root("/tw_split.db", "t")?
         let simg = std.sys.Fs.read("/tw_split.db")?
         let sroff = (sroot.to_u64() - 1) * 512
         assert simg[sroff] == 0x05u8
@@ -1342,7 +1332,7 @@ test "trusted writer: PRAGMA integrity_check checks freelist, orphan pages, NOT 
 
         // Corrupt freelist: trunk overlaps live table root page 2.
         let base = std.sys.Fs.read("/tw_ic.db")?
-        let t_root = read_table_root("/tw_ic.db", "t")?
+        let t_root = jp_table_root("/tw_ic.db", "t")?
         let bad_fl = base.clone()
         bad_fl.put_u32_be(32, t_root)
         bad_fl.put_u32_be(36, 1u32)
@@ -1374,7 +1364,7 @@ test "trusted writer: PRAGMA integrity_check checks freelist, orphan pages, NOT 
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size=512; CREATE TABLE nn(id INTEGER PRIMARY KEY, x INT NOT NULL); INSERT INTO nn VALUES(1, 0);")?
         }
-        let nn_root = read_table_root("/tw_ic_nn.db", "nn")?
+        let nn_root = jp_table_root("/tw_ic_nn.db", "nn")?
         let nn_img = std.sys.Fs.read("/tw_ic_nn.db")?
         let nn_off = (nn_root.to_u64() - 1) * 512
         let nn_cell = nn_off + be16(nn_img.view_of(), nn_off + 8)?.to_u64()
@@ -1392,7 +1382,7 @@ test "trusted writer: PRAGMA integrity_check checks freelist, orphan pages, NOT 
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size=512; CREATE TABLE st(id INTEGER PRIMARY KEY, x INT) STRICT; INSERT INTO st VALUES(1, 97);")?
         }
-        let st_root = read_table_root("/tw_ic_st.db", "st")?
+        let st_root = jp_table_root("/tw_ic_st.db", "st")?
         let st_img = std.sys.Fs.read("/tw_ic_st.db")?
         let st_off = (st_root.to_u64() - 1) * 512
         let st_cell = st_off + be16(st_img.view_of(), st_off + 8)?.to_u64()
@@ -1403,5 +1393,69 @@ test "trusted writer: PRAGMA integrity_check checks freelist, orphan pages, NOT 
         let (st_w, st_r) = integrity_report_both("/tw_ic_st.db")?
         assert st_w == "corruption in table st\n"
         assert st_r == "corruption in table st\n"
+
+        // Healthy STRICT short record whose ALTER default needs affinity conversion stays ok.
+        {
+            let db = Database.open_writer("/tw_ic_alt.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE s(k INT) STRICT; INSERT INTO s VALUES(1);")?
+            let _ = db.exec("ALTER TABLE s ADD COLUMN a INT DEFAULT (-(-(-0.0)));")?
+        }
+        let (alt_w, alt_r) = integrity_report_both("/tw_ic_alt.db")?
+        assert alt_w == "ok\n"
+        assert alt_r == "ok\n"
+
+        // Reader STRICT fallback still catches a malformed value when an unknown
+        // column collation makes full DDL parsing decline the table.
+        {
+            let db = Database.open_writer("/tw_ic_sc.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE sc(id INTEGER PRIMARY KEY, x INT, label TEXT COLLATE BINARY) STRICT; INSERT INTO sc VALUES(1, 97, 'hi');")?
+        }
+        let sc_root = jp_table_root("/tw_ic_sc.db", "sc")?
+        let sc_img = std.sys.Fs.read("/tw_ic_sc.db")?
+        let patched_coll = false
+        for i in 100u64..506u64 {
+            if sc_img[i] == 'B' && sc_img[i + 1] == 'I' && sc_img[i + 2] == 'N' &&
+                sc_img[i + 3] == 'A' && sc_img[i + 4] == 'R' && sc_img[i + 5] == 'Y' {
+                let rep = b"custom"
+                for k in 0u64..6u64 { sc_img[i + k] = rep[k] }
+                patched_coll = true
+                break
+            }
+        }
+        assert patched_coll
+        let sc_off = (sc_root.to_u64() - 1) * 512
+        let sc_cell = sc_off + be16(sc_img.view_of(), sc_off + 8)?.to_u64()
+        // cell: [payload_len=7, rowid=1, hdr_len=4, st_id=0, st_x=1, st_label=17, 97, 'h', 'i']
+        assert sc_img[sc_cell + 4] == 1u8
+        sc_img[sc_cell + 4] = 15u8
+        std.sys.Fs.write("/tw_ic_sc.db", sc_img)?
+        {
+            let r = Database.open("/tw_ic_sc.db")?
+            defer Database.close(move r)
+            assert tw_query_tsv(mut r, "PRAGMA integrity_check")?.0 == "corruption in table sc\n"
+        }
+
+        // VIRTUAL generated NOT NULL column catches a NULL input on both reader and trusted writer.
+        {
+            let db = Database.open_writer("/tw_ic_vg.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE vg(x INT, y INT AS (x) VIRTUAL NOT NULL); INSERT INTO vg(x) VALUES(0);")?
+        }
+        let (vg_ok_w, vg_ok_r) = integrity_report_both("/tw_ic_vg.db")?
+        assert vg_ok_w == "ok\n"
+        assert vg_ok_r == "ok\n"
+        let vg_root = jp_table_root("/tw_ic_vg.db", "vg")?
+        let vg_img = std.sys.Fs.read("/tw_ic_vg.db")?
+        let vg_off = (vg_root.to_u64() - 1) * 512
+        let vg_cell = vg_off + be16(vg_img.view_of(), vg_off + 8)?.to_u64()
+        // cell: [payload_len=2, rowid=1, hdr_len=2, st_x=8]
+        assert vg_img[vg_cell + 3] == 8u8
+        vg_img[vg_cell + 3] = 0u8
+        std.sys.Fs.write("/tw_ic_vg.db", vg_img)?
+        let (vg_w, vg_r) = integrity_report_both("/tw_ic_vg.db")?
+        assert vg_w == "corruption in table vg\n"
+        assert vg_r == "corruption in table vg\n"
     }
 }
