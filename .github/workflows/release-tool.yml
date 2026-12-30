@@ -35,6 +35,8 @@ on:
       - apps/bsort/**
       - apps/btoml/**
       - apps/bdev/package.blood
+      - apps/bdev/main.blood
+      - apps/bdev/main/**
       - apps/bdev/release/**
       - pkg/binfmt/**
       - pkg/tar/**

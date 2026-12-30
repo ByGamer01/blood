@@ -6,6 +6,7 @@ on:
     paths:
       - "apps/bdev/bench/**"
       - "apps/bdev/main.blood"
+      - "apps/bdev/main/env.blood"
       - "apps/bdev/package.blood"
       - "pkg/binfmt/package.blood"
       - "pkg/tar/**"
@@ -20,6 +21,7 @@ on:
     paths:
       - "apps/bdev/bench/**"
       - "apps/bdev/main.blood"
+      - "apps/bdev/main/env.blood"
       - "apps/bdev/package.blood"
       - "pkg/binfmt/package.blood"
       - "pkg/tar/**"

@@ -147,14 +147,11 @@ jobs:
           rc=0
           LC_ALL=C grep -aizvE -e '(\.md$|^docs/|^skills/)' -- "$CHANGED" > "$CODE" 2>/dev/null || rc=$?
           [ "$rc" -le 1 ] || fail_closed "Doc filter failed with exit $rc"
-          # On Windows, bdev ci clean-room defaults to ["toml", "csv", "ui"] without
-          # --check-all-pkgs (apps/bdev/ci/clean_room.blood). Scope modified/deleted non-test pkg/
-          # edits to their transitive deps (abi, color, csv, gpu, motion, toml, ui) plus bdev and
-          # bootstrap-members.txt pkg/ deps (binfmt, core, diff, tar, verify). Skip modified or
-          # deleted pkg/ test-only .blood files (conservative subset of is_test_file_path in
-          # compiler/drive_core/workspace/manifest.blood; omits non-suffixed files under tests/),
-          # and still trigger on any added, renamed, or type-changed path under pkg/ because
-          # windows-clean-room copies all of pkg/ on Windows (e.g. reserved device names, symlinks).
+          # Skip only modified or deleted pkg/ test-only .blood files (conservative subset of
+          # is_test_file_path in compiler/drive_core/workspace/manifest.blood; omits non-suffixed
+          # files under tests/). Keep the broad pkg/ trigger (no duplicated dep allowlist) and keep
+          # added, renamed, or type-changed pkg/ test paths because windows-clean-room checks out
+          # the full repo and copies all of pkg/ on Windows (e.g. reserved device names, symlinks).
           PKG_TEST_RE='^pkg/(.*/)?([^/]*_(tests|test|spec)|tests)\.blood$'
           CR_CODE="$TMP_DIR/cr-code.z"
           NEW_OR_TYPE="$TMP_DIR/new-or-type.z"
@@ -176,8 +173,8 @@ jobs:
           if match_z "$CHANGED" '^(tools/install/[^/]*\.ps1$|std/sys/pal/win/|std/sys/win_|compiler/ir/version\.blood$|\.github/release/lib\.sh$|\.github/release/seed(-windows\.ps1|\.json)$|\.github/release/seed\.sh$|\.github/workflows/windows\.yml$|tools/stage-compiler-share\.sh$)'; then
             OUT_PR=true
           fi
-          if match_z "$CR_CODE" '^(pkg/(abi|binfmt|color|core|csv|diff|gpu|motion|tar|toml|ui|verify)/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/windows\.yml$)' \
-            || match_z "$NEW_OR_TYPE" '^pkg/'; then
+          if match_z "$CR_CODE" '^(pkg/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/windows\.yml$)' \
+            || match_z "$NEW_OR_TYPE" "$PKG_TEST_RE"; then
             OUT_CR=true
           fi
           {
@@ -387,12 +384,12 @@ jobs:
           # B0 stamps its own compiled-in BLOOD_VERSION_QUAD (win_res.blood) into B1's PE
           # VS_VERSION_INFO resource, so compare B1 against the pinned B0 seed version (which
           # trails BLOOD_VERSION between a version bump and the follow-up seed.json bump).
-          if ([string]::IsNullOrWhiteSpace($env:BLOOD_SEED_TAG) -or $env:BLOOD_SEED_TAG -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
-            throw "Missing or invalid BLOOD_SEED_TAG: '$($env:BLOOD_SEED_TAG)'."
+          if ([string]::IsNullOrWhiteSpace($env:BLOOD_SEED_VERSION)) {
+            throw "Missing BLOOD_SEED_VERSION from seed-windows.ps1 -Mode resolve."
           }
           $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($b1Blood)
           Write-Host "FileVersionInfo: ProductName='$($fvi.ProductName)' FileVersion='$($fvi.FileVersion)' ProductVersion='$($fvi.ProductVersion)'"
-          $wantPeVer = "$($env:BLOOD_SEED_TAG.Substring(1)).0"
+          $wantPeVer = "$($env:BLOOD_SEED_VERSION).0"
           if ($fvi.ProductName -ne "Blood" -or $fvi.FileVersion -ne $wantPeVer -or $fvi.ProductVersion -ne $wantPeVer) {
             throw "B1 blood.exe PE FileVersionInfo mismatch: expected ProductName='Blood' FileVersion/ProductVersion='$wantPeVer', got ProductName='$($fvi.ProductName)' FileVersion='$($fvi.FileVersion)' ProductVersion='$($fvi.ProductVersion)'."
           }
