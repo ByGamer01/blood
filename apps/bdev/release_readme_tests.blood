@@ -696,7 +696,11 @@ priv fn run_release_readme_words(args: [str]) -> (u8, str, str) needs { std.sys.
 priv fn assert_release_readme_refused(args: [str], label: str) needs { std.sys.Fs, std.test.Asserts } {
     let (code, out, err): (u8, str, str) = run_release_readme_words(args)
     std.test.assert_msg(
-        code == 2u8 && out.is_empty() && err.starts_with("blood-dev release-readme: "),
+        code == 2u8
+            && out.is_empty()
+            && err.starts_with("blood-dev release-readme: ")
+            && !err.contains("blood-dev release-readme: blood-dev release-readme:")
+            && !err.contains("\\n"),
         "release-readme (${label}): rc=${code}, out='${out}', err='${err}'",
     )
 }
@@ -706,12 +710,39 @@ test "blood-dev release-readme validates inputs, CRLF TSV, fallbacks, and tools.
         let flavor: std.path.PathFlavor = std.path.host_flavor()
         std.sys.Fs.make_dir_all("/empty")?
 
-        // Derived help exits 0 on stdout.
+        // Derived help exits 0 on stdout, including through exec_words and after --channel.
         for flag in ["-h", "--help"] {
             let (code, out, err): (u8, str, str) = run_release_readme_words([flag.clone()])
             std.test.assert_msg(code == 0u8 && err.is_empty(), "help (${flag}): rc=${code} err='${err}'")
             assert out.contains("blood-dev release-readme") && out.contains("--channel") && out.contains("--root")
         }
+        let (ch_help_code, ch_help_out, ch_help_err): (u8, str, str) =
+            run_release_readme_words(["--channel", "dev", "--help"])
+        assert ch_help_code == 0u8 && ch_help_err.is_empty() && ch_help_out.contains("blood-dev release-readme")
+        provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+            assert exec_words(["release-readme", "--help"]) == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err.is_empty() && out.contains("blood-dev release-readme") && out.contains("--channel")
+        }
+
+        // Option scanning stops at the first positional (<PLATFORM>), keeping later flags literal.
+        let (note_code, note_out, note_err): (u8, str, str) = run_release_readme_words([
+            "--root", "/empty", "linux", "bgrep", "1.0.0", "bgrep.tar.gz", "--help",
+        ])
+        std.test.assert_msg(note_code == 0u8 && note_err.is_empty(), "literal --help note failed: ${note_err}")
+        assert has_exact_line(note_out, "--help")
+        let (dev_note_code, dev_note_out, dev_note_err): (u8, str, str) = run_release_readme_words([
+            "--root", "/empty", "--channel", "dev", "linux", "bgrep", "1.0.0", "bgrep.tar.gz", "--help",
+        ])
+        std.test.assert_msg(dev_note_code == 0u8 && dev_note_err.is_empty(), "dev --help note failed: ${dev_note_err}")
+        assert has_exact_line(dev_note_out, "--help")
+        assert has_exact_line(dev_note_out, "https://anoma.ly/release/bgrep/cli/dev.json:")
+        let (ver_code, ver_out, ver_err): (u8, str, str) = run_release_readme_words([
+            "--root", "/empty", "macos", "bgrep", "-h", "bgrep.tar.gz",
+        ])
+        std.test.assert_msg(ver_code == 0u8 && ver_err.is_empty(), "literal -h version failed: ${ver_err}")
+        assert has_exact_line(ver_out, "Version -h.")
 
         // Missing optional TSV and tools.json (and no workspace.blood) uses clean fallbacks.
         let (fb_code, fb_out, fb_err): (u8, str, str) = run_release_readme_words([
@@ -784,6 +815,14 @@ test "blood-dev release-readme validates inputs, CRLF TSV, fallbacks, and tools.
         assert_release_readme_refused(["--root", "/empty", "linux", "bgrep", "1.0.0", "x.tar.gz"], "linux missing note")
         assert_release_readme_refused(["--root", "/empty", "macos", "bgrep", "1.0.0", "x.tar.gz", "note"], "macos extra note")
         assert_release_readme_refused(["--root", "/empty", "macos", "Bgrep", "1.0.0", "x.tar.gz"], "tool uppercase")
+        assert_release_readme_refused(["--unknown", "linux", "bgrep", "1.0.0", "x.tar.gz", "note"], "unknown option")
+        let (dash_code, dash_out, dash_err): (u8, str, str) = run_release_readme_words([
+            "--root", "/empty", "macos", "-bgrep", "1.0.0", "bgrep.tar.gz",
+        ])
+        std.test.assert_msg(
+            dash_code == 2u8 && dash_out.is_empty() && dash_err.contains("must not begin or end with a dash"),
+            "tool leading dash without --: rc=${dash_code}, err='${dash_err}'",
+        )
         assert_release_readme_refused(["--root", "/empty", "--", "macos", "-bgrep", "1.0.0", "x.tar.gz"], "tool leading dash")
         assert_release_readme_refused(["--root", "/empty", "macos", "bgrep-", "1.0.0", "x.tar.gz"], "tool trailing dash")
         assert_release_readme_refused(["--root", "/empty", "macos", "", "1.0.0", "x.tar.gz"], "tool empty")
@@ -807,6 +846,9 @@ test "blood-dev release-readme matches tools/release-readme.sh byte for byte" {
             ["macos", "bpm", "1.0.0", "bpm-1.0.0-macos-arm64.tar.gz"],
             ["macos", "blood-tools", "1.0.0", "blood-tools-1.0.0-macos-arm64.tar.gz"],
             ["linux", "not-a-real-tool", "0.1.0", "not-a-real-tool-0.1.0-linux-x64.tar.gz", LINUX_PLATFORM_NOTE],
+            ["linux", "bgrep", "1.0.0", "bgrep.tar.gz", "--help"],
+            ["--channel", "dev", "linux", "bgrep", "1.0.0", "bgrep.tar.gz", "--help"],
+            ["macos", "bgrep", "-h", "bgrep.tar.gz"],
         ]
         for args in cases {
             let sh_run: CiRun = run_readme_script(script, args.view_of())

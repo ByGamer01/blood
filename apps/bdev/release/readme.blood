@@ -2,8 +2,10 @@
 ///
 /// Reads the optional one-line `about` column from `<root>/tools/win-release-targets.tsv` and the
 /// optional `homepage` field from `<root>/.github/release/tools.json`, falling back to a generic
-/// description and `https://blood-lang.org/<tool>` when absent. Matches `tools/release-readme.sh`
-/// byte for byte.
+/// description and `https://blood-lang.org/<tool>` when absent. Rendered output matches
+/// `tools/release-readme.sh` byte for byte for supported UTF-8 inputs; `std.json.Doc` decodes
+/// standard JSON escapes such as `\uXXXX` and duplicate keys are rejected, whereas the shell
+/// scanner leaves other escapes literal (rejecting them in URLs) and ignores duplicate keys.
 namespace bdev
 
 priv const RELEASE_README_PROG: str = "blood-dev release-readme"
@@ -31,7 +33,7 @@ priv struct ReleaseReadmeCli {
     priv root: str,
     @cli.Command(default: "stable", value_name: "CHANNEL", help: "Anomaly Releases channel: dev or stable")
     priv channel: ReleaseReadmeChannel,
-    @cli.Command(positional: true, value_name: "PLATFORM", help: "Target platform: linux or macos")
+    @cli.Command(positional: true, trailing_var_arg: true, value_name: "PLATFORM", help: "Target platform: linux or macos")
     priv platform: ReleaseReadmePlatform,
     @cli.Command(positional: true, value_name: "TOOL", help: "Tool name ([a-z0-9-]+, no leading or trailing dash)")
     priv tool: str,
@@ -211,15 +213,22 @@ priv fn release_readme_render(req: ReleaseReadmeCli, about: str, homepage: str) 
 
 /// Entrypoint for `blood-dev release-readme` called from [[exec_words]].
 priv fn release_readme_words(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let spec: cli.Spec = cli.with_error_style(
+        cli.describe<ReleaseReadmeCli>(RELEASE_README_PROG),
+        cli.ErrorStyle.Compact { prefix: RELEASE_README_PROG },
+    )
     let parsed: ReleaseReadmeCli = try {
-        cli.parse_spec<ReleaseReadmeCli>(cli.describe<ReleaseReadmeCli>(RELEASE_README_PROG), args)?
+        cli.parse_spec<ReleaseReadmeCli>(spec, args)?
     } catch {
         u => return match u.kind {
             .Help { .. } | .Version | .Completion { .. } => {
                 let text: str = if u.message.ends_with("\n") { u.message } else { "${u.message}\n" }
                 write_stdout_or_err(text, 0u8)
             },
-            .Error { .. } => release_readme_fail(u.message.trim_end()),
+            .Error { .. } => {
+                std.sys.Stdio.eprintln(bdev_escape_diag(u.message.trim_end()))
+                2u8
+            },
         },
     }
     match parsed.platform {
