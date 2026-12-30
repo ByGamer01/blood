@@ -158,6 +158,11 @@ Migration {
         .Note { symbol: "otel.http.LogSink.Config.from_env", message: "now takes no arguments (drops default_service) and loads resource via otel.resource_from_env() from OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, defaulting service.name to \"unknown_service\"; call cfg.resource = cfg.resource.merge(otel.Resource.with_service_name(\"app\")) to override in code", origin: .Blood }
         .Note { symbol: "parquet.ColStatsResult", message: "replaces has_int/min_int/max_int, has_uint/min_uint/max_uint, has_bytes/min_bytes/max_bytes, and has_float/min_float/max_float with defaulted inclusive (min, max) Option fields: int_bounds, uint_bounds, bytes_bounds, and float_bounds", origin: .Blood }
         .Note { symbol: "parquet.FilterSumResult", message: "replaces parallel sums: Vec<I128> and has_val: Vec<bool> with sums: Vec<Option<I128>> (.None when no non-null row matched)", origin: .Blood }
+        .Note { symbol: "tree_sitter.query_cursor_exec", message: "root_id changed from u32 to Option<u32> = .None (.None selects the tree root); wrap explicit node ids in .Some(id)", origin: .Blood }
+        .Note { symbol: "tree_sitter.query_new", message: "parameter changed from src: str to src: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
+        .Note { symbol: "tree_sitter.query_new_with_key", message: "parameter changed from src: str to src: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
+        .Note { symbol: "tree_sitter.write_sexp", message: "adds trailing root: Option<u32> = .None (.None selects the tree root); existing 3-arg calls keep compiling, update function-value references", origin: .Blood }
+        .Note { symbol: "tree_sitter.write_sexp_root", message: "removed; call tree_sitter.write_sexp(tree, lang, mut out, .Some(root))", origin: .Blood }
         .Note { symbol: "trie.IpNet.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv4Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv6Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
@@ -256,6 +261,9 @@ Migration {
         .Rename { from: "msgpack.decode_doc_with", to: "msgpack.Doc.decode", origin: .Blood }
         .Rename { from: "msgpack.decode_value_with", to: "msgpack.decode_value", origin: .Blood }
         .Rename { from: "msgpack.validate_with", to: "msgpack.validate", origin: .Blood }
+        .Rename { from: "tree_sitter.query_cursor_exec_root", to: "tree_sitter.query_cursor_exec", origin: .Blood }
+        .Rename { from: "tree_sitter.query_new_bytes", to: "tree_sitter.query_new", origin: .Blood }
+        .Rename { from: "tree_sitter.query_new_bytes_with_key", to: "tree_sitter.query_new_with_key", origin: .Blood }
         .Rename { from: "trie.IpNet.parse_bytes", to: "trie.IpNet.parse", origin: .Blood }
         .Rename { from: "trie.Ipv4Net.parse_bytes", to: "trie.Ipv4Net.parse", origin: .Blood }
         .Rename { from: "trie.Ipv6Net.parse_bytes", to: "trie.Ipv6Net.parse", origin: .Blood }
