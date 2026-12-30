@@ -541,7 +541,9 @@ priv fn git_archive_timestamp(sec: i64, nsec: u32) -> Result<std.time.Timestamp,
 /// duplicate/case-alias collisions, and trailing EOF padding) in 64 KiB chunks. Opens `tar_path`
 /// without following symlinks, rejects links, enforces `limits`, and drains to physical EOF.
 /// In `.Preserve` mode, keeps `0o777` mode bits and `mtime` (applying directories in reverse
-/// archive order) and rejects directories lacking owner read/search (`0o500`).
+/// archive order), rejects directories lacking owner read/search (`0o500`), and caps directory
+/// depth below `TLS_BOGO_CHMOD_MAX_DEPTH` so callers restoring owner-write via
+/// `tls_bogo_make_writable_rec(dst_root, 0)` reach every preserved directory.
 priv fn unpack_git_archive_tar(
     tar_path: str,
     dst_root: str,
@@ -630,12 +632,24 @@ priv fn unpack_git_archive_tar(
                     },
                     .Directory => {
                         if filter is .AllRegular {
-                            if mode is .Preserve && (header.mode & 0o500u32) != 0o500u32 {
-                                return .Err("archive directory '${header.path}' lacks owner read/search permission")
-                            }
-                            let is_root: bool = header.path.is_empty() || header.path == "."
-                            let dir: str = if is_root { dst_root.clone() } else { std.path.join(dst_root, header.path) }
-                            let dir_ts: Option<std.time.Timestamp> = if mode is .Preserve && !is_root {
+                            let dir_ts: Option<std.time.Timestamp> = if mode is .Preserve {
+                                if (header.mode & 0o500u32) != 0o500u32 {
+                                    return .Err("archive directory '${header.path}' lacks owner read/search permission")
+                                }
+                                let depth: u64 = 0u64
+                                let in_seg: bool = false
+                                for i in 0u64..header.path.len() {
+                                    if header.path.byte(i) == '/' {
+                                        in_seg = false
+                                    } else if !in_seg {
+                                        in_seg = true
+                                        depth += 1u64
+                                    }
+                                }
+                                if depth >= TLS_BOGO_CHMOD_MAX_DEPTH {
+                                    let max_depth: u64 = TLS_BOGO_CHMOD_MAX_DEPTH - 1u64
+                                    return .Err("archive directory '${header.path}' exceeds maximum preserved depth (${max_depth})")
+                                }
                                 match git_archive_timestamp(header.mtime, header.mtime_nsec) {
                                     .Ok(ts) => .Some(ts),
                                     .Err(why) => return .Err(why),
@@ -643,6 +657,7 @@ priv fn unpack_git_archive_tar(
                             } else {
                                 .None
                             }
+                            let dir: str = std.path.join(dst_root, header.path)
                             let mk: Result<(), std.sys.IoError> = match mode {
                                 .Default => try std.sys.Fs.make_dir_all(dir),
                                 .Private | .Preserve => try tls_bogo_mkdir_p_private(dir),

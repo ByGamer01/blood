@@ -511,6 +511,8 @@ priv fn release_smoke_archive(
     let (pkg_dir, home, tmp): (str, str, str) = (bench_join(work, "pkg"), bench_join(work, "home"), bench_join(work, "tmp"))
     let tar_path: str = bench_join(work, "archive.tar")
     release_smoke_mkdir(pkg_dir, 2u8, "smoke package directory")?
+    let pkg_clean: str = pkg_dir.clone()
+    defer tls_bogo_make_writable_rec(pkg_clean, 0u64)
     release_smoke_mkdir(home, 2u8, "smoke home directory")?
     release_smoke_mkdir(tmp, 2u8, "smoke tmp directory")?
     release_smoke_extract_tar_gz(move compressed, shown, tar_path, pkg_dir, watch)?

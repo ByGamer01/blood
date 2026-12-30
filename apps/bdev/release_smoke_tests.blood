@@ -108,6 +108,7 @@ priv struct ReleaseSmokeTarOpts {
     priv mtime: i64 = 1_700_000_000i64,
     priv add_symlink: bool = false,
     priv locked_mode: Option<u32> = .None,
+    priv locked_path: str = "locked",
     priv stub_mode: str = "",
 }
 
@@ -142,8 +143,8 @@ priv fn release_smoke_build_tar_gz(opts: ReleaseSmokeTarOpts) -> Vec<u8> fails {
         )?
     }
     if opts.locked_mode is .Some(lm) {
-        w.write_entry(tar.Header { path: "locked", kind: .Directory, mode: lm, mtime: opts.mtime }, [], mut raw)?
-        w.write_entry(tar.Header { path: "locked/data", size: 1u64, mode: 0o644u32, mtime: opts.mtime }, b"x", mut raw)?
+        w.write_entry(tar.Header { path: opts.locked_path.clone(), kind: .Directory, mode: lm, mtime: opts.mtime }, [], mut raw)?
+        w.write_entry(tar.Header { path: "${opts.locked_path}/data", size: 1u64, mode: 0o444u32, mtime: opts.mtime }, b"x", mut raw)?
     }
     if opts.add_symlink {
         w.write_entry(tar.Header.symlink("evil", "blood"), [], mut raw)?
@@ -305,6 +306,8 @@ test "release-smoke archive extraction preserves modes and mtime and runs smoke 
         let with_link: str = bench_join(root, "with-link.tar.gz")
         let lock_000: str = bench_join(root, "lock-000.tar.gz")
         let lock_400: str = bench_join(root, "lock-400.tar.gz")
+        let deep_63: str = bench_join(root, "deep-63.tar.gz")
+        let deep_64: str = bench_join(root, "deep-64.tar.gz")
         let hello_fail: str = bench_join(root, "hello-fail.tar.gz")
         release_smoke_write_tar_gz(good, ReleaseSmokeTarOpts {})?
         release_smoke_write_tar_gz(custom, ReleaseSmokeTarOpts {})?
@@ -314,6 +317,11 @@ test "release-smoke archive extraction preserves modes and mtime and runs smoke 
         release_smoke_write_tar_gz(with_link, ReleaseSmokeTarOpts { add_symlink: true })?
         release_smoke_write_tar_gz(lock_000, ReleaseSmokeTarOpts { locked_mode: .Some(0o000u32) })?
         release_smoke_write_tar_gz(lock_400, ReleaseSmokeTarOpts { locked_mode: .Some(0o400u32) })?
+        let path_63: str = "a"
+        for _ in 1u64..(TLS_BOGO_CHMOD_MAX_DEPTH - 1u64) { path_63.push("/a") }
+        let path_64: str = "${path_63}/a"
+        release_smoke_write_tar_gz(deep_63, ReleaseSmokeTarOpts { locked_mode: .Some(0o555u32), locked_path: path_63 })?
+        release_smoke_write_tar_gz(deep_64, ReleaseSmokeTarOpts { locked_mode: .Some(0o555u32), locked_path: path_64 })?
         release_smoke_write_tar_gz(hello_fail, ReleaseSmokeTarOpts { stub_mode: "hellofail" })?
 
         // Verify .Preserve keeps 0555 dir + 0444 file + 0755 exec modes and fractional PAX mtime.
@@ -384,6 +392,14 @@ test "release-smoke archive extraction preserves modes and mtime and runs smoke 
                 assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("lacks owner read/search permission")
                 assert std.sys.Fs.list(tmp_dir)?.is_empty()
             }
+            std.sys.Stdio.Capture.clear_stderr()
+            assert release_smoke_words([deep_63.clone()]) == 0u8
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").is_empty()
+            assert std.sys.Fs.list(tmp_dir)?.is_empty()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert release_smoke_words([deep_64.clone()]) == 2u8
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("exceeds maximum preserved depth")
+            assert std.sys.Fs.list(tmp_dir)?.is_empty()
 
             std.sys.Stdio.Capture.clear_stdout()
             assert release_smoke_words(["--compile-run", good.clone()]) == 0u8
