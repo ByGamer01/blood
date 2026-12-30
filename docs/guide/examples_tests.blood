@@ -2,6 +2,7 @@
 /// card only states. Change a card and its code here together: `blood-dev kaizen` compares them.
 /// Code that needs `pkg/ui` is in `pkg/ui/app/guide_tests.blood`.
 namespace shop.cart
+pub const MAX_QTY: u64 = 99
 pub struct Line { sku: str, qty: u64 = 1 }
 @derive(Copy, Eq, Show) pub enum Status { Open, Paid { at: u64 } }
 pub fn Line.total(l: Line) -> u64 { l.qty * 3 }
