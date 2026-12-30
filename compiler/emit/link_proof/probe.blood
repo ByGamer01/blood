@@ -283,32 +283,8 @@ priv fn lp_darwin_shim_fid_checked(shim_path: str) -> (bool, Option<std.sys.File
     }
 }
 
-/// Canonicalize an existing Darwin tool `path` while keeping the resolved leaf name of multi-link
-/// files on macOS, where `F_GETPATH` in [[std.os.physical_path]] can return a sibling hardlink
-/// such as `/usr/bin/clang` for `/usr/bin/ld`.
-priv fn canonical_darwin_tool_path(path: str) -> Option<str> needs { std.os.Libc } {
-    let .Some(phys) = (try std.os.physical_path(path)).ok() else { return .None }
-    if !std.os.macos() { return .Some(phys) }
-    let .Some(orig_st) = (try std.os.stat_bytes(path)).ok() else { return .None }
-    let orig_meta = std.sys.stat_meta(orig_st)
-    if !(orig_meta.kind is .File) || std.sys.stat_nlink(orig_st) <= 1 {
-        return .Some(phys)
-    }
-    let .Some(orig_id) = orig_meta.file_id() else { return .None }
-    let .Some(resolved) = np_resolve_canon(path) else { return .None }
-    let .Some(parent) = (try std.path.parent(resolved)).ok() else { return .None }
-    let .Some(leaf) = (try std.path.file_name(resolved)).ok() else { return .None }
-    if parent == "" || leaf == "" { return .None }
-    let .Some(canon_parent) = (try std.os.physical_path(parent)).ok() else { return .None }
-    let canon = std.path.join(canon_parent, leaf)
-    let .Some(canon_st) = (try std.os.lstat(canon)).ok() else { return .None }
-    let canon_meta = std.sys.stat_meta(canon_st)
-    if !(canon_meta.kind is .File) || canon_meta.file_id() != .Some(orig_id) { return .None }
-    .Some(canon)
-}
-
-/// Canonicalize `cand` via [[canonical_darwin_tool_path]] (resolving symlinks and macOS APFS
-/// case-folded parents, keeping hardlink leaves) and return it when it is a concrete tool, not
+/// Canonicalize `cand` once via [[std.os.physical_path]] (resolving symlinks and macOS APFS
+/// case-folded aliases) and return it when it is a concrete Darwin tool rather than
 /// `shim_ld_fid`/`shim_lt_fid` or Xcode's `*/Contents/Developer/usr/bin/ld` `xcrun` forwarding
 /// wrapper (CommandLineTools' `usr/bin/ld` is a standalone linker and stays accepted).
 priv fn lp_resolve_non_shim_darwin_tool(
@@ -316,7 +292,7 @@ priv fn lp_resolve_non_shim_darwin_tool(
     shim_ld_fid: Option<std.sys.FileId>,
     shim_lt_fid: Option<std.sys.FileId>,
 ) -> Option<str> needs { std.os.Libc } {
-    let .Some(canon) = canonical_darwin_tool_path(cand) else { return .None }
+    let .Some(canon) = (try std.os.physical_path(cand)).ok() else { return .None }
     let .Some(cfid) = np_file_id_follow(canon) else { return .None }
     if shim_ld_fid is .Some(lf) && cfid == lf { return .None }
     if shim_lt_fid is .Some(tf) && cfid == tf { return .None }
@@ -477,7 +453,7 @@ priv fn lp_hash_darwin_tools(
                 tool_name, path_env, "", [], .Posix,
             ) is .Some(found) {
                 if !(lp_classify_darwin_candidate(found) is .Exec) { return false }
-                let .Some(canon_path) = canonical_darwin_tool_path(found) else {
+                let .Some(canon_path) = (try std.os.physical_path(found)).ok() else {
                     return false
                 }
                 .Some(canon_path)

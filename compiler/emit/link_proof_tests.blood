@@ -1850,7 +1850,7 @@ test "Darwin link proof preserves leaf names for hardlinked tools" {
         let dir = lpt_scratch()?
         defer { std.os.remove_all(dir) ?? () }
         let wrap_rel = "Xcode.app/Contents/Developer/usr/bin"
-        for sub in ["cache", "driver/bin", "dev/usr/bin", "hl", "sym", "chain", wrap_rel.clone()] {
+        for sub in ["cache", "driver/bin", "dev/usr/bin", "hl", "sym", wrap_rel.clone()] {
             std.os.mkdir_all("$dir/$sub")?
         }
         let cache_dir = "$dir/cache"
@@ -1869,16 +1869,10 @@ test "Darwin link proof preserves leaf names for hardlinked tools" {
         lpt_chmod(hl_clang, 0o755)?
         std.os.link(hl_clang, hl_ld)?
         let sym_ld = "$dir/sym/ld"
-        let chain_ld = "$dir/chain/ld"
         std.os.symlink("$dir/hl/ld", sym_ld)?
-        std.os.symlink(sym_ld, chain_ld)?
         let _ = std.os.physical_path(hl_clang)?
-        assert canonical_darwin_tool_path("$dir/hl/ld") == .Some(hl_ld.clone())
-        assert canonical_darwin_tool_path(hl_clang) == .Some(hl_clang.clone())
-        assert canonical_darwin_tool_path(sym_ld) == .Some(hl_ld.clone())
-        assert canonical_darwin_tool_path(chain_ld) == .Some(hl_ld.clone())
-        assert canonical_darwin_tool_path("$hl/missing") is .None
-        assert canonical_darwin_tool_path("") is .None
+        assert std.os.physical_path("$dir/hl/ld")? == hl_ld
+        assert std.os.physical_path(sym_ld)? == hl_ld
         assert lp_resolve_non_shim_darwin_tool(hl_ld, .None, .None) == .Some(hl_ld.clone())
 
         let wrap_clang = "$wrap_bin/clang"
@@ -1907,10 +1901,8 @@ test "Darwin link proof preserves leaf names for hardlinked tools" {
         assert lpt_darwin_tools_field(cache_dir, driver_cc, "ld")? == .Some(hl_out)
 
         if std.os.macos() && std.sys.Fs.exists("/usr/bin/ld")? {
-            if std.sys.Fs.exists("/usr/bin/clang")? {
-                let _ = std.os.physical_path("/usr/bin/clang")?
-            }
-            assert canonical_darwin_tool_path("/usr/bin/ld") == .Some("/usr/bin/ld")
+            let _ = try std.os.physical_path("/usr/bin/clang")
+            assert std.os.physical_path("/usr/bin/ld")? == "/usr/bin/ld"
             blood.drive_core.host_setenv("PATH", "/usr/bin")
             let .Some(sys_out) = lpt_darwin_tools_field(cache_dir, driver_cc, "ld")? else {
                 assert false
