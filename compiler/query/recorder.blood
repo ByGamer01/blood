@@ -309,10 +309,8 @@ pub trait FrontReads {
     /// this method never performs a store read.
     fn solve_one(
         mut ctx: Self, one: Vec<blood.own.SccMemberInput>,
-    ) -> Vec<blood.own.CheckedBody> fails {
-        blood.own.SccRejected, blood.own.SccGap, blood.Unsupported
-    } {
-        blood.own.solve_scc_sigs(one)?
+    ) -> std.Result<blood.own.CheckedBody, ConductFault> {
+        body_solve_one(one)
     }
 }
 
@@ -1260,9 +1258,7 @@ impl FrontReads for WaveRecorder {
 
     fn solve_one(
         mut r: Self, one: Vec<blood.own.SccMemberInput>,
-    ) -> Vec<blood.own.CheckedBody> fails {
-        blood.own.SccRejected, blood.own.SccGap, blood.Unsupported
-    } {
+    ) -> std.Result<blood.own.CheckedBody, ConductFault> {
         // Only lent frontier lanes go through `Lane.expire` on `Contract` retirement; serial
         // `wave.memo` evicts individual signature rows directly, so keep it uncached here.
         if r.lent() && r.ring.len() == 0 && r.peers.len() == 0 && !r.invalid
@@ -1272,9 +1268,9 @@ impl FrontReads for WaveRecorder {
                 r.memo.own_types.clear()
                 r.memo.own_types_at = .Some(r.at)
             }
-            return blood.own.solve_one_cached(one, mut r.memo.own_types)?
+            return body_solve_one_cached(one, mut r.memo.own_types)
         }
-        blood.own.solve_scc_sigs(one)?
+        body_solve_one(one)
     }
 
     // Only a frontier worker's ticket carries hints; a serial or joint attempt drops them.

@@ -923,7 +923,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     // and environment straight on to planning once the solve is finished.
     let one: Vec<blood.own.SccMemberInput> = [move check]
     let t_solve = if timed { std.rt.monotonic_ns() } else { 0 }
-    let judged = body_solve_one_in(mut ctx, one)
+    let judged = FrontReads.solve_one(mut ctx, one)
     if timed { ap.own_solve_ns = blood.drive_core.profile_since_ns(t_solve, std.rt.monotonic_ns()) }
     let row = one.pop() ?? fail blood_core.ReadFault.Inconsistent
     let cfg = move row.cfg
@@ -1031,34 +1031,4 @@ priv fn body_finish(
         }
         .Err(error) => .Err(error)
     }
-}
-
-/// Like `body_solve_one`, routing through `FrontReads.solve_one` so a lent frontier lane reuses
-/// its snapshot-scoped `NominalOwnCache` after `env` is complete and all reads are recorded.
-priv fn body_solve_one_in<R: FrontReads>(
-    mut ctx: R, one: Vec<blood.own.SccMemberInput>,
-) -> std.Result<blood.own.CheckedBody, ConductFault> {
-    let solved = try { FrontReads.solve_one(mut ctx, one)? } catch {
-        blood.own.SccRejected { diags, .. } => {
-            return std.Result.Err {
-                error: ConductFault.Rejected { stage: FaultStage.Access, diags },
-            }
-        }
-        blood.own.SccGap { gap, .. } => {
-            return std.Result.Err {
-                error: ConductFault.Unsupported { stage: FaultStage.Access, gap },
-            }
-        }
-        blood.Unsupported { feature, site, rule } => {
-            return std.Result.Err {
-                error: ConductFault.Unsupported {
-                    stage: FaultStage.Access, gap: blood.Unsupported { feature, site, rule },
-                },
-            }
-        }
-    }
-    let s = solved.pop() ?? return std.Result.Err {
-        error: ConductFault.Missing { stage: FaultStage.Access, what: "own solve empty" },
-    }
-    std.Result.Ok { value: move s }
 }

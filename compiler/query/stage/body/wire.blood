@@ -174,7 +174,15 @@ pub fn body_splice_receivers(g: blood.cfg.Cfg, mut out: Vec<u64>, mut paths: Vec
 /// Decide one built body with the one-model checker. A lone body is a group of one, so a body
 /// that calls itself (`self_row`) reaches the same fixed point a recursion group does.
 pub fn body_solve_one(one: Vec<blood.own.SccMemberInput>) -> std.Result<blood.own.CheckedBody, ConductFault> {
-    let solved = try { blood.own.solve_scc_sigs(one)? } catch {
+    let cache = blood.own.NominalOwnCache.inactive()
+    body_solve_one_cached(one, mut cache)
+}
+
+/// `body_solve_one` reusing a lane's snapshot-scoped `NominalOwnCache` when active.
+pub fn body_solve_one_cached(
+    one: Vec<blood.own.SccMemberInput>, mut cache: blood.own.NominalOwnCache,
+) -> std.Result<blood.own.CheckedBody, ConductFault> {
+    let solved = try { blood.own.solve_one_cached(one, mut cache)? } catch {
         blood.own.SccRejected { diags, .. } => return std.Result.Err { error: ConductFault.Rejected { stage: FaultStage.Access, diags } }
         blood.own.SccGap { gap, .. } => return std.Result.Err { error: ConductFault.Unsupported { stage: FaultStage.Access, gap } }
         blood.Unsupported { feature, site, rule } => return std.Result.Err { error: ConductFault.Unsupported { stage: FaultStage.Access, gap: blood.Unsupported { feature, site, rule } } }

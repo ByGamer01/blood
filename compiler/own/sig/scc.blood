@@ -1005,38 +1005,13 @@ pub fn solve_scc_sigs(members: Vec<SccMemberInput>) -> Vec<CheckedBody> fails { 
 
 /// Solve a singleton member, reusing `cache` across `sg_solve_domains` and oracle seeding when the
 /// member is non-recursive and its `env` is a completed, shell-free, non-specialized snapshot view.
-/// Self-recursive or non-singleton inputs delegate unchanged to `solve_scc_sigs`.
+/// Re-runs with an unshared `TypeMemo` if any tracked walk could cross `MAX_KIND_WALK_STEPS`.
 pub fn solve_one_cached(
     members: Vec<SccMemberInput>, mut cache: NominalOwnCache,
 ) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
-    if members.len() != 1u64 || !cache.active
-        || members[0].env.shells.len() != 0u64
-        || members[0].env.generic_rows.len() != 0u64
-    {
-        return solve_scc_sigs(members)?
-    }
-    let cfg = try { sg_cfg(members[0])? } catch {
-        blood.Unsupported { feature, site, rule } => {
-            fail SccGap { member: 0, gap: blood.Unsupported { feature, site, rule } }
-        }
-    }
-    if sg_calls_group(cfg, members[0]) {
-        return solve_scc_sigs(members)?
-    }
-    let cur: Vec<blood.FactsSig> = if cfg.closures.rows.len() > 0u64 {
-        [sg_top_sig(cfg)]
-    } else { [] }
-    let memo = type_memo_new()
-    std.mem.swap(mut memo.shared, mut cache)
-    let res = try sg_solve_memo(members[0], move cfg, cur, 0, [], false, mut memo)
-    std.mem.swap(mut memo.shared, mut cache)
-    let s = match move res {
-        Result.Ok(v) => v
-        Result.Err(gap) => fail SccGap { member: 0, gap }
-    }
-    let SgMember { solved, diags } = sg_close(members[0], 0, move s, Option<blood.FactsSig>.None)?
-    if diags.len() != 0u64 { fail SccRejected { member: 0, diags } }
-    [solved]
+    if !cache.active { return solve_scc_sigs(members)? }
+    let keep_held = members.len() < SCC_BLOCK_SIZE
+    solve_scc_sigs_in(members, 1, SCC_GS_FALLBACK_ROUND, keep_held, mut cache)?
 }
 
 pub fn solve_scc_sigs_with(members: Vec<SccMemberInput>, width: u64) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
@@ -1049,6 +1024,14 @@ priv fn solve_scc_sigs_with_fallback(members: Vec<SccMemberInput>, width: u64, f
 }
 
 priv fn solve_scc_sigs_with_options(members: Vec<SccMemberInput>, width: u64, fallback_round: u64, keep_held: bool) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
+    let cache = NominalOwnCache {}
+    solve_scc_sigs_in(members, width, fallback_round, keep_held, mut cache)?
+}
+
+priv fn solve_scc_sigs_in(
+    members: Vec<SccMemberInput>, width: u64, fallback_round: u64,
+    keep_held: bool, mut cache: NominalOwnCache,
+) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
     let n = members.len()
     let cfgs: Vec<blood.cfg.Cfg> = []
     for i: u64 in 0..n {
@@ -1065,7 +1048,31 @@ priv fn solve_scc_sigs_with_options(members: Vec<SccMemberInput>, width: u64, fa
     // A lone non-recursive member (nearly every call) solves once: no rounds, nothing to hold.
     if n == 1 && !recursive {
         let cfg = cfgs.pop() ?? fail sg_malformed(0)
-        let s = try { sg_solve(members[0], move cfg, cur, 0, [], false)? } catch { blood.Unsupported { feature, site, rule } => fail SccGap { member: 0, gap: blood.Unsupported { feature, site, rule } } }
+        let use_cache = cache.active
+            && members[0].env.shells.len() == 0u64
+            && members[0].env.generic_rows.len() == 0u64
+        let res = if use_cache {
+            let memo = type_memo_new()
+            std.mem.swap(mut memo.shared, mut cache)
+            let first = try sg_solve_memo(members[0], move cfg, cur, 0, [], false, mut memo)
+            std.mem.swap(mut memo.shared, mut cache)
+            if memo.shared_run.replay {
+                let fresh = try { sg_cfg(members[0])? } catch {
+                    blood.Unsupported { feature, site, rule } => {
+                        fail SccGap { member: 0, gap: blood.Unsupported { feature, site, rule } }
+                    }
+                }
+                try sg_solve(members[0], move fresh, cur, 0, [], false)
+            } else {
+                first
+            }
+        } else {
+            try sg_solve(members[0], move cfg, cur, 0, [], false)
+        }
+        let s = match move res {
+            Result.Ok(v) => v
+            Result.Err(gap) => fail SccGap { member: 0, gap }
+        }
         let SgMember { solved, diags } = sg_close(members[0], 0, move s, Option<blood.FactsSig>.None)?
         if diags.len() != 0 { fail SccRejected { member: 0, diags } }
         return [solved]
