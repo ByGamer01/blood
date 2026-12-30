@@ -167,7 +167,7 @@ priv struct ChannelDeadline {
 /// A connected reusable gRPC client channel over one HTTP/2 connection. Serves many
 /// sequential or multiplexed calls; call state is keyed by stream id.
 pub struct Channel {
-    priv socket: ChannelWire,
+    priv socket: http.H2Socket,
     priv scheme: str,
     priv authority: str,
     priv default_timeout_ms: Option<u64>,
@@ -353,13 +353,14 @@ pub fn Channel.open(move config: ChannelConfig) -> Channel
     }
     let nonce: u64 = std.bytes.load_u64_be(raw_nonce.view_of(), 0)
     let connect_deadline: u64 = http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)
-    let socket: ChannelWire = try {
-        if config.authority_override is .Some {
-            ChannelWire.Routed(open_routed_socket(config, connect_deadline)?)
-        } else {
-            ChannelWire.Origin(http.H2Socket.connect(config.url, config.policy, config.roots, config.h2, connect_deadline)?)
-        }
+    let socket: http.H2Socket = try {
+        http.H2Socket.connect(config.url, config.policy, config.roots, config.h2, connect_deadline)?
     } catch { err => fail channel_fetch_status(err) }
+    if config.authority_override is .Some(auth) {
+        socket.set_authority(auth) catch {
+            http.H2Error => { socket.close(); fail Status.invalid_argument("invalid channel authority") },
+        }
+    }
     let scheme: str = match config.url.scheme {
         http.Scheme.Http => "http",
         http.Scheme.Https => "https",
@@ -380,10 +381,7 @@ pub fn Channel.open(move config: ChannelConfig) -> Channel
 pub fn Channel.close(move ch: Channel)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Channel { socket, .. } = move ch
-    match move socket {
-        .Origin(origin) => origin.close(),
-        .Routed(routed) => close_routed_socket(move routed),
-    }
+    http.H2Socket.close(move socket)
 }
 
 pub fn Channel.failure(ch: Channel) -> Option<Status> {
@@ -528,13 +526,8 @@ priv fn channel_flush_socket(mut ch: Channel, deadline: u64) -> ()
     if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
         fail Status.deadline_exceeded("deadline exceeded")
     }
-    channel_write_socket(mut ch, deadline)?
-}
-
-priv fn channel_write_socket(mut ch: Channel, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Status } {
     try {
-        wire_flush(mut ch.socket, deadline)?
+        ch.socket.flush(deadline)?
     } catch { err => {
         let status: Status = channel_fetch_status(err)
         let failed_status: Status = if status.code is .DeadlineExceeded {
@@ -556,7 +549,7 @@ priv fn channel_poll_socket(mut ch: Channel, deadline: u64) -> http.H2Poll
         return http.H2Poll.Timeout
     }
     let raw: http.H2Poll = try {
-        wire_poll_stream(mut ch.socket, deadline)?
+        ch.socket.poll_stream(deadline)?
     } catch {
         http.FetchError.BadUrl { .. } => fail Status.unavailable("bad url"),
         http.FetchError.Insecure { .. } => fail Status.unavailable("cleartext is not allowed"),
@@ -599,6 +592,7 @@ priv fn channel_poll_socket(mut ch: Channel, deadline: u64) -> http.H2Poll
 priv fn channel_reset_stream(mut ch: Channel, stream: u32, code: http.H2Code)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if ch.failed is .Some { .. } { return }
+    ch.socket.drop_queued_data(stream)
     ch.socket.reset(stream, code)
     if channel_find(ch, stream) is .Some(idx) { ch.calls[idx].mark_wire_reset() }
     let grace: u64 = http.read_deadline(std.sys.Clock.now(), 1_000)
@@ -659,6 +653,7 @@ priv fn channel_expire_due(mut ch: Channel, now: u64)
     if due.len() == 0 || ch.failed is .Some { .. } { return }
     if due.len() > 1 { due.sort() }
     for sid in due {
+        ch.socket.drop_queued_data(sid)
         ch.socket.reset(sid, http.H2Code.Cancel)
     }
     let grace: u64 = http.read_deadline(now, 1_000)

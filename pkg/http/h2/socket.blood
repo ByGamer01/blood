@@ -58,6 +58,36 @@ pub fn H2Socket.accept(move fd: std.os.Fd, config: H2Config) -> H2Socket
 pub fn H2Socket.active(socket: H2Socket) -> u64 { socket.conn.active() }
 pub fn H2Socket.draining(socket: H2Socket) -> bool { socket.conn.draining() }
 
+/// Set the request authority for explicit virtual hosting before the first client stream.
+/// This does not change the dialed peer, TLS server name or certificate verification.
+pub fn H2Socket.set_authority(mut socket: H2Socket, authority: str) fails { H2Error } {
+    if socket.authority.is_empty() || socket.conn.role is .Server
+        || socket.conn.active() > 0 || socket.conn.last_request != 0 { fail h2_error(0, .Protocol) }
+    if authority.is_empty() { fail h2_error(0, .Protocol) }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b <= 32 || b >= 127 || b == '/' || b == '?' || b == '#' || b == '\\' || b == '@' {
+            fail h2_error(0, .Protocol)
+        }
+    }
+    let parsed = parse_url("http://$authority/") ?? fail h2_error(0, .Protocol)
+    // parse_url validates bracketed IP literals and port range but permits an empty port.
+    if !parsed.host.starts_with("[") {
+        for i in 0..parsed.host.len() {
+            let b = parsed.host.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' { fail h2_error(0, .Protocol) }
+        }
+    }
+    let end = parsed.host.len()
+    if end < authority.len() {
+        if authority.byte(end) != ':' || end + 1 == authority.len() { fail h2_error(0, .Protocol) }
+        for i in end + 1..authority.len() {
+            if !std.text.is_ascii_digit(authority.byte(i)) { fail h2_error(0, .Protocol) }
+        }
+    }
+    socket.authority = authority.clone()
+}
+
 /// Queue a same-origin request. Queue several before the next flush to
 /// multiplex them; responses are identified by the stream ID, not by order.
 pub fn H2Socket.request(mut socket: H2Socket, move message: H2Message) -> u32 fails { H2Error } {

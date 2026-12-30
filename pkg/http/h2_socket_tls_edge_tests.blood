@@ -573,3 +573,30 @@ test "HTTP/2 streaming TLS no-deadline handshake and poll_stream wait for a dela
     } { run_h2_edge_case(.TlsNoDeadline)? }
     }
 }
+
+test "only a fresh client can set an explicit HTTP/2 authority" {
+    provide { tls.Disabled, LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = parse_url("http://127.0.0.1:$port/")?
+        let policy = H2Policy { allow_http: true, allow_private_ips: true }
+        let client = H2Socket.connect(url, policy, tls.TrustStore.new(), H2Config.streaming(),
+            read_deadline(std.sys.Clock.now(), 2_000))?
+        defer client.close()
+        let peer = H2Socket.accept(std.sys.Net.accept(listener)?, H2Config.streaming())?
+        defer peer.close()
+        assert (try peer.set_authority("example.test")) is .Err
+        for bad in ["", "a b", "a@b", "a/b", "a?b", "a#b", "a\\b", "a:", "a:0", "a:65536", "[::1", "é"] {
+            assert (try client.set_authority(bad)) is .Err
+        }
+        client.set_authority("[::1]:8443")?
+        assert (try client.open_stream(h2_sock_headers(port, "/"), true)) is .Err
+        let fields = h2_sock_headers(port, "/")
+        fields[2] = H2Field.new(":authority", "[::1]:8443")
+        let id = client.open_stream(move fields, true)?
+        assert (try client.set_authority("other.test")) is .Err
+        client.cancel(id)
+        assert client.active() == 0 && (try client.set_authority("other.test")) is .Err
+    }
+}

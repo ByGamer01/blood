@@ -11,6 +11,5 @@ Package {
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "proto", caps: [] }
         Dep { name: "tls", caps: [.Fs] }
-        Dep { name: "tls.io", caps: [.Fs, .Net] }
     ]
 }
