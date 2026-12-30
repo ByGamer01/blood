@@ -105,9 +105,17 @@ priv fn lint_vis_to_query(vis: blood.lint.Visibility) -> blood.query.Visibility 
     }
 }
 
-/// A struct's or enum's slot lineages read from its form, as V1's `LintFront.def` reads a header's
-/// targets: a header has no checked body, but the rule that offers it `copy` reads its fields'
-/// rows. A pinned slot names no lineage the session can read.
+/// Whether a signature without a checked body still needs its header `Sigs` env assembled for
+/// signature-level lint rules (`UnmarkedCopy`/`LargeCopyStruct` on structs and enums;
+/// `ResultStrReturn` on bodyless services and traits).
+@inline
+priv fn lint_sig_needs_header_env(node: blood.SigNode) -> bool {
+    node is .Struct | .Enum | .Service | .Trait
+}
+
+/// A header definition's slot lineages read from its form: structs, enums, and bodyless services
+/// or traits have no checked body, but signature-level lint rules read their referenced rows. A
+/// pinned slot names no lineage the session can read.
 priv fn lint_k2_header_slots(targets: Vec<blood.ingest.Target>) -> Vec<Option<blood.ingest.Lineage>> {
     [match t {
         blood.ingest.Target.Follow { lineage } => Option.Some(lineage)
@@ -146,7 +154,7 @@ priv fn lint_k2_decode_member(
         Option.None => (Option<blood.Checked>.None, [], [])
     }
     let (checked, checked_slins, shashes) = parts
-    let header = match sig { Option.Some(s) => s.node is blood.SigNode.Struct | blood.SigNode.Enum, Option.None => false }
+    let header = sig is .Some(s) && lint_sig_needs_header_env(s.node)
     let slins = if checked is Option.None && header { lint_k2_header_slots(input.targets) } else { checked_slins }
     let refs = lint_k2_refs(input.targets, slins)
     let env = if checked is Option.Some || header { cs.rows_env(blood.query.as_lineage(entry.id), def_hash, slins, shashes)? } else { blood.Sigs.empty() }

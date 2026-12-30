@@ -727,7 +727,7 @@ priv fn lint_k2_batch_wave1(
                 match decoded {
                     Result.Ok(row) => {
                         if !(is_wrap || is_test_def) {
-                            slot.is_header = row.sig.node is blood.SigNode.Struct | blood.SigNode.Enum
+                            slot.is_header = lint_sig_needs_header_env(row.sig.node)
                             slot.def_hash = row.def_hash
                         }
                         slot.decoded_contract = Option.Some(row)
@@ -919,7 +919,7 @@ priv fn lint_k2_batch_wave2(
             sig = Option.Some(r.sig.clone())
         }
     }
-    let header = match sig { Option.Some(s) => s.node is blood.SigNode.Struct | blood.SigNode.Enum, Option.None => false }
+    let header = sig is .Some(s) && lint_sig_needs_header_env(s.node)
     let env = if checked is Option.Some || header {
         lint_build_env_from_cache(contracts, blood.query.as_lineage(id), def_hash, slins.view_of(), shashes.view_of())
     } else { blood.Sigs.empty() }
@@ -1290,7 +1290,7 @@ priv fn lint_k2_stream_report_with(
             let con_fetched = false
             if contracts.get_view(entry.id) is Option.Some(opt) {
                 if opt is Option.Some(row) {
-                    is_header = row.sig.node is blood.SigNode.Struct | blood.SigNode.Enum
+                    is_header = lint_sig_needs_header_env(row.sig.node)
                     def_hash = row.def_hash
                 }
             } else {
