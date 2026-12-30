@@ -1,0 +1,890 @@
+/// Multi-resource JSON Schema compiler (Draft 2020-12 and OpenAPI 3.0 dialect).
+///
+/// Supports local RFC 6901 pointers, relative and embedded `$id` resources
+/// (resolved via `std.url.resolve`), resource-scoped `$anchor`,
+/// `$dynamicAnchor` / `$dynamicRef`, and caller-supplied [[Registry]] documents.
+namespace jsonschema
+
+priv const REL_BASE_PREFIX: str = "https://jsonschema.invalid/"
+
+priv struct Compiler {
+    priv options: Options
+    priv docs: Vec<std.json.Value>
+    priv resources: Vec<Resource>
+    priv uri_to_res: std.BTreeMap<str, u32>
+    priv loc_to_res: std.BTreeMap<str, u32>
+    priv nodes: Vec<Node>
+    priv matchers: Vec<regex.Matcher>
+    priv by_loc: std.BTreeMap<str, SchemaId>
+    priv has_dynamic_ref: bool = false
+}
+
+priv fn cerr(kind: CompileError.Kind, pointer: str, message: str) -> CompileError {
+    CompileError { kind, pointer: pointer.clone(), message: message.clone() }
+}
+
+priv fn loc_key(doc_idx: u32, ptr: str) -> str {
+    "${doc_idx}:${ptr}"
+}
+
+/// Compiles a JSON Schema from raw JSON text.
+pub fn compile_str(text: str, options: Options = Options {}) -> Compiled fails { CompileError } {
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail cerr(.InvalidJson, "", "invalid JSON schema text"),
+    }
+    compile(val, options)?
+}
+
+/// Compiles a JSON Schema from a parsed [[std.json.Value]].
+pub fn compile(
+    root: std.json.Value,
+    options: Options = Options {},
+) -> Compiled fails { CompileError } {
+    let empty = Registry.new()
+    compile_with_registry(root, empty, options)?
+}
+
+/// Compiles `root` with caller-supplied external schema documents in `registry`.
+pub fn compile_with_registry(
+    root: std.json.Value,
+    registry: Registry,
+    options: Options = Options {},
+) -> Compiled fails { CompileError } {
+    let c = Compiler {
+        options,
+        docs: [],
+        resources: [],
+        uri_to_res: std.BTreeMap.new<str, u32>(),
+        loc_to_res: std.BTreeMap.new<str, u32>(),
+        nodes: [],
+        matchers: [],
+        by_loc: std.BTreeMap.new<str, SchemaId>(),
+        has_dynamic_ref: false,
+    }
+
+    // Document 0 is the root schema; documents 1.. are registered resources.
+    c.docs.push(root.clone())
+    let root_res = add_doc_resource(mut c, 0u32, "", root)?
+
+    let reg_entries = registry.entries.entries_cloned()
+    for i in 0..reg_entries.len() {
+        let (uri, doc) = reg_entries[i]
+        let didx = c.docs.len().to_u32()
+        c.docs.push(doc.clone())
+        let _ = add_doc_resource(mut c, didx, uri, doc)?
+    }
+
+    let root_id = compile_node(mut c, 0u32, root_res, root, "", 0)?
+    resolve_all_refs(mut c)?
+
+    Compiled {
+        root: root_id,
+        nodes: c.nodes,
+        resources: c.resources,
+        matchers: c.matchers,
+        options,
+        has_dynamic_ref: c.has_dynamic_ref,
+    }
+}
+
+priv fn strip_fragment(uri: str) -> str {
+    let h = std.text.find_byte_in(uri, 0, uri.len(), '#')
+    if h < uri.len() { uri[0..h].clone() } else { uri.clone() }
+}
+
+priv fn split_uri_fragment(raw: str) -> (str, Option<str>) {
+    let h = std.text.find_byte_in(raw, 0, raw.len(), '#')
+    if h < raw.len() {
+        (raw[0..h].clone(), .Some(raw[h + 1..raw.len()].clone()))
+    } else {
+        (raw.clone(), .None)
+    }
+}
+
+priv fn has_uri_scheme(s: str) -> bool {
+    if s.len() < 2 || !std.text.is_ascii_alpha(s.byte(0)) {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b == ':' {
+            return true
+        }
+        let ok = std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    false
+}
+
+priv fn normalize_uri(raw: str) -> str {
+    let no_frag = strip_fragment(raw)
+    if no_frag.len() == 0 || !has_uri_scheme(no_frag) {
+        return no_frag
+    }
+    let parsed = std.url.parse(no_frag) catch {
+        std.Malformed { .. } => return no_frag,
+    }
+    strip_fragment(parsed.href())
+}
+
+priv fn resolve_uri(base: str, reference: str) -> str {
+    let ref_clean = strip_fragment(reference)
+    if ref_clean.len() == 0 {
+        return base.clone()
+    }
+    if has_uri_scheme(ref_clean) || base.len() == 0 {
+        return normalize_uri(ref_clean)
+    }
+    if has_uri_scheme(base) {
+        let u = std.url.resolve(base, ref_clean) catch {
+            std.Malformed { .. } => return ref_clean,
+        }
+        return strip_fragment(u.href())
+    }
+    // Both base and reference are scheme-less relative paths.
+    let synth = "${REL_BASE_PREFIX}${base}"
+    let u = std.url.resolve(synth, ref_clean) catch {
+        std.Malformed { .. } => return ref_clean,
+    }
+    let href = strip_fragment(u.href())
+    if href.starts_with(REL_BASE_PREFIX) {
+        href[REL_BASE_PREFIX.len()..href.len()].clone()
+    } else {
+        href
+    }
+}
+
+priv fn new_resource(mut c: Compiler, base_uri: str, doc_idx: u32, root_ptr: str) -> u32 {
+    let rid = c.resources.len().to_u32()
+    c.resources.push(Resource {
+        base_uri: base_uri.clone(),
+        doc_idx,
+        root_ptr: root_ptr.clone(),
+        anchors: std.BTreeMap.new<str, str>(),
+        dynamic_anchors: std.BTreeMap.new<str, str>(),
+        dynamic_targets: std.BTreeMap.new<str, SchemaId>(),
+    })
+    c.loc_to_res.insert(loc_key(doc_idx, root_ptr), rid)
+    if base_uri.len() > 0 && !c.uri_to_res.contains(base_uri) {
+        c.uri_to_res.insert(base_uri.clone(), rid)
+    }
+    rid
+}
+
+priv fn add_doc_resource(
+    mut c: Compiler,
+    doc_idx: u32,
+    retrieval_uri: str,
+    doc: std.json.Value,
+) -> u32 fails { CompileError } {
+    let norm_ret = normalize_uri(retrieval_uri)
+    let base = norm_ret.clone()
+    if doc.is_object() {
+        if doc.get_view("$$id") is .Some(iv) {
+            if iv.as_str() is .Some(id_str) {
+                base = resolve_uri(norm_ret, id_str)
+            }
+        }
+    }
+    let rid = new_resource(mut c, base, doc_idx, "")
+    if norm_ret.len() > 0 && !c.uri_to_res.contains(norm_ret) {
+        c.uri_to_res.insert(norm_ret, rid)
+    }
+    scan_identifiers(mut c, doc_idx, rid, doc, "", 0)?
+    rid
+}
+
+/// Pre-scans `$id`, `$anchor`, and `$dynamicAnchor` across schema-bearing subtrees.
+priv fn scan_identifiers(
+    mut c: Compiler,
+    doc_idx: u32,
+    parent_res: u32,
+    val: std.json.Value,
+    ptr: str,
+    depth: u64,
+) fails { CompileError } {
+    if depth > c.options.max_depth {
+        fail cerr(.LimitExceeded, ptr, "schema nesting exceeds limit ${c.options.max_depth}")
+    }
+    if !val.is_object() {
+        return
+    }
+    let cur_res: u32 = parent_res
+    if ptr.len() > 0 {
+        if val.get_view("$$id") is .Some(iv) {
+            if iv.as_str() is .Some(id_str) {
+                if id_str.len() > 0 && !id_str.starts_with("#") {
+                    let parent_base = c.resources[parent_res.to_u64()].base_uri.clone()
+                    let resolved = resolve_uri(parent_base, id_str)
+                    cur_res = new_resource(mut c, resolved, doc_idx, ptr)
+                }
+            }
+        }
+    }
+    if val.get_view("$$anchor") is .Some(av) {
+        if av.as_str() is .Some(name) {
+            let ri = cur_res.to_u64()
+            if !c.resources[ri].anchors.contains(name) {
+                c.resources[ri].anchors.insert(name, ptr.clone())
+            }
+        }
+    }
+    if val.get_view("$$dynamicAnchor") is .Some(dv) {
+        if dv.as_str() is .Some(name) {
+            let ri = cur_res.to_u64()
+            if !c.resources[ri].dynamic_anchors.contains(name) {
+                c.resources[ri].dynamic_anchors.insert(name, ptr.clone())
+            }
+        }
+    }
+
+    let single_keys: [str; 10] = [
+        "items", "contains", "additionalProperties", "propertyNames",
+        "unevaluatedItems", "unevaluatedProperties", "not", "if", "then", "else",
+    ]
+    for i in 0..single_keys.len() {
+        let k = single_keys[i]
+        if val.get_view(k) is .Some(sub) {
+            scan_identifiers(mut c, doc_idx, cur_res, sub, pointer_child(ptr, k), depth + 1)?
+        }
+    }
+    let map_keys: [str; 5] = [
+        "$$defs", "definitions", "properties", "patternProperties", "dependentSchemas",
+    ]
+    for i in 0..map_keys.len() {
+        let k = map_keys[i]
+        if val.get_view(k) is .Some(mv) {
+            if mv.is_object() {
+                let mptr = pointer_child(ptr, k)
+                let keys = sorted_object_keys(mv)
+                for j in 0..keys.len() {
+                    let sk = keys[j]
+                    if mv.get_view(sk) is .Some(sub) {
+                        scan_identifiers(
+                            mut c, doc_idx, cur_res, sub, pointer_child(mptr, sk), depth + 1,
+                        )?
+                    }
+                }
+            }
+        }
+    }
+    let arr_keys: [str; 4] = ["prefixItems", "allOf", "anyOf", "oneOf"]
+    for i in 0..arr_keys.len() {
+        let k = arr_keys[i]
+        if val.get_view(k) is .Some(av) {
+            if av.is_array() {
+                let aptr = pointer_child(ptr, k)
+                for j in 0..av.len() {
+                    if av.at_view(j) is .Some(sub) {
+                        scan_identifiers(
+                            mut c, doc_idx, cur_res, sub, pointer_child(aptr, "${j}"), depth + 1,
+                        )?
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Finds the innermost `Resource` enclosing `(doc_idx, ptr)`.
+priv fn enclosing_resource(c: Compiler, doc_idx: u32, ptr: str, fallback: u32) -> u32 {
+    let end: u64 = ptr.len()
+    loop {
+        let prefix = ptr[0..end]
+        if c.loc_to_res.get_cloned(loc_key(doc_idx, prefix)) is .Some(rid) {
+            return rid
+        }
+        if end == 0 {
+            return fallback
+        }
+        end -= 1
+        while end > 0 && ptr.byte(end) != '/' {
+            end -= 1
+        }
+    }
+}
+
+priv fn reserve_node(
+    mut c: Compiler,
+    doc_idx: u32,
+    res_id: u32,
+    ptr: str,
+) -> SchemaId fails { CompileError } {
+    if c.nodes.len() >= c.options.max_nodes {
+        fail cerr(.LimitExceeded, ptr, "schema node count exceeds limit ${c.options.max_nodes}")
+    }
+    let id = SchemaId { raw: c.nodes.len().to_u32() }
+    c.nodes.push(Node { pointer: ptr.clone(), resource_id: res_id })
+    c.by_loc.insert(loc_key(doc_idx, ptr), id)
+    id
+}
+
+priv fn parse_type_bit(name: str, ptr: str) -> u8 fails { CompileError } {
+    match name {
+        "null" => TY_NULL,
+        "boolean" => TY_BOOL,
+        "object" => TY_OBJECT,
+        "array" => TY_ARRAY,
+        "number" => TY_NUMBER,
+        "integer" => TY_INTEGER,
+        "string" => TY_STRING,
+        _ => fail cerr(.InvalidKeyword, ptr, "unknown JSON Schema type '${name}'"),
+    }
+}
+
+priv fn parse_nonneg_u64(v: std.json.Value, ptr: str, kw: str) -> u64 fails { CompileError } {
+    if v.as_u64() is .Some(n) {
+        return n
+    }
+    if v is .Number { value } {
+        if parse_exact_num(value.text) is .Some(en) {
+            if !en.neg && exact_is_integer(en) {
+                if exact_is_zero(en) {
+                    return 0
+                }
+                if en.exp10 <= 19 {
+                    if digits_to_u64(en.digits.view_of()) is .Some(base) {
+                        let acc: u64 = base
+                        let ok: bool = for _ in 0..en.exp10.to_u64() {
+                            acc = acc.checked_mul(10) catch {
+                                std.Overflow { .. } => break false,
+                            }
+                        } else {
+                            true
+                        }
+                        if ok {
+                            return acc
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fail cerr(.InvalidKeyword, ptr, "'${kw}' must be a non-negative integer")
+}
+
+priv fn parse_num_kw(v: std.json.Value, ptr: str, kw: str) -> ExactNum fails { CompileError } {
+    if v is .Number { value } {
+        if parse_exact_num(value.text) is .Some(en) {
+            return en
+        }
+    }
+    fail cerr(.InvalidKeyword, ptr, "'${kw}' must be a number")
+}
+
+priv fn compile_pattern(mut c: Compiler, pat: str, ptr: str) -> u32 fails { CompileError } {
+    let m = regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail cerr(.InvalidPattern, ptr, "invalid regex pattern '${pat}'"),
+    }
+    let idx = c.matchers.len().to_u32()
+    c.matchers.push(move m)
+    idx
+}
+
+priv fn compile_schema_array(
+    mut c: Compiler,
+    doc_idx: u32,
+    res_id: u32,
+    v: std.json.Value,
+    ptr: str,
+    kw: str,
+    depth: u64,
+) -> Vec<SchemaId> fails { CompileError } {
+    if !v.is_array() || v.len() == 0 {
+        fail cerr(.InvalidKeyword, ptr, "'${kw}' must be a non-empty array of schemas")
+    }
+    let out: Vec<SchemaId> = Vec.with_capacity<SchemaId>(v.len())
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(sub) {
+            out.push(compile_node(
+                mut c, doc_idx, res_id, sub, pointer_child(ptr, "${i}"), depth + 1,
+            )?)
+        }
+    }
+    out
+}
+
+priv fn compile_node(
+    mut c: Compiler,
+    doc_idx: u32,
+    parent_res: u32,
+    val: std.json.Value,
+    ptr: str,
+    depth: u64,
+) -> SchemaId fails { CompileError } {
+    let key = loc_key(doc_idx, ptr)
+    if c.by_loc.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    if depth > c.options.max_depth {
+        fail cerr(.LimitExceeded, ptr, "schema nesting exceeds limit ${c.options.max_depth}")
+    }
+    let res_id = c.loc_to_res.get_cloned(key) ?? parent_res
+    if val.as_bool() is .Some(flag) {
+        if c.options.dialect is .OpenApi3_0 {
+            fail cerr(.InvalidSchema, ptr, "boolean schemas are not valid in OpenAPI 3.0")
+        }
+        let id = reserve_node(mut c, doc_idx, res_id, ptr)?
+        c.nodes[id.raw.to_u64()].kind = if flag { .AlwaysTrue } else { .AlwaysFalse }
+        return id
+    }
+    if !val.is_object() {
+        fail cerr(.InvalidSchema, ptr, "schema must be an object or boolean")
+    }
+
+    let id = reserve_node(mut c, doc_idx, res_id, ptr)?
+    let node = Node { pointer: ptr.clone(), resource_id: res_id }
+
+    // `type`
+    if val.get_view("type") is .Some(tv) {
+        let tptr = pointer_child(ptr, "type")
+        if tv.as_str() is .Some(s) {
+            node.type_mask = parse_type_bit(s, tptr)?
+        } else if tv.is_array() && tv.len() > 0 {
+            if c.options.dialect is .OpenApi3_0 {
+                fail cerr(.InvalidKeyword, tptr, "array 'type' is not valid in OpenAPI 3.0")
+            }
+            let mask: u8 = 0u8
+            for i in 0..tv.len() {
+                if tv.at_view(i) is .Some(item) {
+                    let s = item.as_str() ?? fail cerr(
+                        .InvalidKeyword, tptr, "'type' array entries must be strings",
+                    )
+                    mask = mask | parse_type_bit(s, tptr)?
+                }
+            }
+            node.type_mask = mask
+        } else {
+            fail cerr(.InvalidKeyword, tptr, "'type' must be a string or non-empty array")
+        }
+    }
+
+    if c.options.dialect is .OpenApi3_0 {
+        if val.get_view("nullable") is .Some(nv) {
+            node.nullable_30 = nv.as_bool() ?? fail cerr(
+                .InvalidKeyword, pointer_child(ptr, "nullable"), "'nullable' must be a boolean",
+            )
+        }
+    }
+
+    // `enum` and `const`
+    if val.get_view("enum") is .Some(ev) {
+        let eptr = pointer_child(ptr, "enum")
+        if !ev.is_array() {
+            fail cerr(.InvalidKeyword, eptr, "'enum' must be an array")
+        }
+        let vals: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(ev.len())
+        for i in 0..ev.len() {
+            if ev.at_view(i) is .Some(item) {
+                vals.push(item.to_owned())
+            }
+        }
+        node.enum_values = .Some(vals)
+    }
+    if val.get_view("const") is .Some(cv) {
+        node.const_value = .Some(cv.to_owned())
+    }
+
+    // Numeric keywords
+    if val.get_view("multipleOf") is .Some(mv) {
+        let mptr = pointer_child(ptr, "multipleOf")
+        let n = parse_num_kw(mv, mptr, "multipleOf")?
+        if !exact_is_positive(n) {
+            fail cerr(.InvalidKeyword, mptr, "'multipleOf' must be strictly greater than 0")
+        }
+        node.multiple_of = .Some(n)
+    }
+    if val.get_view("minimum") is .Some(mv) {
+        node.minimum = .Some(parse_num_kw(mv, pointer_child(ptr, "minimum"), "minimum")?)
+    }
+    if val.get_view("maximum") is .Some(mv) {
+        node.maximum = .Some(parse_num_kw(mv, pointer_child(ptr, "maximum"), "maximum")?)
+    }
+    if val.get_view("exclusiveMinimum") is .Some(ev) {
+        let eptr = pointer_child(ptr, "exclusiveMinimum")
+        if c.options.dialect is .OpenApi3_0 {
+            let flag = ev.as_bool() ?? fail cerr(
+                .InvalidKeyword, eptr, "'exclusiveMinimum' must be a boolean in OpenAPI 3.0",
+            )
+            if flag {
+                node.exclusive_minimum = node.minimum.take()
+            }
+        } else {
+            node.exclusive_minimum = .Some(parse_num_kw(ev, eptr, "exclusiveMinimum")?)
+        }
+    }
+    if val.get_view("exclusiveMaximum") is .Some(ev) {
+        let eptr = pointer_child(ptr, "exclusiveMaximum")
+        if c.options.dialect is .OpenApi3_0 {
+            let flag = ev.as_bool() ?? fail cerr(
+                .InvalidKeyword, eptr, "'exclusiveMaximum' must be a boolean in OpenAPI 3.0",
+            )
+            if flag {
+                node.exclusive_maximum = node.maximum.take()
+            }
+        } else {
+            node.exclusive_maximum = .Some(parse_num_kw(ev, eptr, "exclusiveMaximum")?)
+        }
+    }
+
+    // String keywords
+    if val.get_view("minLength") is .Some(v) {
+        node.min_length = .Some(
+            parse_nonneg_u64(v, pointer_child(ptr, "minLength"), "minLength")?,
+        )
+    }
+    if val.get_view("maxLength") is .Some(v) {
+        node.max_length = .Some(
+            parse_nonneg_u64(v, pointer_child(ptr, "maxLength"), "maxLength")?,
+        )
+    }
+    if val.get_view("pattern") is .Some(v) {
+        let pptr = pointer_child(ptr, "pattern")
+        let pat = v.as_str() ?? fail cerr(.InvalidKeyword, pptr, "'pattern' must be a string")
+        node.pattern_idx = .Some(compile_pattern(mut c, pat, pptr)?)
+    }
+    if val.get_view("format") is .Some(v) {
+        if v.as_str() is .Some(fmt) {
+            node.format = .Some(fmt)
+        }
+    }
+
+    // Array keywords
+    if val.get_view("prefixItems") is .Some(v) {
+        node.prefix_items = compile_schema_array(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "prefixItems"), "prefixItems", depth,
+        )?
+    }
+    if val.get_view("items") is .Some(v) {
+        node.items = .Some(
+            compile_node(mut c, doc_idx, res_id, v, pointer_child(ptr, "items"), depth + 1)?,
+        )
+    }
+    if val.get_view("contains") is .Some(v) {
+        node.contains = .Some(
+            compile_node(mut c, doc_idx, res_id, v, pointer_child(ptr, "contains"), depth + 1)?,
+        )
+    }
+    if val.get_view("minContains") is .Some(v) {
+        node.min_contains = .Some(
+            parse_nonneg_u64(v, pointer_child(ptr, "minContains"), "minContains")?,
+        )
+    }
+    if val.get_view("maxContains") is .Some(v) {
+        node.max_contains = .Some(
+            parse_nonneg_u64(v, pointer_child(ptr, "maxContains"), "maxContains")?,
+        )
+    }
+    if val.get_view("minItems") is .Some(v) {
+        node.min_items = .Some(parse_nonneg_u64(v, pointer_child(ptr, "minItems"), "minItems")?)
+    }
+    if val.get_view("maxItems") is .Some(v) {
+        node.max_items = .Some(parse_nonneg_u64(v, pointer_child(ptr, "maxItems"), "maxItems")?)
+    }
+    if val.get_view("uniqueItems") is .Some(v) {
+        node.unique_items = v.as_bool() ?? fail cerr(
+            .InvalidKeyword, pointer_child(ptr, "uniqueItems"), "'uniqueItems' must be a boolean",
+        )
+    }
+    if val.get_view("unevaluatedItems") is .Some(v) {
+        node.unevaluated_items = .Some(compile_node(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "unevaluatedItems"), depth + 1,
+        )?)
+    }
+
+    // Object keywords
+    if val.get_view("minProperties") is .Some(v) {
+        node.min_properties = .Some(
+            parse_nonneg_u64(v, pointer_child(ptr, "minProperties"), "minProperties")?,
+        )
+    }
+    if val.get_view("maxProperties") is .Some(v) {
+        node.max_properties = .Some(
+            parse_nonneg_u64(v, pointer_child(ptr, "maxProperties"), "maxProperties")?,
+        )
+    }
+    if val.get_view("required") is .Some(v) {
+        let rptr = pointer_child(ptr, "required")
+        if !v.is_array() {
+            fail cerr(.InvalidKeyword, rptr, "'required' must be an array of strings")
+        }
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) {
+                let s = item.as_str() ?? fail cerr(
+                    .InvalidKeyword, rptr, "'required' entries must be strings",
+                )
+                node.required.push(s)
+            }
+        }
+    }
+    if val.get_view("properties") is .Some(v) {
+        let pptr = pointer_child(ptr, "properties")
+        if !v.is_object() {
+            fail cerr(.InvalidKeyword, pptr, "'properties' must be an object")
+        }
+        let keys = sorted_object_keys(v)
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if v.get_view(k) is .Some(sub) {
+                let sid = compile_node(
+                    mut c, doc_idx, res_id, sub, pointer_child(pptr, k), depth + 1,
+                )?
+                node.properties.push((k.clone(), sid))
+            }
+        }
+    }
+    if val.get_view("patternProperties") is .Some(v) {
+        let pptr = pointer_child(ptr, "patternProperties")
+        if !v.is_object() {
+            fail cerr(.InvalidKeyword, pptr, "'patternProperties' must be an object")
+        }
+        let keys = sorted_object_keys(v)
+        for i in 0..keys.len() {
+            let pat = keys[i]
+            let kptr = pointer_child(pptr, pat)
+            let midx = compile_pattern(mut c, pat, kptr)?
+            if v.get_view(pat) is .Some(sub) {
+                let sid = compile_node(mut c, doc_idx, res_id, sub, kptr, depth + 1)?
+                node.pattern_properties.push(PatternProp { matcher_idx: midx, schema: sid })
+            }
+        }
+    }
+    if val.get_view("additionalProperties") is .Some(v) {
+        node.additional_properties = .Some(compile_node(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "additionalProperties"), depth + 1,
+        )?)
+    }
+    if val.get_view("propertyNames") is .Some(v) {
+        node.property_names = .Some(compile_node(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "propertyNames"), depth + 1,
+        )?)
+    }
+    if val.get_view("dependentRequired") is .Some(v) {
+        let dptr = pointer_child(ptr, "dependentRequired")
+        if !v.is_object() {
+            fail cerr(.InvalidKeyword, dptr, "'dependentRequired' must be an object")
+        }
+        let keys = sorted_object_keys(v)
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let kptr = pointer_child(dptr, k)
+            if v.get_view(k) is .Some(arr) {
+                if !arr.is_array() {
+                    fail cerr(.InvalidKeyword, kptr, "'dependentRequired' entry must be an array")
+                }
+                let reqs: Vec<str> = []
+                for j in 0..arr.len() {
+                    if arr.at_view(j) is .Some(item) {
+                        let s = item.as_str() ?? fail cerr(
+                            .InvalidKeyword, kptr, "'dependentRequired' items must be strings",
+                        )
+                        reqs.push(s)
+                    }
+                }
+                node.dependent_required.push((k.clone(), reqs))
+            }
+        }
+    }
+    if val.get_view("dependentSchemas") is .Some(v) {
+        let dptr = pointer_child(ptr, "dependentSchemas")
+        if !v.is_object() {
+            fail cerr(.InvalidKeyword, dptr, "'dependentSchemas' must be an object")
+        }
+        let keys = sorted_object_keys(v)
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if v.get_view(k) is .Some(sub) {
+                let sid = compile_node(
+                    mut c, doc_idx, res_id, sub, pointer_child(dptr, k), depth + 1,
+                )?
+                node.dependent_schemas.push((k.clone(), sid))
+            }
+        }
+    }
+    if val.get_view("unevaluatedProperties") is .Some(v) {
+        node.unevaluated_properties = .Some(compile_node(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "unevaluatedProperties"), depth + 1,
+        )?)
+    }
+
+    // Applicators
+    if val.get_view("allOf") is .Some(v) {
+        node.all_of = compile_schema_array(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "allOf"), "allOf", depth,
+        )?
+    }
+    if val.get_view("anyOf") is .Some(v) {
+        node.any_of = compile_schema_array(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "anyOf"), "anyOf", depth,
+        )?
+    }
+    if val.get_view("oneOf") is .Some(v) {
+        node.one_of = compile_schema_array(
+            mut c, doc_idx, res_id, v, pointer_child(ptr, "oneOf"), "oneOf", depth,
+        )?
+    }
+    if val.get_view("not") is .Some(v) {
+        node.not_schema = .Some(
+            compile_node(mut c, doc_idx, res_id, v, pointer_child(ptr, "not"), depth + 1)?,
+        )
+    }
+    if val.get_view("if") is .Some(v) {
+        node.if_schema = .Some(
+            compile_node(mut c, doc_idx, res_id, v, pointer_child(ptr, "if"), depth + 1)?,
+        )
+    }
+    if val.get_view("then") is .Some(v) {
+        node.then_schema = .Some(
+            compile_node(mut c, doc_idx, res_id, v, pointer_child(ptr, "then"), depth + 1)?,
+        )
+    }
+    if val.get_view("else") is .Some(v) {
+        node.else_schema = .Some(
+            compile_node(mut c, doc_idx, res_id, v, pointer_child(ptr, "else"), depth + 1)?,
+        )
+    }
+
+    // References (resolved in pass 2).
+    if val.get_view("$$ref") is .Some(v) {
+        let rptr = pointer_child(ptr, "$$ref")
+        let r = v.as_str() ?? fail cerr(.InvalidRef, rptr, "'$$ref' must be a string")
+        node.ref_raw = .Some(r)
+    }
+    if val.get_view("$$dynamicRef") is .Some(v) {
+        let dptr = pointer_child(ptr, "$$dynamicRef")
+        let r = v.as_str() ?? fail cerr(.InvalidRef, dptr, "'$$dynamicRef' must be a string")
+        node.dynamic_ref_raw = .Some(r)
+        c.has_dynamic_ref = true
+    }
+
+    c.nodes[id.raw.to_u64()] = move node
+    id
+}
+
+priv fn compile_at_loc(
+    mut c: Compiler,
+    doc_idx: u32,
+    fallback_res: u32,
+    target_ptr: str,
+    ref_str: str,
+    err_ptr: str,
+) -> SchemaId fails { CompileError } {
+    if c.by_loc.get_cloned(loc_key(doc_idx, target_ptr)) is .Some(id) {
+        return id
+    }
+    let tokens = parse_pointer(target_ptr) catch {
+        PointerError.External
+        | PointerError.NotPointer
+        | PointerError.BadPercent
+        | PointerError.BadTilde
+        | PointerError.MissingSlash => {
+            fail cerr(.InvalidRef, err_ptr, "invalid pointer '${target_ptr}'")
+        },
+    }
+    let sub = lookup_pointer(c.docs[doc_idx.to_u64()], tokens.view_of()) ?? fail cerr(
+        .UnresolvedRef, err_ptr, "unresolved reference '${ref_str}'",
+    )
+    let res_id = enclosing_resource(c, doc_idx, target_ptr, fallback_res)
+    compile_node(mut c, doc_idx, res_id, sub, target_ptr, 0)?
+}
+
+/// Resolves `ref_str` relative to `from_res`, returning `(doc_idx, res_id, ptr, dyn_anchor)`.
+priv fn resolve_ref_target(
+    c: Compiler,
+    from_res: u32,
+    ref_str: str,
+    err_ptr: str,
+) -> (u32, u32, str, Option<str>) fails { CompileError } {
+    let (uri_part, frag_opt) = split_uri_fragment(ref_str)
+    let target_res: u32 = if uri_part.len() == 0 {
+        from_res
+    } else {
+        let base = c.resources[from_res.to_u64()].base_uri.clone()
+        let resolved = resolve_uri(base, uri_part)
+        c.uri_to_res.get_cloned(resolved) ?? fail cerr(
+            .UnsupportedRef, err_ptr,
+            "external reference '${ref_str}' is not in registry",
+        )
+    }
+    let res = c.resources[target_res.to_u64()]
+    let doc_idx = res.doc_idx
+    let frag = match frag_opt {
+        .Some(f) => f,
+        .None => return (doc_idx, target_res, res.root_ptr.clone(), .None),
+    }
+    if frag.len() == 0 {
+        return (doc_idx, target_res, res.root_ptr.clone(), .None)
+    }
+    if frag.starts_with("/") {
+        let full_frag = "#${frag}"
+        let tokens = parse_fragment(full_frag) catch {
+            PointerError.BadPercent => fail cerr(
+                .InvalidRef, err_ptr, "malformed percent-encoding in '${ref_str}'",
+            ),
+            PointerError.BadTilde => fail cerr(
+                .InvalidRef, err_ptr, "invalid '~' escape in '${ref_str}'",
+            ),
+            PointerError.External | PointerError.NotPointer | PointerError.MissingSlash => {
+                fail cerr(.InvalidRef, err_ptr, "invalid reference '${ref_str}'")
+            },
+        }
+        let out = res.root_ptr.clone()
+        for i in 0..tokens.len() {
+            out = pointer_child(out, tokens[i])
+        }
+        return (doc_idx, target_res, out, .None)
+    }
+    // Plain-name anchor: check `$dynamicAnchor` first, then `$anchor`.
+    if res.dynamic_anchors.get_cloned(frag) is .Some(dptr) {
+        return (doc_idx, target_res, dptr, .Some(frag))
+    }
+    if res.anchors.get_cloned(frag) is .Some(aptr) {
+        return (doc_idx, target_res, aptr, .None)
+    }
+    fail cerr(.UnresolvedRef, err_ptr, "unresolved anchor '#${frag}' in '${ref_str}'")
+}
+
+priv fn resolve_all_refs(mut c: Compiler) fails { CompileError } {
+    let i: u64 = 0
+    let dyn_compiled: bool = false
+    loop {
+        while i < c.nodes.len() {
+            let from_res = c.nodes[i].resource_id
+            let node_ptr = c.nodes[i].pointer.clone()
+            if c.nodes[i].ref_raw is .Some(raw) {
+                let ref_str = raw.clone()
+                let err_ptr = pointer_child(node_ptr, "$$ref")
+                let (didx, tres, tptr, _) = resolve_ref_target(c, from_res, ref_str, err_ptr)?
+                let tid = compile_at_loc(mut c, didx, tres, tptr, ref_str, err_ptr)?
+                c.nodes[i].ref_target = .Some(tid)
+            }
+            if c.nodes[i].dynamic_ref_raw is .Some(raw) {
+                let ref_str = raw.clone()
+                let err_ptr = pointer_child(node_ptr, "$$dynamicRef")
+                let (didx, tres, tptr, dyn_name) = resolve_ref_target(
+                    c, from_res, ref_str, err_ptr,
+                )?
+                let tid = compile_at_loc(mut c, didx, tres, tptr, ref_str, err_ptr)?
+                c.nodes[i].dynamic_ref = .Some(DynamicRef { initial: tid, anchor: dyn_name })
+            }
+            i += 1
+        }
+        if c.has_dynamic_ref && !dyn_compiled {
+            dyn_compiled = true
+            let rcount = c.resources.len()
+            for r in 0..rcount {
+                let didx = c.resources[r].doc_idx
+                let entries = c.resources[r].dynamic_anchors.entries_cloned()
+                for e in 0..entries.len() {
+                    let (name, aptr) = entries[e]
+                    let sid = compile_at_loc(mut c, didx, r.to_u32(), aptr, "#${name}", aptr)?
+                    c.resources[r].dynamic_targets.insert(name.clone(), sid)
+                }
+            }
+            continue
+        }
+        break
+    }
+}

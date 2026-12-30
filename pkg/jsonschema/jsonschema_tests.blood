@@ -1,0 +1,210 @@
+/// Unit tests for `jsonschema` (Draft 2020-12 and OpenAPI 3.0 dialect).
+namespace jsonschema
+
+priv fn check(schema_json: str, inst_json: str, want: bool) needs { std.test.Asserts } {
+    let s = compile_str(schema_json) catch {
+        e => {
+            let _ = e
+            assert false
+            return
+        },
+    }
+    let v = validate_str(s, inst_json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert v.is_valid() == want
+}
+
+test "boolean schemas accept or reject all instances" {
+    check("true", "null", true)
+    check("true", r##"{"a":[1,2]}"##, true)
+    check("false", "null", false)
+    check("false", "0", false)
+}
+
+test "exact numeric equality, integer check, bounds, and multipleOf" {
+    check(r##"{"type":"integer"}"##, "1.0", true)
+    check(r##"{"type":"integer"}"##, "-0.0", true)
+    check(r##"{"type":"integer"}"##, "1e2", true)
+    check(r##"{"type":"integer"}"##, "1.5", false)
+    check(r##"{"const":1}"##, "1.0", true)
+    check(r##"{"const":0}"##, "-0.0", true)
+    check(r##"{"const":9007199254740992}"##, "9007199254740993", false)
+    check(r##"{"multipleOf":0.0001}"##, "0.0075", true)
+    check(r##"{"multipleOf":0.1}"##, "0.3", true)
+    check(r##"{"multipleOf":0.1}"##, "0.35", false)
+    check(r##"{"multipleOf":0.0001}"##, "1e308", true)
+    check(r##"{"minimum":5,"exclusiveMaximum":10}"##, "5", true)
+    check(r##"{"minimum":5,"exclusiveMaximum":10}"##, "10", false)
+    // Extreme exponents compare without signed overflow.
+    check(r##"{"minimum":1e9223372036854775806}"##, "12e9223372036854775806", true)
+}
+
+test "string length counts Unicode scalars and pattern is unanchored" {
+    check(r##"{"minLength":2,"maxLength":2}"##, r##""é😀""##, true)
+    check(r##"{"maxLength":1}"##, r##""é""##, true)
+    check(r##"{"pattern":"[a-z]+[0-9]+"}"##, r##""--ab12--""##, true)
+    check(r##"{"pattern":"^[a-z]+$"}"##, r##""ab1""##, false)
+}
+
+test "array prefixItems, items, contains, minContains, and uniqueItems" {
+    let s = r##"{"prefixItems":[{"type":"string"},{"type":"integer"}],"items":false}"##
+    check(s, r##"["a",1]"##, true)
+    check(s, r##"["a"]"##, true)
+    check(s, r##"["a",1,2]"##, false)
+
+    let c = r##"{"contains":{"type":"number"},"minContains":2,"maxContains":3}"##
+    check(c, r##"[1,"x"]"##, false)
+    check(c, r##"[1,"x",2]"##, true)
+    check(c, r##"[1,2,3,4]"##, false)
+
+    check(r##"{"uniqueItems":true}"##, r##"[1, 1.0]"##, false)
+    check(r##"{"uniqueItems":true}"##, r##"[{"a":1,"b":2},{"b":2,"a":1}]"##, false)
+    check(r##"{"uniqueItems":true}"##, r##"[1, true, "1"]"##, true)
+}
+
+test "object properties, patternProperties, additionalProperties, and dependencies" {
+    let s = r##"{
+      "type": "object",
+      "required": ["id"],
+      "properties": { "id": { "type": "integer" } },
+      "patternProperties": { "^x-": { "type": "string" } },
+      "additionalProperties": false,
+      "dependentRequired": { "x-a": ["x-b"] }
+    }"##
+    check(s, r##"{"id":1,"x-a":"ok","x-b":"ok"}"##, true)
+    check(s, r##"{"id":1,"x-a":"ok"}"##, false)
+    check(s, r##"{"id":1,"x-a":99,"x-b":"ok"}"##, false)
+    check(s, r##"{"id":1,"other":1}"##, false)
+}
+
+test "applicators and unevaluatedProperties track annotations across branches" {
+    let s = r##"{
+      "allOf": [
+        { "properties": { "a": { "type": "string" } } },
+        { "properties": { "b": { "type": "integer" } } }
+      ],
+      "unevaluatedProperties": false
+    }"##
+    check(s, r##"{"a":"hi","b":2}"##, true)
+    check(s, r##"{"a":"hi","b":2,"c":3}"##, false)
+
+    let o = r##"{"oneOf":[{"multipleOf":3},{"multipleOf":5}]}"##
+    check(o, "3", true)
+    check(o, "15", false)
+    check(o, "7", false)
+
+    let ite = r##"{
+      "if": { "properties": { "kind": { "const": "a" } }, "required": ["kind"] },
+      "then": { "required": ["a"] },
+      "else": { "required": ["b"] }
+    }"##
+    check(ite, r##"{"kind":"a","a":1}"##, true)
+    check(ite, r##"{"kind":"a"}"##, false)
+    check(ite, r##"{"kind":"b","b":1}"##, true)
+}
+
+test "recursive local ref, sibling keywords, and anchor resolution" {
+    let s = r##"{
+      "$defs": {
+        "Node": {
+          "$anchor": "node",
+          "type": "object",
+          "required": ["v"],
+          "properties": {
+            "v": { "type": "integer" },
+            "next": { "$ref": "#node" }
+          }
+        }
+      },
+      "$ref": "#/$defs/Node",
+      "maxProperties": 2
+    }"##
+    check(s, r##"{"v":1,"next":{"v":2}}"##, true)
+    check(s, r##"{"v":1,"next":{"v":"bad"}}"##, false)
+    check(s, r##"{"v":1,"next":{"v":2},"extra":3}"##, false)
+}
+
+test "relative id, resource-scoped anchors, and Registry resolve without IO" {
+    let reg = Registry.new()
+    reg.insert_str("https://example.com/schemas/common.json", r##"{
+      "$defs": { "PosInt": { "$anchor": "pos", "type": "integer", "minimum": 1 } }
+    }"##)?
+    let root = std.json.Value.parse(r##"{
+      "$id": "https://example.com/schemas/order.json",
+      "type": "object",
+      "required": ["qty"],
+      "properties": { "qty": { "$ref": "common.json#pos" } }
+    }"##)?
+    let s = compile_with_registry(root, reg)?
+    assert validate_str(s, r##"{"qty":3}"##)?.is_valid()
+    assert !validate_str(s, r##"{"qty":0}"##)?.is_valid()
+}
+
+test "dynamicRef binds to outermost matching dynamicAnchor in scope" {
+    let s = r##"{
+      "$id": "https://example.com/main",
+      "$ref": "list",
+      "$defs": {
+        "item": { "$dynamicAnchor": "T", "type": "string" },
+        "list": {
+          "$id": "list",
+          "type": "array",
+          "items": { "$dynamicRef": "#T" },
+          "$defs": {
+            "defaultItem": { "$dynamicAnchor": "T", "type": "integer" }
+          }
+        }
+      }
+    }"##
+    check(s, r##"["a","b"]"##, true)
+    check(s, r##"[1,2]"##, false)
+}
+
+test "OpenAPI 3.0 dialect supports nullable and boolean exclusiveMinimum" {
+    let opts = Options { dialect: .OpenApi3_0 }
+    let raw = r##"{"type":"integer","nullable":true,"minimum":0,"exclusiveMinimum":true}"##
+    let s = compile_str(raw, opts)?
+    assert validate_str(s, "null")?.is_valid()
+    assert !validate_str(s, "0")?.is_valid()
+    assert validate_str(s, "1")?.is_valid()
+}
+
+test "format is annotation by default and asserts via std parsers when opted in" {
+    check(r##"{"type":"string","format":"date"}"##, r##""not-a-date""##, true)
+    let opts = Options { format: .Assert }
+    let d = compile_str(r##"{"type":"string","format":"date"}"##, opts)?
+    assert validate_str(d, r##""2024-02-29""##)?.is_valid()
+    assert !validate_str(d, r##""2025-02-29""##)?.is_valid()
+
+    let u = compile_str(r##"{"type":"string","format":"uuid"}"##, opts)?
+    assert validate_str(u, r##""550e8400-e29b-41d4-a716-446655440000""##)?.is_valid()
+    assert !validate_str(u, r##""not-a-uuid""##)?.is_valid()
+
+    let ip4 = compile_str(r##"{"type":"string","format":"ipv4"}"##, opts)?
+    assert validate_str(ip4, r##""127.0.0.1""##)?.is_valid()
+    assert !validate_str(ip4, r##""::1""##)?.is_valid()
+
+    let ip6 = compile_str(r##"{"type":"string","format":"ipv6"}"##, opts)?
+    assert validate_str(ip6, r##""::1""##)?.is_valid()
+    assert !validate_str(ip6, r##""127.0.0.1""##)?.is_valid()
+}
+
+test "depth budget returns LimitExceeded on self-referential schema loop" {
+    let s = compile_str(r##"{"$ref":"#"}"##, Options { max_depth: 8, max_steps: 100 })?
+    let v = validate_str(s, "1")?
+    assert v is .LimitExceeded { .. }
+}
+
+test "unregistered external ref fails closed with UnsupportedRef" {
+    let refused: bool = try {
+        let _ = compile_str(r##"{"$ref":"https://example.com/x.json"}"##)?
+        false
+    } catch {
+        CompileError { kind, .. } => kind is .UnsupportedRef,
+    }
+    assert refused
+}

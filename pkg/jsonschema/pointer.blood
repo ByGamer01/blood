@@ -1,0 +1,188 @@
+/// RFC 6901 JSON Pointer formatting, fragment parsing, and value lookup.
+namespace jsonschema
+
+/// Why a JSON Pointer or URI fragment could not be parsed.
+@derive(Copy, Eq, Show)
+pub enum PointerError {
+    /// Reference does not start with `#` (external URI or relative file).
+    External,
+    /// Fragment is neither `#` nor `#/...` (for example a plain-name anchor).
+    NotPointer,
+    /// Invalid `%XX` escape sequence in a URI fragment.
+    BadPercent,
+    /// Invalid `~` escape (only `~0` and `~1` are valid in RFC 6901).
+    BadTilde,
+    /// Non-empty pointer does not start with `/`.
+    MissingSlash,
+}
+
+/// Appends one RFC 6901 escaped reference token to `base`.
+pub fn pointer_child(base: str, token: str) -> str {
+    let b = std.text.Builder.with_capacity(base.len() + token.len() + 2)
+    b.push_str(base)
+    b.push_byte('/')
+    let start: u64 = 0
+    for i in 0..token.len() {
+        let ch = token.byte(i)
+        if ch == '~' || ch == '/' {
+            if i > start {
+                b.push_str_range(token, start, i - start)
+            }
+            if ch == '~' {
+                b.push_str("~0")
+            } else {
+                b.push_str("~1")
+            }
+            start = i + 1
+        }
+    }
+    if start < token.len() {
+        b.push_str_range(token, start, token.len() - start)
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Unescapes one RFC 6901 reference token (`~1` -> `/`, `~0` -> `~`).
+pub fn unescape_token(raw: str) -> str fails { PointerError } {
+    let b = std.text.Builder.with_capacity(raw.len())
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '~' {
+            if i + 1 >= raw.len() {
+                fail .BadTilde
+            }
+            let next = raw.byte(i + 1)
+            if next != '0' && next != '1' {
+                fail .BadTilde
+            }
+            if i > start {
+                b.push_str_range(raw, start, i - start)
+            }
+            if next == '0' {
+                b.push_byte('~')
+            } else {
+                b.push_byte('/')
+            }
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < raw.len() {
+        b.push_str_range(raw, start, raw.len() - start)
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Parses a raw RFC 6901 JSON Pointer (`""` or `"/a/b"`).
+pub fn parse_pointer(ptr: str) -> Vec<str> fails { PointerError } {
+    if ptr.len() == 0 {
+        return []
+    }
+    if ptr.byte(0) != '/' {
+        fail .MissingSlash
+    }
+    let tokens: Vec<str> = []
+    let start: u64 = 1
+    for i in 1..=ptr.len() {
+        if i == ptr.len() || ptr.byte(i) == '/' {
+            tokens.push(unescape_token(ptr[start..i])?)
+            start = i + 1
+        }
+    }
+    tokens
+}
+
+/// Parses a local URI-fragment JSON Pointer (`"#"` or `"#/... "`) with percent-decoding.
+pub fn parse_fragment(ref_str: str) -> Vec<str> fails { PointerError } {
+    if ref_str == "#" {
+        return []
+    }
+    if !ref_str.starts_with("#") {
+        fail .External
+    }
+    if !ref_str.starts_with("#/") {
+        fail .NotPointer
+    }
+    let frag = ref_str[1..ref_str.len()]
+    let decoded: str = ""
+    std.enc.push_percent_decode(mut decoded, frag) catch {
+        std.Malformed { .. } => fail .BadPercent,
+    }
+    parse_pointer(decoded)?
+}
+
+/// Parses a canonical RFC 6901 array index (no leading zeros except `"0"`).
+pub fn parse_array_index(tok: str) -> Option<u64> {
+    if tok.len() == 0 {
+        return .None
+    }
+    if tok.len() > 1 && tok.byte(0) == '0' {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        let mul = acc.checked_mul(10) ?? return .None
+        acc = mul.checked_add(d) ?? return .None
+    }
+    .Some(acc)
+}
+
+/// Resolves `tokens` against `root`, cloning only the matched leaf value.
+pub fn lookup_pointer(root: std.json.Value, tokens: [str]) -> Option<std.json.Value> {
+    lookup_pointer_at(root, tokens, 0)
+}
+
+priv fn lookup_pointer_at(
+    cur: std.json.Value,
+    tokens: [str],
+    idx: u64,
+) -> Option<std.json.Value> {
+    if idx >= tokens.len() {
+        return .Some(cur.clone())
+    }
+    let tok = tokens[idx]
+    if cur.is_object() {
+        match cur.get_view(tok) {
+            .Some(next) => lookup_pointer_at(next, tokens, idx + 1),
+            .None => .None,
+        }
+    } else if cur.is_array() {
+        let ai = parse_array_index(tok) ?? return .None
+        match cur.at_view(ai) {
+            .Some(next) => lookup_pointer_at(next, tokens, idx + 1),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+/// Formats parsed tokens back into a canonical RFC 6901 pointer string.
+pub fn format_pointer(tokens: [str]) -> str {
+    let out: str = ""
+    for i in 0..tokens.len() {
+        out = pointer_child(out, tokens[i])
+    }
+    out
+}
+
+/// Returns the sorted keys of a JSON object (empty for non-objects).
+pub fn sorted_object_keys(val: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if val is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            out.push(keys.get(i).clone())
+        }
+        out.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
+    }
+    out
+}

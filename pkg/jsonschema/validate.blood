@@ -1,0 +1,900 @@
+/// Draft 2020-12 (and OpenAPI 3.0 dialect) JSON Schema evaluator.
+///
+/// Tracks annotations only when an enclosing node uses `unevaluatedProperties`
+/// or `unevaluatedItems` (`AnnMode.Track`); otherwise skips annotation inserts
+/// and short-circuits `anyOf` on the first match (`AnnMode.Skip`).
+namespace jsonschema
+
+/// Annotations produced while evaluating one schema node against one instance.
+priv struct EvalAnn {
+    priv props: std.BTreeSet<str>
+    priv all_props: bool = false
+    priv items: std.BTreeSet<u64>
+    priv all_items: bool = false
+}
+
+priv fn ann_new() -> EvalAnn {
+    EvalAnn {
+        props: std.BTreeSet.new<str>(),
+        all_props: false,
+        items: std.BTreeSet.new<u64>(),
+        all_items: false,
+    }
+}
+
+priv fn ann_merge(mut dst: EvalAnn, src: EvalAnn) {
+    if src.all_props {
+        dst.all_props = true
+    } else if !dst.all_props {
+        let ks = src.props.to_vec_cloned()
+        for i in 0..ks.len() {
+            let _ = dst.props.insert(ks[i].clone())
+        }
+    }
+    if src.all_items {
+        dst.all_items = true
+    } else if !dst.all_items {
+        let is = src.items.to_vec_cloned()
+        for i in 0..is.len() {
+            let _ = dst.items.insert(is[i])
+        }
+    }
+}
+
+priv struct EvalState {
+    priv steps_left: u64
+    priv max_depth: u64
+    priv limit_hit: Option<LimitKind> = .None
+    priv dyn_scope: Vec<u32> = []
+}
+
+@derive(Copy, Eq)
+priv enum RecordMode {
+    Collect,
+    Quiet,
+}
+
+@derive(Copy, Eq)
+priv enum AnnMode {
+    Skip,
+    Track,
+}
+
+/// Validates `instance` against `schema`.
+pub fn validate(schema: Compiled, instance: std.json.Value) -> Verdict {
+    let st = EvalState {
+        steps_left: schema.options.max_steps,
+        max_depth: schema.options.max_depth,
+    }
+    let violations: Vec<Violation> = []
+    let ann = ann_new()
+    let ok = eval_node(
+        schema, schema.root, instance, "", 0, .Collect, .Skip, mut st, mut violations, mut ann,
+    )
+    if st.limit_hit is .Some(kind) {
+        return .LimitExceeded { kind }
+    }
+    if ok {
+        .Valid
+    } else {
+        .Invalid { violations }
+    }
+}
+
+/// Parses `instance_json` and validates it against `schema`.
+pub fn validate_str(schema: Compiled, instance_json: str) -> Verdict fails { std.json.Bad } {
+    let val = std.json.Value.parse(instance_json)?
+    validate(schema, val)
+}
+
+/// Convenience predicate returning `true` only when [[validate]] returns `.Valid`.
+pub fn is_valid(schema: Compiled, instance: std.json.Value) -> bool {
+    let st = EvalState {
+        steps_left: schema.options.max_steps,
+        max_depth: schema.options.max_depth,
+    }
+    let violations: Vec<Violation> = []
+    let ann = ann_new()
+    let ok = eval_node(
+        schema, schema.root, instance, "", 0, .Quiet, .Skip, mut st, mut violations, mut ann,
+    )
+    ok && (st.limit_hit is .None)
+}
+
+priv fn record(
+    mode: RecordMode,
+    mut out: Vec<Violation>,
+    inst_ptr: str,
+    node: Node,
+    keyword: str,
+    message: str,
+) {
+    if mode is .Collect {
+        out.push(Violation {
+            instance_pointer: inst_ptr.clone(),
+            schema_pointer: node.pointer.clone(),
+            keyword: keyword.clone(),
+            message: message.clone(),
+        })
+    }
+}
+
+priv fn matches_type_mask(mask: u8, val: std.json.Value) -> bool {
+    match val {
+        .Null => (mask & TY_NULL) != 0u8,
+        .Bool { .. } => (mask & TY_BOOL) != 0u8,
+        .Object { .. } => (mask & TY_OBJECT) != 0u8,
+        .List { .. } => (mask & TY_ARRAY) != 0u8,
+        .Str { .. } => (mask & TY_STRING) != 0u8,
+        .Number { value } => {
+            if (mask & TY_NUMBER) != 0u8 {
+                return true
+            }
+            if (mask & TY_INTEGER) != 0u8 {
+                if parse_exact_num(value.text) is .Some(en) {
+                    return exact_is_integer(en)
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn resolve_dynamic_target(c: Compiled, scope: [u32], dr: DynamicRef) -> SchemaId {
+    if dr.anchor is .Some(name) {
+        // Outermost resource in dynamic scope defining `$dynamicAnchor` wins.
+        for i in 0..scope.len() {
+            let rid = scope[i].to_u64()
+            if c.resources[rid].dynamic_targets.get_cloned(name) is .Some(tid) {
+                return tid
+            }
+        }
+    }
+    dr.initial
+}
+
+priv fn eval_node(
+    c: Compiled,
+    id: SchemaId,
+    val: std.json.Value,
+    inst_ptr: str,
+    depth: u64,
+    mode: RecordMode,
+    parent_ann_mode: AnnMode,
+    mut st: EvalState,
+    mut out: Vec<Violation>,
+    mut ann: EvalAnn,
+) -> bool {
+    if st.limit_hit is .Some(_) {
+        return false
+    }
+    if depth > st.max_depth {
+        st.limit_hit = .Some(.Depth)
+        return false
+    }
+    if st.steps_left == 0 {
+        st.limit_hit = .Some(.Steps)
+        return false
+    }
+    st.steps_left -= 1
+
+    let node = c.nodes[id.raw.to_u64()]
+    let pushed_scope: bool = if c.has_dynamic_ref {
+        let slen = st.dyn_scope.len()
+        if slen == 0 || st.dyn_scope[slen - 1] != node.resource_id {
+            st.dyn_scope.push(node.resource_id)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    defer {
+        if pushed_scope {
+            let _ = st.dyn_scope.pop() ?? 0u32
+        }
+    }
+
+    match node.kind {
+        .AlwaysTrue => return true,
+        .AlwaysFalse => {
+            record(mode, mut out, inst_ptr, node, "false", "schema is false")
+            return false
+        },
+        .Object => (),
+    }
+
+    let needs_ann = (parent_ann_mode is .Track)
+        || (node.unevaluated_properties is .Some(_))
+        || (node.unevaluated_items is .Some(_))
+    let amode: AnnMode = if needs_ann { .Track } else { .Skip }
+
+    // OpenAPI 3.0 `nullable: true` permits `null` when a `type` is set.
+    let mut_ok: bool = true
+    if node.type_mask != 0u8 {
+        let null_ok = node.nullable_30 && (val is .Null)
+        if !null_ok && !matches_type_mask(node.type_mask, val) {
+            record(mode, mut out, inst_ptr, node, "type", "value has wrong type")
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    if node.const_value is .Some(cv) {
+        if !json_equal(val, cv) {
+            record(mode, mut out, inst_ptr, node, "const", "value does not match const")
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    if node.enum_values is .Some(evs) {
+        let hit: bool = for i in 0..evs.len() {
+            if json_equal(val, evs[i]) { break true }
+        } else {
+            false
+        }
+        if !hit {
+            record(mode, mut out, inst_ptr, node, "enum", "value is not in enum")
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // Type-specific keywords
+    if val is .Number { value } {
+        if !eval_number(node, value.text, inst_ptr, mode, mut out) {
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    } else if val is .Str { value } {
+        if !eval_string(c, node, value, inst_ptr, mode, mut out) {
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    } else if val.is_array() {
+        if !eval_array(c, node, val, inst_ptr, depth, mode, amode, mut st, mut out, mut ann) {
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    } else if val.is_object() {
+        if !eval_object(c, node, val, inst_ptr, depth, mode, amode, mut st, mut out, mut ann) {
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // `$ref` (sibling keywords are also evaluated per Draft 2020-12).
+    if node.ref_target is .Some(tid) {
+        let sub_ann = ann_new()
+        if eval_node(c, tid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
+            if amode is .Track { ann_merge(mut ann, sub_ann) }
+        } else {
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // `$dynamicRef` (Draft 2020-12 section 8.2.3.2).
+    if node.dynamic_ref is .Some(dr) {
+        let tid = resolve_dynamic_target(c, st.dyn_scope.view_of(), dr)
+        let sub_ann = ann_new()
+        if eval_node(c, tid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
+            if amode is .Track { ann_merge(mut ann, sub_ann) }
+        } else {
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // `allOf`
+    for i in 0..node.all_of.len() {
+        let sub_ann = ann_new()
+        if eval_node(
+            c, node.all_of[i], val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann,
+        ) {
+            if amode is .Track { ann_merge(mut ann, sub_ann) }
+        } else {
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // `anyOf` (short-circuits on first match unless tracking annotations for `unevaluated*`).
+    if node.any_of.len() > 0 {
+        let any_hit: bool = false
+        let dummy: Vec<Violation> = []
+        for i in 0..node.any_of.len() {
+            let sub_ann = ann_new()
+            if eval_node(
+                c, node.any_of[i], val, inst_ptr, depth + 1,
+                .Quiet, amode, mut st, mut dummy, mut sub_ann,
+            ) {
+                any_hit = true
+                if amode is .Track {
+                    ann_merge(mut ann, sub_ann)
+                } else {
+                    break
+                }
+            }
+        }
+        if !any_hit {
+            record(
+                mode, mut out, inst_ptr, node, "anyOf",
+                "value did not match any branch of anyOf",
+            )
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // `oneOf`
+    if node.one_of.len() > 0 {
+        let hits: u64 = 0
+        let matched_ann = ann_new()
+        let dummy: Vec<Violation> = []
+        for i in 0..node.one_of.len() {
+            let sub_ann = ann_new()
+            if eval_node(
+                c, node.one_of[i], val, inst_ptr, depth + 1,
+                .Quiet, amode, mut st, mut dummy, mut sub_ann,
+            ) {
+                hits += 1
+                if hits == 1 {
+                    if amode is .Track { matched_ann = sub_ann }
+                } else {
+                    break
+                }
+            }
+        }
+        if hits == 1 {
+            if amode is .Track { ann_merge(mut ann, matched_ann) }
+        } else {
+            record(
+                mode, mut out, inst_ptr, node, "oneOf",
+                "value must match exactly one branch of oneOf",
+            )
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // `not` (annotations from `not` are always discarded per Draft 2020-12).
+    if node.not_schema is .Some(nid) {
+        let dummy: Vec<Violation> = []
+        let sub_ann = ann_new()
+        if eval_node(
+            c, nid, val, inst_ptr, depth + 1, .Quiet, .Skip, mut st, mut dummy, mut sub_ann,
+        ) {
+            record(mode, mut out, inst_ptr, node, "not", "value must not match 'not' schema")
+            mut_ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+
+    // `if` / `then` / `else`
+    if node.if_schema is .Some(iid) {
+        let dummy: Vec<Violation> = []
+        let if_ann = ann_new()
+        let cond = eval_node(
+            c, iid, val, inst_ptr, depth + 1, .Quiet, amode, mut st, mut dummy, mut if_ann,
+        )
+        if cond {
+            if amode is .Track { ann_merge(mut ann, if_ann) }
+            if node.then_schema is .Some(tid) {
+                let then_ann = ann_new()
+                if eval_node(
+                    c, tid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut then_ann,
+                ) {
+                    if amode is .Track { ann_merge(mut ann, then_ann) }
+                } else {
+                    mut_ok = false
+                    if mode is .Quiet { return false }
+                }
+            }
+        } else if node.else_schema is .Some(eid) {
+            let else_ann = ann_new()
+            if eval_node(
+                c, eid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut else_ann,
+            ) {
+                if amode is .Track { ann_merge(mut ann, else_ann) }
+            } else {
+                mut_ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+    }
+
+    // `unevaluatedItems` (runs after all in-place applicators and references).
+    if val.is_array() {
+        if node.unevaluated_items is .Some(uid) {
+            if !ann.all_items {
+                let n = val.len()
+                for i in 0..n {
+                    if !ann.items.contains(i) {
+                        if val.at_view(i) is .Some(elem) {
+                            let sub_ann = ann_new()
+                            let eptr = pointer_child(inst_ptr, "${i}")
+                            if !eval_node(
+                                c, uid, elem, eptr, depth + 1,
+                                mode, .Skip, mut st, mut out, mut sub_ann,
+                            ) {
+                                mut_ok = false
+                                if mode is .Quiet { return false }
+                            }
+                        }
+                    }
+                }
+                ann.all_items = true
+            }
+        }
+    }
+
+    // `unevaluatedProperties` (runs after all in-place applicators and references).
+    if val.is_object() {
+        if node.unevaluated_properties is .Some(uid) {
+            if !ann.all_props {
+                let keys = sorted_object_keys(val)
+                for i in 0..keys.len() {
+                    let k = keys[i]
+                    if !ann.props.contains(k) {
+                        if val.get_view(k) is .Some(pv) {
+                            let sub_ann = ann_new()
+                            let kptr = pointer_child(inst_ptr, k)
+                            if !eval_node(
+                                c, uid, pv, kptr, depth + 1,
+                                mode, .Skip, mut st, mut out, mut sub_ann,
+                            ) {
+                                mut_ok = false
+                                if mode is .Quiet { return false }
+                            }
+                        }
+                    }
+                }
+                ann.all_props = true
+            }
+        }
+    }
+
+    mut_ok && (st.limit_hit is .None)
+}
+
+priv fn eval_number(
+    node: Node,
+    text: str,
+    inst_ptr: str,
+    mode: RecordMode,
+    mut out: Vec<Violation>,
+) -> bool {
+    let en = match parse_exact_num(text) {
+        .Some(x) => x,
+        .None => return true,
+    }
+    let ok: bool = true
+    if node.multiple_of is .Some(m) {
+        if !exact_is_multiple_of(en, m) {
+            record(mode, mut out, inst_ptr, node, "multipleOf", "not a multiple of divisor")
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if node.minimum is .Some(m) {
+        if exact_cmp(en, m) is .Less {
+            record(mode, mut out, inst_ptr, node, "minimum", "value is less than minimum")
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if node.exclusive_minimum is .Some(m) {
+        if !(exact_cmp(en, m) is .Greater) {
+            record(
+                mode, mut out, inst_ptr, node, "exclusiveMinimum",
+                "value is not greater than exclusiveMinimum",
+            )
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if node.maximum is .Some(m) {
+        if exact_cmp(en, m) is .Greater {
+            record(mode, mut out, inst_ptr, node, "maximum", "value exceeds maximum")
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if node.exclusive_maximum is .Some(m) {
+        if !(exact_cmp(en, m) is .Less) {
+            record(
+                mode, mut out, inst_ptr, node, "exclusiveMaximum",
+                "value is not less than exclusiveMaximum",
+            )
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    ok
+}
+
+priv fn eval_string(
+    c: Compiled,
+    node: Node,
+    s: str,
+    inst_ptr: str,
+    mode: RecordMode,
+    mut out: Vec<Violation>,
+) -> bool {
+    let ok: bool = true
+    if node.min_length is .Some(_) || node.max_length is .Some(_) {
+        let count = std.text.char_count(s)
+        if node.min_length is .Some(lo) {
+            if count < lo {
+                record(
+                    mode, mut out, inst_ptr, node, "minLength",
+                    "string length ${count} is less than ${lo}",
+                )
+                ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+        if node.max_length is .Some(hi) {
+            if count > hi {
+                record(
+                    mode, mut out, inst_ptr, node, "maxLength",
+                    "string length ${count} exceeds ${hi}",
+                )
+                ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+    }
+    if node.pattern_idx is .Some(idx) {
+        if !regex.is_match(c.matchers[idx.to_u64()], s) {
+            record(mode, mut out, inst_ptr, node, "pattern", "string does not match pattern")
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if c.options.format is .Assert {
+        if node.format is .Some(fmt) {
+            if !check_format(fmt, s) {
+                record(
+                    mode, mut out, inst_ptr, node, "format",
+                    "string does not match format '${fmt}'",
+                )
+                ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+    }
+    ok
+}
+
+priv fn eval_array(
+    c: Compiled,
+    node: Node,
+    val: std.json.Value,
+    inst_ptr: str,
+    depth: u64,
+    mode: RecordMode,
+    amode: AnnMode,
+    mut st: EvalState,
+    mut out: Vec<Violation>,
+    mut ann: EvalAnn,
+) -> bool {
+    let n = val.len()
+    let ok: bool = true
+    if node.min_items is .Some(lo) {
+        if n < lo {
+            record(mode, mut out, inst_ptr, node, "minItems", "array has fewer than ${lo} items")
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if node.max_items is .Some(hi) {
+        if n > hi {
+            record(mode, mut out, inst_ptr, node, "maxItems", "array has more than ${hi} items")
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if node.unique_items && n > 1 {
+        let dup: bool = false
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if st.steps_left == 0 {
+                    st.limit_hit = .Some(.Steps)
+                    return false
+                }
+                st.steps_left -= 1
+                if val.at_view(i) is .Some(ai) {
+                    if val.at_view(j) is .Some(aj) {
+                        if json_equal(ai, aj) {
+                            dup = true
+                            break
+                        }
+                    }
+                }
+            }
+            if dup { break }
+        }
+        if dup {
+            record(mode, mut out, inst_ptr, node, "uniqueItems", "array items are not unique")
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    let plen = node.prefix_items.len()
+    let pcount = std.num.min<u64>(plen, n)
+    for i in 0..pcount {
+        if amode is .Track { let _ = ann.items.insert(i) }
+        if val.at_view(i) is .Some(elem) {
+            let sub_ann = ann_new()
+            if !eval_node(
+                c, node.prefix_items[i], elem, pointer_child(inst_ptr, "${i}"),
+                depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
+            ) {
+                ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+    }
+    if node.items is .Some(iid) {
+        if (amode is .Track) && n > plen {
+            ann.all_items = true
+        }
+        for i in plen..n {
+            if val.at_view(i) is .Some(elem) {
+                let sub_ann = ann_new()
+                if !eval_node(
+                    c, iid, elem, pointer_child(inst_ptr, "${i}"),
+                    depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
+                ) {
+                    ok = false
+                    if mode is .Quiet { return false }
+                }
+            }
+        }
+    }
+    if node.contains is .Some(cid) {
+        let matched: u64 = 0
+        let dummy: Vec<Violation> = []
+        for i in 0..n {
+            if val.at_view(i) is .Some(elem) {
+                let sub_ann = ann_new()
+                if eval_node(
+                    c, cid, elem, pointer_child(inst_ptr, "${i}"),
+                    depth + 1, .Quiet, .Skip, mut st, mut dummy, mut sub_ann,
+                ) {
+                    matched += 1
+                    if amode is .Track { let _ = ann.items.insert(i) }
+                }
+            }
+        }
+        let min_c = node.min_contains ?? 1u64
+        if matched < min_c {
+            record(
+                mode, mut out, inst_ptr, node, "contains",
+                "array matched ${matched} items, expected at least ${min_c}",
+            )
+            ok = false
+            if mode is .Quiet { return false }
+        }
+        if node.max_contains is .Some(max_c) {
+            if matched > max_c {
+                record(
+                    mode, mut out, inst_ptr, node, "maxContains",
+                    "array matched ${matched} items, expected at most ${max_c}",
+                )
+                ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+    }
+    ok
+}
+
+priv fn eval_object(
+    c: Compiled,
+    node: Node,
+    val: std.json.Value,
+    inst_ptr: str,
+    depth: u64,
+    mode: RecordMode,
+    amode: AnnMode,
+    mut st: EvalState,
+    mut out: Vec<Violation>,
+    mut ann: EvalAnn,
+) -> bool {
+    let n = val.len()
+    let ok: bool = true
+    if node.min_properties is .Some(lo) {
+        if n < lo {
+            record(
+                mode, mut out, inst_ptr, node, "minProperties",
+                "object has fewer than ${lo} properties",
+            )
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    if node.max_properties is .Some(hi) {
+        if n > hi {
+            record(
+                mode, mut out, inst_ptr, node, "maxProperties",
+                "object has more than ${hi} properties",
+            )
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    for i in 0..node.required.len() {
+        let req = node.required[i]
+        if val.get_view(req) is .None {
+            record(
+                mode, mut out, inst_ptr, node, "required",
+                "missing required property '${req}'",
+            )
+            ok = false
+            if mode is .Quiet { return false }
+        }
+    }
+    for i in 0..node.dependent_required.len() {
+        let (trigger, reqs) = node.dependent_required[i]
+        if val.get_view(trigger) is .Some(_) {
+            for j in 0..reqs.len() {
+                let r = reqs[j]
+                if val.get_view(r) is .None {
+                    record(
+                        mode, mut out, inst_ptr, node, "dependentRequired",
+                        "property '${trigger}' requires '${r}'",
+                    )
+                    ok = false
+                    if mode is .Quiet { return false }
+                }
+            }
+        }
+    }
+
+    let has_add = node.additional_properties is .Some(_)
+    let local_matched = std.BTreeSet.new<str>()
+    for i in 0..node.properties.len() {
+        let (k, sid) = node.properties[i]
+        if val.get_view(k) is .Some(pv) {
+            if has_add { let _ = local_matched.insert(k.clone()) }
+            if amode is .Track { let _ = ann.props.insert(k.clone()) }
+            let sub_ann = ann_new()
+            if !eval_node(
+                c, sid, pv, pointer_child(inst_ptr, k),
+                depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
+            ) {
+                ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+    }
+
+    let need_keys = node.pattern_properties.len() > 0
+        || has_add
+        || node.property_names is .Some(_)
+    if need_keys {
+        let keys = sorted_object_keys(val)
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if node.property_names is .Some(pnid) {
+                let kv = std.json.Value.Str { value: k.clone() }
+                let sub_ann = ann_new()
+                if !eval_node(
+                    c, pnid, kv, pointer_child(inst_ptr, k),
+                    depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
+                ) {
+                    ok = false
+                    if mode is .Quiet { return false }
+                }
+            }
+            for j in 0..node.pattern_properties.len() {
+                let pp = node.pattern_properties[j]
+                if regex.is_match(c.matchers[pp.matcher_idx.to_u64()], k) {
+                    if has_add { let _ = local_matched.insert(k.clone()) }
+                    if amode is .Track { let _ = ann.props.insert(k.clone()) }
+                    if val.get_view(k) is .Some(pv) {
+                        let sub_ann = ann_new()
+                        if !eval_node(
+                            c, pp.schema, pv, pointer_child(inst_ptr, k),
+                            depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
+                        ) {
+                            ok = false
+                            if mode is .Quiet { return false }
+                        }
+                    }
+                }
+            }
+            if node.additional_properties is .Some(aid) {
+                if !local_matched.contains(k) {
+                    if amode is .Track { let _ = ann.props.insert(k.clone()) }
+                    if val.get_view(k) is .Some(pv) {
+                        let sub_ann = ann_new()
+                        if !eval_node(
+                            c, aid, pv, pointer_child(inst_ptr, k),
+                            depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
+                        ) {
+                            ok = false
+                            if mode is .Quiet { return false }
+                        }
+                    }
+                }
+            }
+        }
+        if has_add && (amode is .Track) {
+            ann.all_props = true
+        }
+    }
+
+    for i in 0..node.dependent_schemas.len() {
+        let (trigger, sid) = node.dependent_schemas[i]
+        if val.get_view(trigger) is .Some(_) {
+            let sub_ann = ann_new()
+            if eval_node(
+                c, sid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann,
+            ) {
+                if amode is .Track { ann_merge(mut ann, sub_ann) }
+            } else {
+                ok = false
+                if mode is .Quiet { return false }
+            }
+        }
+    }
+    ok
+}
+
+/// Opt-in `format` checks reusing canonical `std` and `regex` parsers.
+/// Unknown formats succeed per JSON Schema Draft 2020-12.
+priv fn check_format(fmt: str, s: str) -> bool {
+    match fmt {
+        "uuid" => {
+            let _ = std.Uuid.parse(s) catch { std.Malformed { .. } => return false }
+            true
+        },
+        "date" => {
+            let _ = std.time.parse_date(s) catch { std.Malformed { .. } => return false }
+            true
+        },
+        "date-time" => {
+            let _ = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return false }
+            true
+        },
+        "ipv4" => {
+            let addr = std.sys.SocketAddr.parse_ip(s, 0u16) catch {
+                std.Malformed { .. } => return false,
+            }
+            addr is .V4 { .. }
+        },
+        "ipv6" => {
+            let addr = std.sys.SocketAddr.parse_ip(s, 0u16) catch {
+                std.Malformed { .. } => return false,
+            }
+            addr is .V6 { .. }
+        },
+        "uri" => {
+            let _ = std.url.parse(s) catch { std.Malformed { .. } => return false }
+            true
+        },
+        "json-pointer" => {
+            let _ = parse_pointer(s) catch {
+                PointerError.External
+                | PointerError.NotPointer
+                | PointerError.BadPercent
+                | PointerError.BadTilde
+                | PointerError.MissingSlash => return false,
+            }
+            true
+        },
+        "regex" => {
+            let _ = regex.Matcher.compile(s, regex.CompileOptions { budget: .Runtime }) catch {
+                regex.Refused { .. } => return false,
+            }
+            true
+        },
+        _ => true,
+    }
+}
