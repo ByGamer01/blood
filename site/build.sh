@@ -4,7 +4,7 @@
 set -eu
 
 BLOOD_WEB_REPO="${BLOOD_WEB_REPO:-https://github.com/anomalyco/blood-web.git}"
-BLOOD_WEB_REV="${BLOOD_WEB_REV:-3f1b2592314d5529a44578bd515bc5dcc8f164f1}"
+BLOOD_WEB_REV="${BLOOD_WEB_REV:-35f0f90ccf02c1cb8af679c9c0a38637caad9256}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 BLOOD_DB="${BLOOD_DB:-target/blood-store}"
 BASE_PATH="${BASE_PATH:-}"
@@ -13,7 +13,8 @@ cd "$(dirname "$0")"
 
 if [ ! -d .blood-web/pkg/web ]; then
   if [ -n "${BLOOD_WEB_DIR:-}" ]; then
-    ln -s "$BLOOD_WEB_DIR" .blood-web
+    rm -rf .blood-web
+    cp -R "$BLOOD_WEB_DIR" .blood-web
   else
     rm -rf .blood-web
     git init -q .blood-web
@@ -35,11 +36,11 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
   "$BLOOD_BIN" --db "$BLOOD_DB" test --engine native app/parity_tests.blood
 fi
 
-"$BLOOD_BIN" --db "$BLOOD_DB" build bl_app.root -o target/page.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+"$BLOOD_BIN" --db "$BLOOD_DB" build bl_app.bw_call -o target/page.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 "$BLOOD_BIN" --db "$BLOOD_DB" build bl_worker.root -o target/server.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 "$BLOOD_BIN" --db "$BLOOD_DB" build bl_seq.root -o target/seq.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 "$BLOOD_BIN" --db "$BLOOD_DB" build bl_anime_seq.root -o target/anime-seq.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
-"$BLOOD_BIN" --db "$BLOOD_DB" build bl_req.root -o target/requiem.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+"$BLOOD_BIN" --db "$BLOOD_DB" build bl_req.bw_call -o target/requiem.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 "$BLOOD_BIN" --db "$BLOOD_DB" build bl_site.main -o target/site-build
 
 rm -rf dist
