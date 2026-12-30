@@ -17,10 +17,13 @@ priv fn migration_read_error_parts(err: MigrationReadError) -> (str, str) {
 priv struct LoadedMigration { priv path: str, priv migration: blood.rewrite.Migration, priv identity: Option<std.sys.FileId> }
 priv struct PlannedFile {
     priv edits: Vec<blood.rewrite.SpanEdit> = []
+    /// Planned `bytes-to-vec` edits; offsets refer to the post-`.Rename` text.
+    priv bytes_to_vec_edits: Vec<blood.rewrite.SpanEdit> = []
     /// Sequential `.Replace` edit passes; each pass's offsets refer to the prior pass's output
-    /// (starting from the post-`.Rename` text).
+    /// (starting from the post-`.Rename`/post-`bytes-to-vec` text).
     priv replace_passes: Vec<Vec<blood.rewrite.SpanEdit>> = []
-    /// Verified `leading-dot` edits; offsets refer to post-`.Rename`/post-`.Replace` text.
+    /// Verified `leading-dot` edits; offsets refer to post-`.Rename`, post-`bytes-to-vec`,
+    /// and post-`.Replace` text.
     priv leading_dot_edits: Vec<blood.rewrite.SpanEdit> = []
     priv notes: Vec<blood.rewrite.Migration.Note> = []
 }
@@ -733,19 +736,6 @@ priv fn to_blocked_json(path: str, text: str, at: Option<u64>, symbol: str, mess
     RewriteBlockedJson { path: path.clone(), line, col, symbol: sym, message: message.clone() }
 }
 
-priv fn unshift_through_edits(edits: [blood.rewrite.SpanEdit], new_pos: u64) -> u64 {
-    let src_at: u64 = 0
-    let out_at: u64 = 0
-    for e in edits {
-        let new_lo = out_at + (e.lo - src_at)
-        let new_hi = new_lo + e.after.len()
-        if new_hi <= new_pos { src_at = e.hi; out_at = new_hi; continue }
-        if new_lo <= new_pos { return e.lo }
-        break
-    }
-    src_at + (new_pos - out_at)
-}
-
 priv fn fault_offset(lf: blood.ingest.LocatedFault) -> Option<u64> {
     let has_span = lf.span.lo < lf.span.hi
     if lf.diags.len() > 0 && lf.diags[0].site is .Text { lo, hi } {
@@ -770,7 +760,7 @@ priv fn fault_to_blocked(
     let .Upsert { unit } = ops[oi] else { return to_blocked_json(path, "", .None, "", msg) }
     let orig_off: Option<u64> = match fault_offset(lf) {
         .Some(off) => match drafts.get_view(oi) {
-            .Some(fp) => .Some(unshift_through_edits(fp.edits.view_of(), off))
+            .Some(fp) => .Some(blood.rewrite.unshift_span_offset(fp.edits.view_of(), off))
             .None => .Some(off)
         }
         .None => .None
