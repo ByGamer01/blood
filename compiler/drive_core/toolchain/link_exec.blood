@@ -11,6 +11,8 @@ pub struct LinkReceipt {
     objects: u64
     link_ms: u64
     pub warnings: Vec<str> = []
+    /// External linker flags a host binary must pass when linking a `StaticLib` archive.
+    pub link_flags: Vec<str> = []
 }
 
 /// Link `plan` with the native objects and library inputs `inputs` names: cc reads the object

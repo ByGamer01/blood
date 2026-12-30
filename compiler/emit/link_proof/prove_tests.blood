@@ -669,3 +669,34 @@ test "prove_native_inputs folds init_sections for previously hashed ELF implicit
         assert cyc.init_sections is .Unknown { .. }
     }
 }
+
+test "prove_native_inputs for StaticLib allows external libs and Apple frameworks while tracking lib_dirs" {
+    provide { std.os.Libc } {
+        let cc_elf = CcIdentity { version: "clang-21", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+        let ld_script = std.bytes.of_str("/* GNU ld script */\nGROUP ( /lib/libm.so.6 )\n")
+        let mem = blood.drive_core.mem_files()
+        // System GNU ld script (like glibc libm.so) does not block a StaticLib proof.
+        blood.drive_core.disk_replace(mut mem, "/usr/lib/x86_64-linux-gnu/libm.so", ld_script)?
+        let sp = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["m", "optional=X11"], lib_dirs: ["/u"], ld_flags: ["-pthread"] } }
+        let .Some(p0) = prove_native_inputs(sp, .Release, .StaticLib, "", "/objs", "clang", cc_elf, mut mem) else { assert false; return }
+        assert prove_native_inputs(sp, .Release, .Executable, "", "/objs", "clang", cc_elf, mut mem) is .None
+
+        // Adding a static `.a` or shadowing `.so` inside `lib_dirs` invalidates the StaticLib proof.
+        blood.drive_core.disk_replace(mut mem, "/u/libm.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "m1"))?
+        let .Some(p1) = prove_native_inputs(sp, .Release, .StaticLib, "", "/objs", "clang", cc_elf, mut mem) else { assert false; return }
+        assert !p1.input_digest.eq(p0.input_digest)
+        blood.drive_core.disk_replace(mut mem, "/u/libm.so", make_elf64(3u16, ".text", 1u32, 0u64, 0u16))?
+        let .Some(p2) = prove_native_inputs(sp, .Release, .StaticLib, "", "/objs", "clang", cc_elf, mut mem) else { assert false; return }
+        assert !p2.input_digest.eq(p1.input_digest) && !p2.input_digest.eq(p0.input_digest)
+
+        // Apple frameworks are accepted and bound in the digest on Mach-O, refused on ELF.
+        let cc_mac = CcIdentity { version: "clang-21", target: "arm64-apple-darwin", flags: ["-O0"] }
+        let fw_a = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { frameworks: ["CoreFoundation"] } }
+        let fw_b = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { frameworks: ["AudioToolbox"] } }
+        let mac_mem = blood.drive_core.mem_files()
+        let .Some(pa) = prove_native_inputs(fw_a, .Release, .StaticLib, "", "/objs", "clang", cc_mac, mut mac_mem) else { assert false; return }
+        let .Some(pb) = prove_native_inputs(fw_b, .Release, .StaticLib, "", "/objs", "clang", cc_mac, mut mac_mem) else { assert false; return }
+        assert !pa.input_digest.eq(pb.input_digest)
+        assert prove_native_inputs(fw_a, .Release, .StaticLib, "", "/objs", "clang", cc_elf, mut mac_mem) is .None
+    }
+}

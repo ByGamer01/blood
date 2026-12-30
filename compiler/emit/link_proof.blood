@@ -731,6 +731,7 @@ priv fn lp_stage_and_publish_output(
         objects: staged_link.objects,
         link_ms: staged_link.link_ms,
         warnings: staged_link.warnings,
+        link_flags: staged_link.link_flags,
     }
     (final_link, out_receipt)
 }

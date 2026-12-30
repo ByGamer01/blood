@@ -398,9 +398,10 @@ priv fn lp_hash_system_toolchain(
                 .None => native_field(mut m, "prelink-lld:none")
             }
             // Plain (unprefixed, non-LTO) ELF staticlibs bundling `.a` libs from `lib_dirs` run
-            // `elf_staticlib_ld_program(..., false)`; hash it when `libs` is non-empty so existing
-            // no-lib `StaticLib` digests stay unchanged while covering hosts without `objcopy`/`lld`.
-            if pf.ins.libs.len() > 0 {
+            // `elf_staticlib_ld_program(..., false)`; hash it when both `libs` and `lib_dirs` are
+            // non-empty so external-only and no-lib `StaticLib` digests skip it while covering
+            // hosts without `objcopy`/`lld` whenever bundling is possible.
+            if pf.ins.libs.len() > 0 && pf.ins.lib_dirs.len() > 0 {
                 match blood.drive_core.elf_staticlib_ld_program(pf.parsed_target, pf.eff_cc, false) {
                     .Some(ldp) => {
                         let .Some(lh) = tool_content(cache_dir, ldp.path, "elf-bundle-ld") else { return .None }
@@ -812,6 +813,27 @@ priv fn lp_hash_libraries(
     drain_elf_deplibs(pf, ldirs, 0u64, mut disk, mut ist, mut m)
 }
 
+/// A `StaticLib` never runs a final linker: it only probes `pf.ins.lib_dirs` for each plain
+/// `pf.ins.libs` entry (bundling a regular `.a`, leaving shared-shadowed and absent entries for the
+/// host linker). Probe `pf.ins.lib_dirs` with `allow_unresolved: true` so every negative candidate
+/// and bundled `.a` is hashed (adding a `.a` or shadowing shared lib later invalidates the proof)
+/// without failing on system GNU ld scripts (such as glibc `libm.so`) or host-only libraries.
+/// `optional=` entries, `ld_flags` `-l`, and `.deplibs` are never bundled; their declarations stay
+/// bound via `spec_digest` and `link_plan_args`.
+priv fn lp_hash_staticlib_libraries(
+    pf: LpPreflight, mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    let ldirs: Vec<str> = []
+    lp_extend_unique(mut ldirs, pf.ins.lib_dirs)
+    for l in pf.ins.libs {
+        if blood.drive_core.link_optional_lib_name(l) is .Some(_) { continue }
+        if !lp_search_chain(pf, "l", l, ldirs, lp_lib_cands(l, pf.lib_os), true, mut disk, mut ist, mut m) {
+            return false
+        }
+    }
+    true
+}
+
 /// Drain transitive ELF `.deplibs` entries starting at `start_idx` (archives resolved here may push
 /// more), failing closed past 256 total entries. Init-section folding for dependencies reachable
 /// from implicit-library hits is handled solely by [[fold_implicit_deplib_inits]].
@@ -1186,7 +1208,11 @@ pub fn prove_native_inputs(
     let .Some(ld) = lp_hash_ld_flags(pf, mut disk, mut ist, mut m) else { return .None }
 
     let dirs = lp_resolve_search_dirs(pf, tc.win_tc_lib_dirs, ld.user_ldirs, is_system)
-    if !lp_hash_libraries(pf, dirs.ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) { return .None }
+    if kind is .StaticLib {
+        if !lp_hash_staticlib_libraries(pf, mut disk, mut ist, mut m) { return .None }
+    } else if !lp_hash_libraries(pf, dirs.ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
+        return .None
+    }
     if pf.windows && !lp_hash_win_crt_libs(pf, dirs.win_sys_ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
         return .None
     }
@@ -1196,7 +1222,11 @@ pub fn prove_native_inputs(
     if (pf.elf || pf.apple) && !(kind is .StaticLib) && !lp_hash_posix_implicit_libs(pf, kind, tc.resolved_cc, dirs.ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
         return .None
     }
-    if !lp_hash_frameworks(pf, dirs.apple_sdk, mut ld.fdirs, ld.extra_ld_frameworks, mut disk, mut ist, mut m) {
+    if kind is .StaticLib {
+        if !pf.apple && (ld.extra_ld_frameworks.len() > 0 || pf.ins.frameworks.len() > 0) {
+            return .None
+        }
+    } else if !lp_hash_frameworks(pf, dirs.apple_sdk, mut ld.fdirs, ld.extra_ld_frameworks, mut disk, mut ist, mut m) {
         return .None
     }
 
