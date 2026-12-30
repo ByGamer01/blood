@@ -30,8 +30,8 @@ priv fn ann_merge(mut dst: EvalAnn, src: EvalAnn) {
         dst.all_props = true
     } else if !dst.all_props {
         let ks = src.props.to_vec_cloned()
-        for i in 0..ks.len() {
-            let _ = dst.props.insert(ks[i].clone())
+        for k in move ks {
+            let _ = dst.props.insert(move k)
         }
     }
     if src.all_items {
@@ -126,14 +126,21 @@ priv fn record(
     }
     let inst_ptr = st.path_buf.to_str()
     let schema_ptr = ptr_format(c.ptrs, node.ptr_id)
-    let added = inst_ptr.len() + schema_ptr.len() + keyword.len() + message.len()
+    let a1 = inst_ptr.len().checked_add(schema_ptr.len()) ?? std.u64.MAX
+    let a2 = a1.checked_add(keyword.len()) ?? std.u64.MAX
+    let added = a2.checked_add(message.len()) ?? std.u64.MAX
+    let next_bytes = st.violation_bytes.checked_add(added) ?? std.u64.MAX
+    if out.len() > 0 && next_bytes > st.max_violation_bytes {
+        st.stop_collect = true
+        return
+    }
     out.push(Violation {
         instance_pointer: inst_ptr,
         schema_pointer: schema_ptr,
         keyword: keyword.clone(),
         message: message.clone(),
     })
-    st.violation_bytes = st.violation_bytes.checked_add(added) ?? std.u64.MAX
+    st.violation_bytes = next_bytes
     if out.len() >= st.max_violations || st.violation_bytes >= st.max_violation_bytes {
         st.stop_collect = true
     }
@@ -194,15 +201,15 @@ priv fn matches_type_mask(mask: u8, val: std.json.Value) -> bool {
         .List { .. } => (mask & TY_ARRAY) != 0u8,
         .Str { .. } => (mask & TY_STRING) != 0u8,
         .Number { value } => {
-            if (mask & TY_NUMBER) != 0u8 {
-                return true
+            let want_num = (mask & TY_NUMBER) != 0u8
+            let want_int = (mask & TY_INTEGER) != 0u8
+            if !want_num && !want_int {
+                return false
             }
-            if (mask & TY_INTEGER) != 0u8 {
-                if parse_exact_num(value.text) is .Some(en) {
-                    return exact_is_integer(en)
-                }
+            match parse_exact_num(value.text) {
+                .Some(en) => want_num || exact_is_integer(en),
+                .None => false,
             }
-            false
         },
     }
 }
@@ -239,6 +246,34 @@ priv fn find_sorted_str(items: [str], key: str) -> Option<u64> {
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         match items[mid].cmp(key) {
+            .Equal => return .Some(mid),
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+priv fn find_sorted_dep_req(items: [(str, Vec<str>)], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match items[mid].0.cmp(key) {
+            .Equal => return .Some(mid),
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+priv fn find_sorted_prop_idx(items: [(str, SchemaId)], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match items[mid].0.cmp(key) {
             .Equal => return .Some(mid),
             .Less => lo = mid + 1,
             .Greater => hi = mid,
@@ -317,20 +352,22 @@ priv fn eval_node(
     }
 
     if node.const_value is .Some(cv) {
-        if !json_equal(val, cv) {
+        let eq = json_equal(val, cv, depth, mut st)
+        if st.limit_hit is .Some(_) { return false }
+        if !eq {
             record(c, mode, mut st, mut out, node, "const", "value does not match const")
             mut_ok = false
             if should_bail(mode, st) { return false }
         }
     }
 
-    if node.enum_values is .Some(evs) {
-        let hit: bool = for i in 0..evs.len() {
-            if json_equal(val, evs[i]) { break true }
-        } else {
-            false
-        }
-        if !hit {
+    if node.enum_canon is .Some(eset) {
+        let scratch = std.text.Builder.with_capacity(64)
+        let ok_c = push_canonical(
+            mut scratch, val, depth, st.max_depth, mut st.steps_left, mut st.limit_hit,
+        )
+        if st.limit_hit is .Some(_) { return false }
+        if !ok_c || !eset.contains(scratch.to_str()) {
             record(c, mode, mut st, mut out, node, "enum", "value is not in enum")
             mut_ok = false
             if should_bail(mode, st) { return false }
@@ -556,10 +593,14 @@ priv fn eval_number(
     }
     let ok: bool = true
     if node.multiple_of is .Some(m) {
-        if !exact_is_multiple_of(en, m) {
-            record(c, mode, mut st, mut out, node, "multipleOf", "not a multiple of divisor")
-            ok = false
-            if should_bail(mode, st) { return false }
+        match exact_is_multiple_of(en, m, mut st) {
+            .Some(true) => (),
+            .Some(false) => {
+                record(c, mode, mut st, mut out, node, "multipleOf", "not a multiple of divisor")
+                ok = false
+                if should_bail(mode, st) { return false }
+            },
+            .None => return false,
         }
     }
     if node.minimum is .Some(m) {
@@ -685,7 +726,12 @@ priv fn eval_array(
         let scratch = std.text.Builder.with_capacity(64)
         let dup: bool = for i in 0..n {
             scratch.clear()
-            if !push_canonical(mut scratch, items.get(i), mut st) {
+            if !push_canonical(
+                mut scratch, items.get(i), depth + 1, st.max_depth,
+                mut st.steps_left, mut st.limit_hit,
+            ) {
+                if st.limit_hit is .Some(_) { return false }
+                record(c, mode, mut st, mut out, node, "uniqueItems", "malformed JSON number")
                 return false
             }
             if !seen.insert(scratch.to_str()) {
@@ -827,13 +873,13 @@ priv fn eval_object(
                 }
             }
             if has_dep_req {
-                for d in 0..node.dependent_required.len() {
-                    if node.dependent_required[d].0 == k { dep_req_hit[d] = true }
+                if find_sorted_dep_req(node.dependent_required.view_of(), k) is .Some(di) {
+                    dep_req_hit[di] = true
                 }
             }
             if has_dep_sch {
-                for d in 0..node.dependent_schemas.len() {
-                    if node.dependent_schemas[d].0 == k { dep_sch_hit[d] = true }
+                if find_sorted_prop_idx(node.dependent_schemas.view_of(), k) is .Some(di) {
+                    dep_sch_hit[di] = true
                 }
             }
             if node.property_names is .Some(pnid) {
@@ -856,6 +902,11 @@ priv fn eval_object(
             }
             if has_pat {
                 for j in 0..node.pattern_properties.len() {
+                    if st.steps_left == 0 {
+                        st.limit_hit = .Some(.Steps)
+                        return false
+                    }
+                    st.steps_left -= 1
                     let pp = node.pattern_properties[j]
                     if regex.is_match(c.matchers[pp.matcher_idx.to_u64()], k) {
                         matched = true
@@ -894,18 +945,34 @@ priv fn eval_object(
     }
 
     if has_dep_req {
-        for d in 0..node.dependent_required.len() {
-            if dep_req_hit[d] {
-                let (trigger, reqs) = node.dependent_required[d]
-                for j in 0..reqs.len() {
-                    let r = reqs[j]
-                    if val.get_view(r) is .None {
-                        record(
-                            c, mode, mut st, mut out, node, "dependentRequired",
-                            "property '${trigger}' requires '${r}'",
-                        )
-                        ok = false
-                        if should_bail(mode, st) { return false }
+        let any_dep: bool = for d in 0..dep_req_hit.len() {
+            if dep_req_hit[d] { break true }
+        } else {
+            false
+        }
+        if any_dep {
+            let present = std.BTreeSet.new<str>()
+            for i in 0..n {
+                let _ = present.insert(keys.get(i).clone())
+            }
+            for d in 0..node.dependent_required.len() {
+                if dep_req_hit[d] {
+                    let (trigger, reqs) = node.dependent_required[d]
+                    for j in 0..reqs.len() {
+                        if st.steps_left == 0 {
+                            st.limit_hit = .Some(.Steps)
+                            return false
+                        }
+                        st.steps_left -= 1
+                        let r = reqs[j]
+                        if !present.contains(r) {
+                            record(
+                                c, mode, mut st, mut out, node, "dependentRequired",
+                                "property '${trigger}' requires '${r}'",
+                            )
+                            ok = false
+                            if should_bail(mode, st) { return false }
+                        }
                     }
                 }
             }
@@ -958,7 +1025,11 @@ priv fn check_format(fmt: str, s: str) -> bool {
             addr is .V6 { .. }
         },
         "uri" => {
-            let _ = std.url.parse(s) catch { std.Malformed { .. } => return false }
+            // RFC 3986 URIs are strictly ASCII; `parse_view` rejects WHATWG laxness.
+            for i in 0..s.len() {
+                if s.byte(i) >= 128u8 { return false }
+            }
+            let _ = std.url.parse_view(s) catch { std.Malformed { .. } => return false }
             true
         },
         "json-pointer" => {

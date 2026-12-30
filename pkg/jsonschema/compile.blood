@@ -16,6 +16,7 @@ priv struct Compiler {
     priv nodes: Vec<Node>
     priv matchers: Vec<regex.Matcher>
     priv by_loc: std.BTreeMap<u64, SchemaId>
+    priv scanned: u64 = 0
     priv has_dynamic_ref: bool = false
 }
 
@@ -63,11 +64,13 @@ pub fn Registry.compile(
     let root_res = add_doc_resource(mut c, 0u32, "", root)?
 
     let reg_entries = r.entries.entries_cloned()
-    for i in 0..reg_entries.len() {
-        let (uri, doc) = reg_entries[i]
+    for (uri, doc) in move reg_entries {
+        if c.docs.len() >= std.u32.MAX.to_u64() {
+            fail cerr_at(c, .LimitExceeded, 0u32, "registry document count exceeds u32.MAX")
+        }
         let didx = c.docs.len().to_u32()
-        c.docs.push(doc.clone())
         let _ = add_doc_resource(mut c, didx, uri, doc)?
+        c.docs.push(move doc)
     }
 
     let root_id = compile_node(mut c, 0u32, root_res, root, 0u32, 0)?
@@ -136,6 +139,11 @@ priv fn resolve_uri(base: str, reference: str) -> str {
         }
         return strip_fragment(u.href())
     }
+    // Preserve protocol-relative (`//...`) and root-relative (`/...`) references
+    // without fabricating an `https:` scheme or stripping a leading slash.
+    if ref_clean.starts_with("//") || ref_clean.starts_with("/") {
+        return ref_clean
+    }
     let synth = "${REL_BASE_PREFIX}${base}"
     let u = std.url.resolve(synth, ref_clean) catch {
         std.Malformed { .. } => return ref_clean,
@@ -144,7 +152,7 @@ priv fn resolve_uri(base: str, reference: str) -> str {
     if href.starts_with(REL_BASE_PREFIX) {
         href[REL_BASE_PREFIX.len()..href.len()].clone()
     } else {
-        href
+        ref_clean
     }
 }
 
@@ -203,6 +211,11 @@ priv fn scan_identifiers(
     if !val.is_object() {
         return
     }
+    let node_cap = std.num.min<u64>(c.options.max_nodes, std.u32.MAX.to_u64())
+    if c.scanned >= node_cap {
+        fail cerr_at(c, .LimitExceeded, ptr_id, "schema node count exceeds ${node_cap}")
+    }
+    c.scanned += 1
     let cur_res: u32 = parent_res
     if ptr_id != 0u32 {
         if val.get_view("$$id") is .Some(iv) {
@@ -253,11 +266,13 @@ priv fn scan_identifiers(
         if val.get_view(k) is .Some(mv) {
             if mv is .Object { keys, values } {
                 let n = std.num.min<u64>(keys.len(), values.len())
+                let pairs = sorted_object_indices(keys, n)
                 let mid = ptr_intern(mut c.ptrs, ptr_id, k)
-                for j in 0..n {
-                    let sub = values.get(j)
+                for j in 0..pairs.len() {
+                    let (sk, idx) = pairs[j]
+                    let sub = values.get(idx)
                     if sub.is_object() {
-                        let cid = ptr_intern(mut c.ptrs, mid, keys.get(j))
+                        let cid = ptr_intern(mut c.ptrs, mid, sk)
                         scan_identifiers(mut c, doc_idx, cur_res, sub, cid, depth + 1)?
                     }
                 }
@@ -302,8 +317,9 @@ priv fn reserve_node(
     res_id: u32,
     ptr_id: u32,
 ) -> SchemaId fails { Error } {
-    if c.nodes.len() >= c.options.max_nodes {
-        fail cerr_at(c, .LimitExceeded, ptr_id, "schema node count exceeds ${c.options.max_nodes}")
+    let node_cap = std.num.min<u64>(c.options.max_nodes, std.u32.MAX.to_u64())
+    if c.nodes.len() >= node_cap {
+        fail cerr_at(c, .LimitExceeded, ptr_id, "schema node count exceeds ${node_cap}")
     }
     let id = SchemaId { raw: c.nodes.len().to_u32() }
     c.nodes.push(Node { ptr_id, resource_id: res_id })
@@ -491,13 +507,31 @@ priv fn compile_node(
         if !ev.is_array() {
             fail cerr_kw(c, .InvalidKeyword, ptr_id, "enum", "'enum' must be an array")
         }
-        let vals: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(ev.len())
+        let set = std.BTreeSet.new<str>()
+        let scratch = std.text.Builder.with_capacity(64)
+        let steps: u64 = c.options.max_steps
+        let hit: Option<LimitKind> = .None
         for i in 0..ev.len() {
             if ev.at_view(i) is .Some(item) {
-                vals.push(item.to_owned())
+                scratch.clear()
+                if !push_canonical(
+                    mut scratch, item, 0, c.options.max_depth, mut steps, mut hit,
+                ) {
+                    if hit is .Some(_) {
+                        fail cerr_kw(
+                            c, .LimitExceeded, ptr_id, "enum",
+                            "'enum' exceeds depth or step limit",
+                        )
+                    }
+                    fail cerr_kw(
+                        c, .InvalidKeyword, ptr_id, "enum",
+                        "'enum' contains a malformed JSON number",
+                    )
+                }
+                let _ = set.insert(scratch.to_str())
             }
         }
-        node.enum_values = .Some(vals)
+        node.enum_canon = .Some(set)
     }
     if val.get_view("const") is .Some(cv) {
         node.const_value = .Some(cv.to_owned())
@@ -617,6 +651,15 @@ priv fn compile_node(
             }
         }
         node.required.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
+        if node.required.len() > 1 {
+            let dedup: Vec<str> = Vec.with_capacity<str>(node.required.len())
+            for i in 0..node.required.len() {
+                if i == 0 || node.required[i] != node.required[i - 1] {
+                    dedup.push(node.required[i].clone())
+                }
+            }
+            node.required = dedup
+        }
     }
     if val.get_view("properties") is .Some(v) {
         if v is .Object { keys, values } {
@@ -653,9 +696,17 @@ priv fn compile_node(
         }
     }
     if val.get_view("additionalProperties") is .Some(v) {
-        node.additional_properties = .Some(
-            compile_child(mut c, doc_idx, res_id, v, ptr_id, "additionalProperties", depth)?,
-        )
+        // OpenAPI 3.0 section 4.7.24 explicitly allows boolean `additionalProperties`.
+        if (c.options.dialect is .OpenApi3_0) && (v.as_bool() is .Some(flag)) {
+            let cid = ptr_intern(mut c.ptrs, ptr_id, "additionalProperties")
+            let aid = reserve_node(mut c, doc_idx, res_id, cid)?
+            c.nodes[aid.raw.to_u64()].kind = if flag { .AlwaysTrue } else { .AlwaysFalse }
+            node.additional_properties = .Some(aid)
+        } else {
+            node.additional_properties = .Some(
+                compile_child(mut c, doc_idx, res_id, v, ptr_id, "additionalProperties", depth)?,
+            )
+        }
     }
     if val.get_view("propertyNames") is .Some(v) {
         node.property_names = .Some(
@@ -773,6 +824,12 @@ priv fn compile_at_loc(
         return id
     }
     let tokens = ptr_tokens(c.ptrs, target_ptr)
+    if tokens.len() > c.options.max_depth {
+        fail cerr_kw(
+            c, .LimitExceeded, err_ptr, err_kw,
+            "reference pointer depth ${tokens.len()} exceeds ${c.options.max_depth}",
+        )
+    }
     let sub = lookup_pointer(c.docs[doc_idx.to_u64()], tokens.view_of()) ?? fail cerr_kw(
         c, .UnresolvedRef, err_ptr, err_kw, "unresolved reference '${ref_str}'",
     )

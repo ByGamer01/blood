@@ -43,15 +43,16 @@ priv fn u64_to_digits(x: u64) -> Vec<u8> {
 
 priv fn big_trim(mut d: Vec<u8>) {
     let lead: u64 = 0
-    while lead < d.len() && d[lead] == 0u8 {
+    let n = d.len()
+    while lead < n && d[lead] == 0u8 {
         lead += 1
     }
     if lead > 0 {
-        let kept: Vec<u8> = Vec.with_capacity<u8>(d.len() - lead)
-        for i in lead..d.len() {
-            kept.push(d[i])
+        let rem = n - lead
+        for i in 0..rem {
+            d[i] = d[i + lead]
         }
-        d = kept
+        d.truncate(rem)
     }
 }
 
@@ -242,28 +243,34 @@ priv fn parse_exact_num(text: str) -> Option<ExactNum> {
     } else if text.byte(i) == '+' {
         return .None
     }
+    // Strict RFC 8259 integer and fraction grammar (no `.5`, `1.`, or `01`).
+    if i >= n || text.byte(i) < '0' || text.byte(i) > '9' {
+        return .None
+    }
     let raw: Vec<u8> = Vec.with_capacity<u8>(std.num.min<u64>(n, 64))
-    let frac_digits: i64 = 0
-    let saw_dot: bool = false
-    let saw_digit: bool = false
-    while i < n {
-        let b = text.byte(i)
-        if b >= '0' && b <= '9' {
-            raw.push(b - '0')
-            saw_digit = true
-            if saw_dot {
-                frac_digits += 1
-            }
+    if text.byte(i) == '0' {
+        raw.push(0u8)
+        i += 1
+        if i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+            return .None
+        }
+    } else {
+        while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+            raw.push(text.byte(i) - '0')
             i += 1
-        } else if b == '.' && !saw_dot {
-            saw_dot = true
-            i += 1
-        } else {
-            break
         }
     }
-    if !saw_digit {
-        return .None
+    let frac_digits: i64 = 0
+    if i < n && text.byte(i) == '.' {
+        i += 1
+        if i >= n || text.byte(i) < '0' || text.byte(i) > '9' {
+            return .None
+        }
+        while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+            raw.push(text.byte(i) - '0')
+            frac_digits += 1
+            i += 1
+        }
     }
     let exp_part: BigExp = .Finite { val: 0 }
     if i < n && (text.byte(i) == 'e' || text.byte(i) == 'E') {
@@ -429,17 +436,22 @@ priv fn pow10_mod_big(digits: [u8], m: u64) -> u64 {
     res
 }
 
-/// Returns `true` iff `a` is an exact integer multiple of `b` (requires `b > 0`).
-priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum) -> bool {
-    if !exact_is_positive(b) { return false }
-    if exact_is_zero(a) { return true }
+/// Maximum digit-pair operations allowed in arbitrary-precision `multipleOf`.
+priv const MAX_BIG_DIV_WORK: u64 = 4_000_000
+
+/// Returns `.Some(true/false)` iff `a` is an exact integer multiple of `b` (`b > 0`),
+/// or `.None` when the division exceeds the bounded work budget (caller reports
+/// `LimitExceeded` so `not` never flips an undecided result).
+priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum, mut st: EvalState) -> Option<bool> {
+    if !exact_is_positive(b) { return .Some(false) }
+    if exact_is_zero(a) { return .Some(true) }
     // Neither `a.digits` nor `b.digits` has trailing zeros, so `a.exp10 < b.exp10`
     // would require `10` to divide `a.digits`, which is impossible.
     if exp_cmp(a.exp10, b.exp10) is .Less {
-        return false
+        return .Some(false)
     }
     if b.digits.len() == 1 && b.digits[0] == 1u8 {
-        return true
+        return .Some(true)
     }
     if digits_to_u64(b.digits.view_of()) is .Some(divisor) {
         let rem: u64 = 0
@@ -448,32 +460,35 @@ priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum) -> bool {
             let d = a.digits[i].to_u64() % divisor
             rem = if rem >= divisor - d { rem - (divisor - d) } else { rem + d }
         }
-        if rem == 0 { return true }
-        let p: u64 = match (a.exp10, b.exp10) {
-            (.Finite { val: av }, .Finite { val: bv }) => {
+        if rem == 0 { return .Some(true) }
+        let p: u64 = if a.exp10 is .Finite { val: av } {
+            if b.exp10 is .Finite { val: bv } {
                 let diff = if av >= 0 && bv < 0 {
                     av.to_u64() + i64_abs_u64(bv)
                 } else {
                     (av - bv).to_u64()
                 }
                 pow_mod_u64(10, diff, divisor)
-            },
-            _ => {
+            } else {
                 let sd = exp_diff_digits(a.exp10, b.exp10)
                 pow10_mod_big(sd.view_of(), divisor)
-            },
+            }
+        } else {
+            let sd = exp_diff_digits(a.exp10, b.exp10)
+            pow10_mod_big(sd.view_of(), divisor)
         }
-        return mul_mod_u64(rem, p, divisor) == 0
+        return .Some(mul_mod_u64(rem, p, divisor) == 0)
     }
-    let sd = exp_diff_digits(a.exp10, b.exp10)
-    let shift = digits_to_u64(sd.view_of()) ?? return false
-    if shift > 4096 {
-        return false
+    // Reduce `a.digits mod b.digits` first so exact multiples like `b * 10^5000` succeed.
+    let blen = b.digits.len()
+    let base_work = a.digits.len().checked_mul(blen) ?? std.u64.MAX
+    if base_work > MAX_BIG_DIV_WORK {
+        st.limit_hit = .Some(.Steps)
+        return .None
     }
     let rem: Vec<u8> = []
-    let total = a.digits.len() + shift
-    for i in 0..total {
-        let d = if i < a.digits.len() { a.digits[i] } else { 0u8 }
+    for i in 0..a.digits.len() {
+        let d = a.digits[i]
         if rem.len() > 0 || d != 0u8 {
             rem.push(d)
         }
@@ -481,7 +496,32 @@ priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum) -> bool {
             big_sub_in_place(mut rem, b.digits.view_of())
         }
     }
-    rem.len() == 0
+    if rem.len() == 0 {
+        return .Some(true)
+    }
+    let sd = exp_diff_digits(a.exp10, b.exp10)
+    let shift = match digits_to_u64(sd.view_of()) {
+        .Some(s) => s,
+        .None => {
+            st.limit_hit = .Some(.Steps)
+            return .None
+        },
+    }
+    let shift_work = shift.checked_mul(blen) ?? std.u64.MAX
+    if shift > 4096 || (base_work.checked_add(shift_work) ?? std.u64.MAX) > MAX_BIG_DIV_WORK {
+        st.limit_hit = .Some(.Steps)
+        return .None
+    }
+    for _ in 0..shift {
+        rem.push(0u8)
+        while big_ge(rem.view_of(), b.digits.view_of()) {
+            big_sub_in_place(mut rem, b.digits.view_of())
+        }
+        if rem.len() == 0 {
+            return .Some(true)
+        }
+    }
+    .Some(false)
 }
 
 priv fn push_exact_num_canon(mut b: std.text.Builder, en: ExactNum) {
@@ -513,17 +553,25 @@ priv fn push_exact_num_canon(mut b: std.text.Builder, en: ExactNum) {
 }
 
 /// Appends an injective, type-tagged, length-framed canonical representation of
-/// `val` under JSON Schema equality (used for O(n log n) `uniqueItems`).
+/// `val` under JSON Schema equality (used for O(n log n) `uniqueItems` and `enum`).
+/// Enforces `max_depth` and `steps_left`; returns `false` on limit or malformed number.
 priv fn push_canonical(
     mut b: std.text.Builder,
     val: std.json.Value,
-    mut st: EvalState,
+    depth: u64,
+    max_depth: u64,
+    mut steps_left: u64,
+    mut limit_hit: Option<LimitKind>,
 ) -> bool {
-    if st.steps_left == 0 {
-        st.limit_hit = .Some(.Steps)
+    if depth > max_depth {
+        limit_hit = .Some(.Depth)
         return false
     }
-    st.steps_left -= 1
+    if steps_left == 0 {
+        limit_hit = .Some(.Steps)
+        return false
+    }
+    steps_left -= 1
     match val {
         .Null => b.push_byte('n'),
         .Bool { value } => b.push_byte(if value { 't' } else { 'f' }),
@@ -535,12 +583,7 @@ priv fn push_canonical(
         },
         .Number { value } => match parse_exact_num(value.text) {
             .Some(en) => push_exact_num_canon(mut b, en),
-            .None => {
-                b.push_byte('r')
-                b.push_u64(value.text.len())
-                b.push_byte(':')
-                b.push_str(value.text)
-            },
+            .None => return false,
         },
         .List { items } => {
             let n = items.len()
@@ -548,7 +591,9 @@ priv fn push_canonical(
             b.push_u64(n)
             b.push_byte('[')
             for i in 0..n {
-                if !push_canonical(mut b, items.get(i), mut st) {
+                if !push_canonical(
+                    mut b, items.get(i), depth + 1, max_depth, mut steps_left, mut limit_hit,
+                ) {
                     return false
                 }
             }
@@ -566,7 +611,9 @@ priv fn push_canonical(
                 b.push_byte(':')
                 b.push_str(k)
                 b.push_byte('=')
-                if !push_canonical(mut b, values.get(idx), mut st) {
+                if !push_canonical(
+                    mut b, values.get(idx), depth + 1, max_depth, mut steps_left, mut limit_hit,
+                ) {
                     return false
                 }
             }
@@ -577,35 +624,51 @@ priv fn push_canonical(
 }
 
 /// JSON Schema instance equality (mathematical number equality, order-independent objects).
-priv fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+/// Bounded by `st.max_depth` and `st.steps_left`; malformed numbers fail closed (`false`).
+priv fn json_equal(
+    a: std.json.Value,
+    b: std.json.Value,
+    depth: u64,
+    mut st: EvalState,
+) -> bool {
+    if depth > st.max_depth {
+        st.limit_hit = .Some(.Depth)
+        return false
+    }
+    if st.steps_left == 0 {
+        st.limit_hit = .Some(.Steps)
+        return false
+    }
+    st.steps_left -= 1
     match a {
         .Null => b is .Null,
         .Bool { value: av } => match b {
             .Bool { value: bv } => av == bv,
-            .Null | .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => false,
+            .Null | .Number | .Str | .List | .Object => false,
         },
         .Str { value: av } => match b {
             .Str { value: bv } => av == bv,
-            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => false,
+            .Null | .Bool | .Number | .List | .Object => false,
         },
         .Number { value: av } => match b {
-            .Number { value: bv } => {
-                match (parse_exact_num(av.text), parse_exact_num(bv.text)) {
-                    (.Some(ea), .Some(eb)) => exact_cmp(ea, eb) is .Equal,
-                    _ => av.text == bv.text,
-                }
+            .Number { value: bv } => match parse_exact_num(av.text) {
+                .Some(ea) => match parse_exact_num(bv.text) {
+                    .Some(eb) => exact_cmp(ea, eb) is .Equal,
+                    .None => false,
+                },
+                .None => false,
             },
-            .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => false,
+            .Null | .Bool | .Str | .List | .Object => false,
         },
         .List { items: ai } => match b {
             .List { items: bi } => {
                 if ai.len() != bi.len() { return false }
                 for i in 0..ai.len() {
-                    if !json_equal(ai.get(i), bi.get(i)) { return false }
+                    if !json_equal(ai.get(i), bi.get(i), depth + 1, mut st) { return false }
                 }
                 true
             },
-            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => false,
+            .Null | .Bool | .Number | .Str | .Object => false,
         },
         .Object { keys: ak, values: av } => match b {
             .Object { keys: bk, values: bv } => {
@@ -616,11 +679,13 @@ priv fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
                 if ap.len() != bp.len() { return false }
                 for i in 0..ap.len() {
                     if ap[i].0 != bp[i].0 { return false }
-                    if !json_equal(av.get(ap[i].1), bv.get(bp[i].1)) { return false }
+                    if !json_equal(av.get(ap[i].1), bv.get(bp[i].1), depth + 1, mut st) {
+                        return false
+                    }
                 }
                 true
             },
-            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+            .Null | .Bool | .Number | .Str | .List => false,
         },
     }
 }

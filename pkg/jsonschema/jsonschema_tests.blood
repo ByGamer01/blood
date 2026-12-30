@@ -24,7 +24,11 @@ priv fn check(schema_json: str, inst_json: str, want: bool) needs { std.test.Ass
             return
         },
     }
-    assert (s.validate(iv) is .Valid) == want
+    match s.validate(iv) {
+        .Valid => assert want,
+        .Invalid { .. } => assert !want,
+        .LimitExceeded { .. } => assert false,
+    }
     assert s.is_valid(iv) == want
 }
 
@@ -251,7 +255,7 @@ test "depth budget returns LimitExceeded on self-referential schema loop" {
         parse_json(r##"{"$ref":"#"}"##)?,
         Options { max_depth: 8, max_steps: 100 },
     )?
-    assert s.validate(parse_json("1")?) is .LimitExceeded { .. }
+    assert s.validate(parse_json("1")?) is .LimitExceeded { kind: .Depth }
 }
 
 test "unregistered external ref fails closed with UnsupportedRef" {
@@ -263,4 +267,112 @@ test "unregistered external ref fails closed with UnsupportedRef" {
         Error { kind, .. } => kind is .UnsupportedRef,
     }
     assert refused
+}
+
+test "duplicate entries in required are deduplicated" {
+    check(r##"{"required":["a","a"]}"##, r##"{"a":1}"##, true)
+    check(r##"{"required":["a","b","a"]}"##, r##"{"a":1,"b":2}"##, true)
+    let s = Schema.compile(parse_json(r##"{"required":["a","a"]}"##)?)?
+    match s.validate(parse_json("{}")?) {
+        .Invalid { violations } => assert violations.len() == 1,
+        .Valid | .LimitExceeded { .. } => assert false,
+    }
+}
+
+test "OpenAPI 3.0 allows boolean additionalProperties" {
+    let opts = Options { dialect: .OpenApi3_0 }
+    let raw = r##"{"type":"object","properties":{"a":{"type":"integer"}},
+      "additionalProperties":false}"##
+    let s = Schema.compile(parse_json(raw)?, opts)?
+    assert s.is_valid(parse_json(r##"{"a":1}"##)?)
+    assert !s.is_valid(parse_json(r##"{"a":1,"b":2}"##)?)
+}
+
+test "deep in-memory values hit LimitExceeded.Depth in const, enum, and uniqueItems" {
+    let deep: std.json.Value = .Null
+    for _ in 0..200u64 {
+        let items = std.buf.new<std.json.Value>()
+        items.push(move deep)
+        deep = .List { items }
+    }
+    let opts = Options { max_depth: 16 }
+    let cs = Schema.compile(std.json.Value.Object {
+        keys: {
+            let k = std.buf.new<str>()
+            k.push("const")
+            k
+        },
+        values: {
+            let v = std.buf.new<std.json.Value>()
+            v.push(deep.clone())
+            v
+        },
+    }, opts)?
+    assert cs.validate(deep) is .LimitExceeded { kind: .Depth }
+
+    let us = Schema.compile(parse_json(r##"{"uniqueItems":true}"##)?, opts)?
+    let pair = std.buf.new<std.json.Value>()
+    pair.push(deep.clone())
+    pair.push(.Null)
+    assert us.validate(.List { items: pair }) is .LimitExceeded { kind: .Depth }
+
+    let es = Schema.compile(parse_json(r##"{"enum":[1,2]}"##)?, opts)?
+    assert es.validate(deep) is .LimitExceeded { kind: .Depth }
+}
+
+test "scan_identifiers enforces max_nodes on unreferenced defs" {
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    for i in 0..20u64 {
+        ks.push("d${i}")
+        vs.push(std.json.Value.Object {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        })
+    }
+    let rk = std.buf.new<str>()
+    let rv = std.buf.new<std.json.Value>()
+    rk.push("$$defs")
+    rv.push(.Object { keys: ks, values: vs })
+    let refused: bool = try {
+        let _ = Schema.compile(.Object { keys: rk, values: rv }, Options { max_nodes: 10 })?
+        false
+    } catch {
+        Error { kind, .. } => kind is .LimitExceeded,
+    }
+    assert refused
+}
+
+test "multipleOf above u64.MAX accepts exact scaled multiple and limits huge remainder" {
+    let div = "1000000000000000000000001"
+    check("{\"multipleOf\":${div}}", "${div}e5000", true)
+    let s = Schema.compile(parse_json("{\"not\":{\"multipleOf\":${div}}}")?)?
+    let v = s.validate(parse_json("2e5000")?)
+    assert v is .LimitExceeded { kind: .Steps }
+}
+
+test "malformed std.json.Number fails closed on type number and const" {
+    let bad = std.json.Value.Number { value: std.json.Number { text: "NaN" } }
+    let sn = Schema.compile(parse_json(r##"{"type":"number"}"##)?)?
+    assert !sn.is_valid(bad)
+    let bad_zero = std.json.Value.Number { value: std.json.Number { text: "01" } }
+    assert !sn.is_valid(bad_zero)
+    let bad_dot = std.json.Value.Number { value: std.json.Number { text: ".5" } }
+    assert !sn.is_valid(bad_dot)
+}
+
+test "format uri rejects spaces and non-ASCII and max_violations 0 clamps to 1" {
+    let u = Schema.compile(parse_json(r##"{"format":"uri"}"##)?, Options { format: .Assert })?
+    assert u.is_valid(parse_json(r##""https://example.com/a/b""##)?)
+    assert !u.is_valid(parse_json(r##""http://example.com/a b""##)?)
+    assert !u.is_valid(parse_json(r##""https://example.com/®""##)?)
+
+    let s = Schema.compile(
+        parse_json(r##"{"items":{"type":"string"}}"##)?,
+        Options { max_violations: 0, max_violation_bytes: 0 },
+    )?
+    match s.validate(parse_json("[1,2,3]")?) {
+        .Invalid { violations } => assert violations.len() == 1,
+        .Valid | .LimitExceeded { .. } => assert false,
+    }
 }

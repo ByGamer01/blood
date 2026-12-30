@@ -31,7 +31,8 @@ pub struct Options {
     pub max_depth: u64 = 128
     pub max_nodes: u64 = 32_768
     pub max_steps: u64 = 250_000
-    /// Maximum violations collected by [[Schema.validate]] before stopping early.
+    /// Maximum violations collected by [[Schema.validate]] before stopping early
+    /// (`0` is clamped to `1` so `.Invalid` always retains at least one violation).
     pub max_violations: u64 = 64
     /// Soft byte cap on collected violation text (always retains at least one violation).
     pub max_violation_bytes: u64 = 1_048_576
@@ -163,7 +164,7 @@ priv struct Node {
     /// `0` means no `type` constraint; otherwise bitmask of `TY_*`.
     priv type_mask: u8 = 0u8
     priv nullable_30: bool = false
-    priv enum_values: Option<Vec<std.json.Value>> = .None
+    priv enum_canon: Option<std.BTreeSet<str>> = .None
     priv const_value: Option<std.json.Value> = .None
     // Numeric
     priv multiple_of: Option<ExactNum> = .None
