@@ -1,0 +1,12 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: [
+        .Note { symbol: "bsqlite.Error", message: "adds Interrupted (raised when an operation is interrupted via InterruptHandle.interrupt; maps to ABI_INTERRUPT (-9) and sql.Error.Internal); update exhaustive matches", origin: .Blood }
+    ]
+}

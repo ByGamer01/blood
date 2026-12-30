@@ -186,6 +186,7 @@ priv struct RadixSortOptions {
     priv coll0: Collation,
     priv single: bool,
     priv ords_nd: bool,
+    priv interrupt_slot: u64 = 0,
 }
 
 /// Stably sort `entries` by inline-prefix MSD radix sort over term 0, refining
@@ -206,7 +207,12 @@ priv fn sort_radix_entries<C: RadixSortOrder>(ctx: C, opts: RadixSortOptions, mu
         let packed = pack_radix_slots(entries.view_of())
         let meta = entries.view_of()
         let lo = 0u64
+        let next_poll = INTERRUPT_SORT_STRIDE
         while lo < n {
+            if opts.interrupt_slot != 0u64 && lo >= next_poll {
+                next_poll = lo.saturating_add(INTERRUPT_SORT_STRIDE)
+                check_interrupt_slot(opts.interrupt_slot)?
+            }
             let hi = next_packed_run(packed.view_of(), lo, n)
             let len = hi - lo
             if len > 1 {
@@ -298,7 +304,7 @@ priv fn sort_by_slots(mut rows: Vec<OutRow>, mut slots: Vec<IntSortSlot>) {
 /// Single-column BINARY `ORDER BY` whose keys are all `INTEGER` or `NULL`
 /// uses `sort_by_slots`; other orders up to `u32::MAX` rows use inline-prefix
 /// radix sorting over term 0 before permuting `rows` in place.
-priv fn sort_results(q: Query, mut rows: Vec<OutRow>) fails { Error } {
+priv fn sort_results(q: Query, mut rows: Vec<OutRow>, interrupt_slot: u64 = 0u64) fails { Error } {
     let n: u64 = rows.len()
     if n < 2 || q.order.len() == 0 { return }
     let o0 = q.order[0]
@@ -331,7 +337,7 @@ priv fn sort_results(q: Query, mut rows: Vec<OutRow>) fails { Error } {
             aliases: aliases.view_of(), colls: colls.view_of(),
             o0, coll0, alias0,
         }
-        let opts = RadixSortOptions { desc0: o0.desc, coll0, single, ords_nd }
+        let opts = RadixSortOptions { desc0: o0.desc, coll0, single, ords_nd, interrupt_slot }
         let moved = sort_radix_entries(ctx, opts, mut entries)?
         if moved { permute_rows(mut rows, mut entries) }
         return

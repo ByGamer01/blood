@@ -614,6 +614,7 @@ fn IndexCursor.next(mut c: IndexCursor, mut p: Pager, lits: [u8]) -> Option<u64>
     }
     loop {
         if c.next_page is .Some(pgno) {
+            poll_interrupt(mut p, INTERRUPT_PAGE_MASK)?
             if c.seek_mode != 0u8 {
                 let (done, out) = seek_descend(mut c, mut p, pgno, lits)?
                 if done { return out }

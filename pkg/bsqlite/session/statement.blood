@@ -829,6 +829,8 @@ priv struct PrepareEntry {
 @inline
 priv fn prepare_enter(mut db: Database) -> PrepareEntry needs { std.sys.Fs } fails { Error } {
     clear_pager_err(mut db.session.pager)
+    if db.session.pager.phase is .Poisoned { fail Error.Io }
+    db_check_interrupt(mut db)?
     let active = session_has_active(db.session)
     let saved_sql = db.session.pager.sql
     let saved_live = db.session.pager.live_sql
