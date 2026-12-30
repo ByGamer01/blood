@@ -526,3 +526,43 @@ test "live relayout disarms finished scene-driven animation ticks while keeping 
         assert !app_sh.needs_active_disarm(false)
     }
 }
+
+test "Window poll, poll_live, and poll_window handle zero and positive waits without allocating" {
+    provide { ui.WindowHost } {
+        let zero_ev = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+        let ev_buf = std.buf.filled<ui.engine.HostEvent>(1, zero_ev)
+        let closed = ui.Window.headless(.Dark)
+        let probe = ui.engine.synthetic_window(42)
+        let w = ui.Scene.open<u64>(16, 160.0, 100.0)
+        let a0 = std.perf.heap_allocs()
+        let n_closed = {
+            let sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 1)
+            closed.poll_window(5, mut sl, mut w, ui.OutlineText {})
+        }
+        let n_zero = {
+            let sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 1)
+            probe.poll_window(0, mut sl, mut w, ui.OutlineText {})
+        }
+        let n_win = {
+            let sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 1)
+            probe.poll_window(1, mut sl, mut w, ui.OutlineText {})
+        }
+        let n_poll = {
+            let sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 1)
+            probe.poll(1, mut sl)
+        }
+        let n_live = {
+            let sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0, 1)
+            probe.poll_live(1, mut sl, std.ffi.CFn.null<ui.LiveEventCAbi>(), 0)
+        }
+        assert std.perf.heap_allocs() == a0
+        assert n_closed == 0
+        assert n_zero == 0
+        assert n_win == 0
+        assert n_poll == 0
+        assert n_live == 0
+        let _ = probe.core.detach_host()
+        probe.close()
+        closed.close()
+    }
+}
