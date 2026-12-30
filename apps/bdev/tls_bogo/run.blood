@@ -155,7 +155,9 @@ priv fn prepare_owned_dir(raw: str, label: str, policy: DirModePolicy) -> str
 }
 
 /// Grants owner `u+rwX` (read+write, plus execute on directories or files with any execute bit)
-/// on `path` without following symlinks, matching `chmod u+rwX`.
+/// on `path` without following symlinks. Entries are opened for reading before `set_file_mode`,
+/// so owner-unreadable entries (e.g. `0000`/`0200`) are skipped rather than repaired like
+/// `chmod u+rwX`.
 priv fn tls_bogo_add_owner_write(path: str) needs { std.sys.Fs } {
     let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return }
     defer std.sys.Fs.close_quiet(move fd)

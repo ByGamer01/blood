@@ -390,5 +390,110 @@ test "smoke-real-pkg: end-to-end stub time, lint parity, stderr merge, and tier 
         assert pkg_entries.len() == 2u64
         let .Ok(nested_entries) = (try std.sys.Fs.list(nested_tmp)) else { assert false; return }
         assert nested_entries.is_empty()
+
+        // FileId ancestor check catches symlink aliases (all POSIX) and case aliases (e.g. APFS).
+        let case_pkg: str = "${root}/MyPkg"
+        let case_nested: str = "${case_pkg}/nested-tmp"
+        let alias_pkg: str = "${root}/pkg-alias"
+        let alias_nested: str = "${alias_pkg}/nested-tmp"
+        let alias_ok: bool = try {
+            std.sys.Fs.make_dir_all(case_nested)?
+            std.sys.write_text("${case_pkg}/package.blood", "Package { name: \"fake\" src: \".\" }\n")?
+            std.sys.Fs.symlink(case_pkg, alias_pkg)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert alias_ok
+        assert dir_has_ancestor_id(alias_pkg, case_pkg)
+        assert dir_has_ancestor_id(alias_nested, case_pkg)
+        assert !dir_has_ancestor_id(root, case_pkg)
+
+        let alias_tmps: Vec<str> = [alias_pkg, alias_nested]
+        let lower_pkg: str = "${root}/mypkg"
+        if bench_stat(case_pkg) is .Some(cst)
+            && bench_stat(lower_pkg) is .Some(lst)
+            && cst.file_id() is .Some(cid)
+            && lst.file_id() is .Some(lid)
+            && cid == lid
+        {
+            let lower_nested: str = "${lower_pkg}/nested-tmp"
+            assert dir_has_ancestor_id(lower_pkg, case_pkg)
+            assert dir_has_ancestor_id(lower_nested, case_pkg)
+            alias_tmps.push(lower_pkg)
+            alias_tmps.push(lower_nested)
+        }
+        for bad_tmp in alias_tmps {
+            let .Ok(al_env) = (try std.sys.EnvMap.from([
+                ("PATH", "/usr/bin:/bin"),
+                ("TMPDIR", bad_tmp.clone()),
+            ])) else { assert false; return }
+            provide { std.sys.Env.Fixed(move al_env) } {
+                let err_al: str = ""
+                assert run_smoke_buf([bare_blood.clone(), case_pkg.clone()], ok_time, mut out_bad, mut err_al) == 2u8
+                assert err_al.starts_with("blood-dev ci smoke-real-pkg: ")
+                assert err_al.contains("TMPDIR")
+            }
+        }
+        let .Ok(case_entries) = (try std.sys.Fs.list(case_pkg)) else { assert false; return }
+        assert case_entries.len() == 2u64
+        let .Ok(case_nested_entries) = (try std.sys.Fs.list(case_nested)) else { assert false; return }
+        assert case_nested_entries.is_empty()
+    }
+}
+
+test "smoke-real-pkg: SIGTERM during staged step aborts child and removes scratch dir" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Signals.Test } {
+        let .Ok(root) = ci_make_temp_dir("smoke-real-pkg-sig") else { assert false; return }
+        defer ci_remove_tree_quiet(root)
+
+        let fake_pkg: str = "${root}/fake-pkg"
+        let tmp_root: str = "${root}/tmp-root"
+        let setup_ok: bool = try {
+            std.sys.Fs.make_dir_all(fake_pkg)?
+            std.sys.Fs.make_dir_all(tmp_root)?
+            std.sys.write_text("${fake_pkg}/package.blood", "Package { name: \"fake\" src: \".\" }\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert setup_ok
+
+        let stub_time: str = "${root}/stub-time"
+        let stub_time_src: str = "#!/bin/sh\nif [ \"$${1:-}\" = \"--version\" ]; then\n    printf 'GNU time (stub)\\n'\n    exit 0\nfi\nshift 3\nexec \"$$@\"\n"
+        assert ci_write_executable(stub_time, stub_time_src) is .Ok(_)
+
+        let slow_blood: str = "${root}/slow-blood"
+        let pid_file: str = "${slow_blood}.pid"
+        let slow_blood_src: str = "#!/bin/sh\ncase \"$$*\" in\n    *--version*) printf 'blood 0.0.0 (stub)\\n'; exit 0 ;;\n    *\" check\")\n        printf '%s\\n' \"$$$$\" > \"$$0.pid.tmp\" && mv \"$$0.pid.tmp\" \"$$0.pid\"\n        exec sleep 10\n        ;;\nesac\nexit 0\n"
+        assert ci_write_executable(slow_blood, slow_blood_src) is .Ok(_)
+
+        let .Ok(sig_env) = (try std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", tmp_root.clone()),
+        ])) else { assert false; return }
+        let out: str = ""
+        let err: str = ""
+        let rc: u8 = provide { std.sys.Env.Fixed(move sig_env) } {
+            provide { BsqliteSignalAfter(pid_file.clone(), std.sys.Signal.Term) } {
+                run_smoke_buf(["--min-passed", "0", slow_blood, fake_pkg], stub_time, mut out, mut err)
+            }
+        }
+        assert rc == 143u8
+        assert err.is_empty()
+
+        let .Ok(pid_raw) = bench_read_text(pid_file) else { assert false; return }
+        let pid_lines: Vec<str> = kaizen_raw_lines(pid_raw)
+        assert !pid_lines.is_empty()
+        let pid_str: str = pid_lines[0u64].clone()
+        let .Ok(pid_num) = ci_parse_u64(pid_str) else { assert false; return }
+        assert pid_num > 0u64
+
+        let probe: CiRun = ci_exec("/bin/sh", ["-c", "kill -0 \"$$1\" 2>/dev/null", "sh", pid_str], "", .None)
+        assert probe.spawned && probe.code != 0u64
+
+        let .Ok(leftover) = (try std.sys.Fs.list(tmp_root)) else { assert false; return }
+        assert leftover.is_empty()
     }
 }

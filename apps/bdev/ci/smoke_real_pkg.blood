@@ -570,6 +570,28 @@ priv fn detect_time_flavor(time_bin: str) -> Result<TimeFlavor, str> needs { std
     .Err("needs GNU time at /usr/bin/time for wall time and peak RSS (apt-get install time)")
 }
 
+/// Returns `true` when `candidate` or any of its ancestors resolves (following symlinks) to the
+/// same [[std.sys.FileId]] as `target`, catching case-insensitive aliases and bind mounts that
+/// lexical prefix checks miss.
+priv fn dir_has_ancestor_id(candidate: str, target: str) -> bool needs { std.sys.Fs } {
+    let .Some(target_st) = bench_stat(target) else { return false }
+    let .Some(target_id) = target_st.file_id() else { return false }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cur: str = std.path.trim_dir_in(flavor, candidate)
+    while !cur.is_empty() {
+        if bench_stat(cur) is .Some(st) && st.file_id() is .Some(cid) && cid == target_id {
+            return true
+        }
+        if std.path.is_root_in(flavor, cur) { break }
+        let next: str = std.path.parent_in(flavor, cur) catch {
+            std.NotFound => break,
+        }
+        if next.is_empty() || next == cur { break }
+        cur = next
+    }
+    false
+}
+
 priv fn validate_smoke_tmpdir(pkg_real: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
     let raw_opt: Option<str> = try { opt_env_str("TMPDIR")? } catch {
         ToolError.Usage { message } | ToolError.Runtime { message } => return .Err(message),
@@ -588,7 +610,7 @@ priv fn validate_smoke_tmpdir(pkg_real: str) -> Result<(), str> needs { std.sys.
     // Reject TMPDIR equal to or inside pkg_src before creating a temp dir inside it;
     // pkg_src living under TMPDIR (e.g. /tmp/my-pkg) is allowed because work is a sibling.
     let prefix: str = if pkg_real == "/" { "/" } else { "${pkg_real}/" }
-    if resolved == pkg_real || resolved.starts_with(prefix) {
+    if resolved == pkg_real || resolved.starts_with(prefix) || dir_has_ancestor_id(resolved, pkg_real) {
         return .Err("TMPDIR (${resolved}) must not be equal to or inside package directory (${pkg_real})")
     }
     .Ok(())
@@ -923,7 +945,10 @@ priv fn run_smoke_staged(
     iu_check_signals(watch)?
     let work: str = smoke_ok(ci_make_temp_dir("blood-real-pkg"))?
     defer cleanup_smoke_workdir(work)
-    if (try iu_check_no_repo_overlap(work, pkg_real)) is .Err(_) {
+    if (try iu_check_no_repo_overlap(work, pkg_real)) is .Err(_)
+        || dir_has_ancestor_id(work, pkg_real)
+        || dir_has_ancestor_id(pkg_real, work)
+    {
         fail bench_die("staging directory (${work}) overlaps package directory (${pkg_real})")
     }
 
