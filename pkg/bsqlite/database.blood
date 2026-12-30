@@ -278,9 +278,9 @@ priv fn db_check_lease(db: Database) needs { std.sys.Fs } fails { Error } {
 priv fn db_check_active_entry(mut db: Database) needs { std.sys.Fs } fails { Error } {
     if db.session.pager.phase is .Poisoned { fail Error.Io }
     db_check_interrupt(mut db)?
-    if session_has_active(db.session) {
-        if db.session.pager.phase is .Poisoned { fail Error.Io }
-        if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
+    if session_has_active(db.session) && !catalog_current(db.session) {
+        db.session.pager.err_primary = ABI_BUSY
+        fail Error.Busy
     }
     db_check_lease(db)?
 }

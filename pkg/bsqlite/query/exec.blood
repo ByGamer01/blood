@@ -1198,6 +1198,7 @@ priv fn count_index_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } f
     let total: u64 = 0
     let max_total: u64 = 0x7fff_ffff_ffff_ffffu64
     while (try pending.pop()).ok() is .Some(node) {
+        poll_interrupt(mut p, INTERRUPT_PAGE_MASK)?
         if node.pgno < 2 { fail Error.Corrupt }
         if node.pgno.to_u64() > total_pages { fail Error.Truncated }
         if remaining == 0 || node.depth > MAX_BTREE_DEPTH { fail Error.Corrupt }

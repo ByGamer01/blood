@@ -16,7 +16,10 @@ namespace bsqlite
 /// [[Error.Interrupted]] until [[Database.clear_interrupt]] is called.
 /// `Statement.reset`, `Statement.finish`, `Statement.cancel`, `Database.close`, and
 /// rollback inside `Database.transaction` / `Database.transaction_immediate` are
-/// never blocked by a set flag.
+/// never blocked by a set flag. Bulk `UPDATE`, `VACUUM`, spilling `CREATE INDEX`,
+/// clustered `REINDEX`, single-column integer sorts, comparison-sort fallbacks past
+/// radix depth, and `busy_timeout` lock waits are checked at entry (and before
+/// result delivery where applicable) rather than polled mid-loop.
 ///
 /// `InterruptHandle` is structurally linear (via its `linear` `Shared` field; omitting
 /// the outer `linear` keyword preserves structural `std.Shareable` for `fork`),
@@ -125,6 +128,11 @@ priv fn ensure_interrupt_flag(
 
 /// Return an [[InterruptHandle]] for `db`, lazily allocating the shared flag on
 /// first call. Repeated calls share the same flag.
+///
+/// If the process-wide `std.hot` handle table is full (65,536 slots native, 1,024
+/// on freestanding `wasm32`), installing the pager's poll slot is deferred and
+/// subsequent fallible operations on `db` fail with [[Error.ResourceLimit]] until a
+/// slot becomes available, even after all returned handles are closed.
 pub fn Database.interrupt_handle(mut db: Database) -> InterruptHandle {
     InterruptHandle { flag: ensure_interrupt_flag(mut db.interrupt, mut db.session.pager) }
 }

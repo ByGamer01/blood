@@ -471,6 +471,7 @@ priv fn dispatch_bound(
     if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 && !t.without_rowid && !q.has_per_row_sub {
         if index is .Some(ix) && is_count_star_eq(q, ix) {
             let n: u64 = count_index_eq(mut p, ix, q.lits.view_of())?
+            check_interrupt(p)?
             return emit_count_star(q, mode, n, mut rel, mut out)?
         }
     }
@@ -489,6 +490,7 @@ priv fn dispatch_bound(
         } else {
             count_cells(mut p, t.root)?
         }
+        check_interrupt(p)?
         return emit_count_star(q, mode, n, mut rel, mut out)?
     }
     if demand is .Compute { apply_slot_demand(mut q, t) }
