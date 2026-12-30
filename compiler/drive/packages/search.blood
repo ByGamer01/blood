@@ -1,5 +1,15 @@
-/// Offline search over the embedded first-party package catalog (`catalog_data.blood`).
+/// Offline search and catalog inspection over the embedded first-party package catalog
+/// (`catalog_data.blood`), plus installed `share/skill/pkg.sig` lookup for `blood pkg show`.
 namespace blood.drive
+
+/// Maximum size accepted for an installed `share/skill/pkg.sig` index (8 MiB).
+priv const PKG_SIG_MAX_BYTES: u64 = 8_388_608u64
+
+/// Maximum signature lines printed by `blood pkg show` in text mode (`--json` is uncapped).
+priv const PKG_SHOW_TEXT_SIG_LIMIT: u64 = 60u64
+
+/// Leading modifier words a `pkg.sig` line may carry before its declaration kind.
+priv const PKG_SIG_MODIFIERS: [str; 4] = ["pub", "linear", "shareable", "extern"]
 
 @derive(std.Json)
 priv struct PkgSearchItemJson {
@@ -11,6 +21,8 @@ priv struct PkgSearchItemJson {
     priv caps: Vec<str>
     priv ffi: str
     @std.Json(omit_empty: true) priv add: str = ""
+    @std.Json(omit_empty: true) priv keywords: Vec<str> = []
+    @std.Json(omit_empty: true) priv symbols: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -22,6 +34,25 @@ priv struct PkgSearchJson {
     priv count: u64
     priv total: u64
     priv packages: Vec<PkgSearchItemJson>
+}
+
+@derive(std.Json)
+priv struct PkgShowJson {
+    priv schema_version: u64
+    priv ok: bool
+    priv command: str
+    priv name: str
+    priv category: str
+    priv summary: str
+    priv early: bool
+    priv external: bool
+    priv caps: Vec<str>
+    priv ffi: str
+    @std.Json(omit_empty: true) priv add: str = ""
+    @std.Json(omit_empty: true) priv keywords: Vec<str> = []
+    @std.Json(omit_empty: true) priv symbols: Vec<str> = []
+    priv sigs_available: bool
+    priv sigs: Vec<str>
 }
 
 @derive(Copy)
@@ -70,14 +101,16 @@ priv fn pkg_search_matches_token(hay: str, tok: str) -> bool {
 }
 
 /// Returns a match rank (lower is better) when every lowercase token matches `entry`'s name,
-/// category, or summary: exact name (0) < name prefix (1) < all tokens in name (2) < some token in
-/// name (3) < summary/category only (4). Category, summary, and short (`< 3`-byte) name tokens
-/// match at ASCII word starts; `>= 3`-byte tokens may also match as substrings of compact lowercase
-/// package names (such as `pack` in `msgpack` or `fmt` in `binfmt`).
+/// category, summary, keywords, or top symbols: exact name (0) < name prefix (1) < all tokens in
+/// name (2) < some token in name (3) < category/summary/keywords (4) < symbols-only (5). Non-name
+/// fields and short (`< 3`-byte) name tokens match at ASCII word starts; `>= 3`-byte tokens may
+/// also match as substrings of compact lowercase package names (such as `pack` in `msgpack` or
+/// `fmt` in `binfmt`).
 priv fn pkg_search_rank(entry: PkgCatalogEntry, tokens: [str], joined: str) -> Option<u8> {
     let name_l = std.text.ascii_lower_str(entry.name)
     let all_in_name = true
     let any_in_name = false
+    let used_symbol = false
     for tok in tokens {
         let in_name = if tok.len() >= 3u64 {
             name_l.contains(tok)
@@ -88,9 +121,14 @@ priv fn pkg_search_rank(entry: PkgCatalogEntry, tokens: [str], joined: str) -> O
             any_in_name = true
         } else {
             all_in_name = false
-            if !pkg_search_matches_token(entry.category, tok)
-                && !pkg_search_matches_token(entry.summary, tok)
+            if pkg_search_matches_token(entry.category, tok)
+                || pkg_search_matches_token(entry.summary, tok)
+                || pkg_search_matches_token(entry.keywords, tok)
             {
+                ()
+            } else if pkg_search_matches_token(entry.symbols, tok) {
+                used_symbol = true
+            } else {
                 return .None
             }
         }
@@ -99,11 +137,11 @@ priv fn pkg_search_rank(entry: PkgCatalogEntry, tokens: [str], joined: str) -> O
     if name_l.starts_with(joined) { return .Some(1u8) }
     if all_in_name { return .Some(2u8) }
     if any_in_name { return .Some(3u8) }
-    .Some(4u8)
+    if used_symbol { .Some(5u8) } else { .Some(4u8) }
 }
 
-priv fn pkg_search_caps(entry: PkgCatalogEntry) -> Vec<str> {
-    if entry.caps == "" { [] } else { entry.caps.split(",") }
+priv fn pkg_catalog_csv(raw: str) -> Vec<str> {
+    if raw == "" { [] } else { raw.split(",") }
 }
 
 priv fn pkg_search_ffi_wire(ffi: CatalogFfi) -> str {
@@ -136,8 +174,8 @@ priv fn pkg_search_label(entry: PkgCatalogEntry) -> str {
     }
 }
 
-/// Runs `blood pkg search [QUERY...]` against `PKG_CATALOG` (no network, disk, or workspace).
-priv fn exec_pkg_search(query: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+/// Runs `blood pkg search [QUERY...] [--sig]` against `PKG_CATALOG` (no network, disk, or workspace).
+priv fn exec_pkg_search(query: str, fmt: blood.diag.RenderFormat, sig: bool = false) -> blood.diag.Rendered {
     let tokens = pkg_search_tokens(query)
     let total = PKG_CATALOG.len()
     let hits: Vec<PkgSearchHit> = []
@@ -167,9 +205,11 @@ priv fn exec_pkg_search(query: str, fmt: blood.diag.RenderFormat) -> blood.diag.
                 summary: e.summary.clone(),
                 early: e.early,
                 external: e.external,
-                caps: pkg_search_caps(e),
+                caps: pkg_catalog_csv(e.caps),
                 ffi: pkg_search_ffi_wire(e.ffi),
                 add,
+                keywords: pkg_catalog_csv(e.keywords),
+                symbols: if sig { pkg_catalog_csv(e.symbols) } else { [] },
             })
         }
         let body = PkgSearchJson {
@@ -190,11 +230,219 @@ priv fn exec_pkg_search(query: str, fmt: blood.diag.RenderFormat) -> blood.diag.
     let out = ""
     for h in hits {
         let e = PKG_CATALOG[h.index]
-        let caps = pkg_search_caps(e)
+        let caps = pkg_catalog_csv(e.caps)
         let auth = pkg_search_authority_text(caps.view_of(), e.ffi)
         let label = pkg_search_label(e)
         let tail = if e.external { "  (blood pkg add ${e.name})" } else { "" }
         out.push("${label}  [${auth}]  ${e.summary}${tail}\n")
+        if sig && e.symbols != "" {
+            out.push("  symbols: ${std.text.join(pkg_catalog_csv(e.symbols), ", ")}\n")
+        }
     }
     blood.diag.Rendered { text: out, code: 0u8 }
+}
+
+priv fn pkg_sig_ident_end(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start
+    while i < n {
+        let c = line.byte(i)
+        if c == '(' || c == '<' || c == '{' || c == ':' || c == '=' || c == ';' || c == ',' || c == ' ' || c == '\t' {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// Extracts the qualified owner path from one `pkg.sig` line: the declared symbol name for
+/// non-`impl` items, or the `for <target>` type path (at angle-bracket depth 0) for `impl` lines.
+priv fn pkg_sig_line_owner(line: str) -> Option<str> {
+    let n = line.len()
+    let i = 0u64
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    if i >= n || line.byte(i) == '#' { return .None }
+    let stripped = true
+    while stripped {
+        stripped = false
+        let ws = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1u64 }
+        let word = line[ws..i]
+        for mod in PKG_SIG_MODIFIERS {
+            if word == mod {
+                stripped = true
+                break
+            }
+        }
+        if stripped {
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+        } else {
+            i = ws
+        }
+    }
+    let ks = i
+    while i < n {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' || c == '<' || c == '(' || c == '{' { break }
+        i += 1u64
+    }
+    if line[ks..i] == "impl" {
+        let depth = 0u64
+        let j = i
+        while j + 5u64 <= n {
+            let c = line.byte(j)
+            if c == '<' {
+                depth += 1u64
+            } else if c == '>' && depth > 0u64 {
+                depth -= 1u64
+            } else if depth == 0u64
+                && c == ' '
+                && line.byte(j + 1u64) == 'f'
+                && line.byte(j + 2u64) == 'o'
+                && line.byte(j + 3u64) == 'r'
+                && line.byte(j + 4u64) == ' '
+            {
+                let ts = j + 5u64
+                while ts < n && (line.byte(ts) == ' ' || line.byte(ts) == '\t') { ts += 1u64 }
+                let te = pkg_sig_ident_end(line, ts)
+                return if te > ts { .Some(line[ts..te].clone()) } else { .None }
+            }
+            j += 1u64
+        }
+        return .None
+    }
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    let ne = pkg_sig_ident_end(line, i)
+    if ne > i { .Some(line[i..ne].clone()) } else { .None }
+}
+
+/// Filters `pkg.sig` lines belonging to `pkg_name` by longest-prefix match against `PKG_CATALOG`
+/// (so `tls` excludes `tls.io.*` and `tls.awslc.*`).
+priv fn pkg_sig_filter(raw: str, pkg_name: str) -> Vec<str> {
+    let prefix = "${pkg_name}."
+    let children: Vec<str> = []
+    for e in PKG_CATALOG {
+        if e.name.starts_with(prefix) { children.push("${e.name}.") }
+    }
+    let out: Vec<str> = []
+    for line in std.text.lines(raw) {
+        let .Some(owner) = pkg_sig_line_owner(line) else { continue }
+        if !owner.starts_with(prefix) { continue }
+        let in_child = for cp in children {
+            if owner.starts_with(cp) { break true }
+        } else {
+            false
+        }
+        if !in_child { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Reads the installed `share/skill/pkg.sig` (or `../share/blood/skill/pkg.sig`) beside `exe_path`
+/// without following symlinks, bounded to `PKG_SIG_MAX_BYTES`. Returns `.Ok(.None)` when absent;
+/// fails closed on symlinks, untrusted permissions, oversized files, invalid UTF-8, or I/O errors.
+priv fn pkg_sig_read_installed(exe_path: Option<str>) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let .Some(exe) = exe_path else { return .Ok(.None) }
+    let ownership = blood.host.StageDir.Ownership.for_executable(exe)
+    for cand in installed_share_candidates(exe, "skill") {
+        match move probe_share_candidate(cand, "installed skill", ownership) {
+            .Absent => ()
+            .Failed { msg } => return .Err(msg)
+            .Found(dir) => {
+                defer blood.host.StageDir.close(move dir)
+                let label = "${cand.display}/pkg.sig"
+                match (try dir.read_bounded("pkg.sig", PKG_SIG_MAX_BYTES)) {
+                    .Ok(bytes) => {
+                        match (try std.text.from_utf8(bytes)) {
+                            .Ok(s) => return .Ok(.Some(s))
+                            .Err(_) => return .Err("cannot read signature index `$label`: not valid UTF-8")
+                        }
+                    }
+                    .Err(err) => {
+                        if !(err.kind is .NotFound) {
+                            return .Err("cannot read signature index `$label`: ${fs_error_reason(err.kind)}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn pkg_catalog_find(name: str) -> Option<u64> {
+    for i in 0u64..PKG_CATALOG.len() {
+        if PKG_CATALOG[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn exec_pkg_show_with(
+    name: str,
+    fmt: blood.diag.RenderFormat,
+    exe_path: Option<str>,
+) -> blood.diag.Rendered needs { std.sys.Fs } {
+    let .Some(idx) = pkg_catalog_find(name) else {
+        let shown = blood.drive_core.sanitize_terminal_text(name, false, 0u64)
+        return pkg_cli_err("show", fmt, "first-party package '${shown}' not found in catalog; run `blood pkg search ${shown}`")
+    }
+    let e = PKG_CATALOG[idx]
+    let (sigs_available, sigs): (bool, Vec<str>) = match pkg_sig_read_installed(exe_path) {
+        .Ok(.Some(raw)) => (true, pkg_sig_filter(raw, e.name))
+        .Ok(.None) => (false, [])
+        .Err(msg) => return pkg_cli_err("show", fmt, blood.drive_core.sanitize_terminal_text(msg, false, 0u64))
+    }
+    let caps = pkg_catalog_csv(e.caps)
+    let keywords = pkg_catalog_csv(e.keywords)
+    let symbols = pkg_catalog_csv(e.symbols)
+    let add = if e.external { "blood pkg add ${e.name}" } else { "" }
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(PkgShowJson {
+            schema_version: 1u64,
+            ok: true,
+            command: "show",
+            name: e.name.clone(),
+            category: e.category.clone(),
+            summary: e.summary.clone(),
+            early: e.early,
+            external: e.external,
+            caps,
+            ffi: pkg_search_ffi_wire(e.ffi),
+            add,
+            keywords,
+            symbols,
+            sigs_available,
+            sigs,
+        }, 0u8)
+    }
+    let auth = pkg_search_authority_text(caps.view_of(), e.ffi)
+    let out = "${pkg_search_label(e)}  [${auth}]  ${e.summary}\n"
+    out.push("  category: ${e.category}\n")
+    if add != "" { out.push("  add: ${add}\n") }
+    if !keywords.is_empty() { out.push("  keywords: ${std.text.join(keywords, ", ")}\n") }
+    if !symbols.is_empty() { out.push("  symbols: ${std.text.join(symbols, ", ")}\n") }
+    if !sigs_available {
+        out.push("  signatures: unavailable (no installed share/skill/pkg.sig)\n")
+    } else if sigs.is_empty() {
+        out.push("  signatures: none\n")
+    } else {
+        out.push("  signatures (${sigs.len()}):\n")
+        let shown = if sigs.len() < PKG_SHOW_TEXT_SIG_LIMIT { sigs.len() } else { PKG_SHOW_TEXT_SIG_LIMIT }
+        for i in 0u64..shown {
+            let line = blood.drive_core.sanitize_terminal_text(sigs[i], false, 0u64)
+            out.push("    ${line}\n")
+        }
+        if sigs.len() > PKG_SHOW_TEXT_SIG_LIMIT {
+            let rem = sigs.len() - PKG_SHOW_TEXT_SIG_LIMIT
+            out.push("  ... (${rem} more; pass --json for all)\n")
+        }
+    }
+    blood.diag.Rendered { text: out, code: 0u8 }
+}
+
+/// Runs `blood pkg show NAME` against `PKG_CATALOG` and the installed `share/skill/pkg.sig`
+/// (offline, no store, no workspace).
+priv fn exec_pkg_show(name: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    let exe = blood.drive_core.self_image_path()
+    provide { std.sys.SystemFs } { exec_pkg_show_with(name, fmt, exe) }
 }

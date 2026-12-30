@@ -479,3 +479,83 @@ test "pkg_walk_manifests rejects non-regular entries and does not recurse into p
         assert bad_m.len() == 1u64 && bad_m[0].name == "alpha"
     }
 }
+
+test "PKG_CATALOG_KEYWORDS is sorted, unique, lowercase ASCII, and matches live pkg/" {
+    let prev_key: str = ""
+    for (key, raw) in PKG_CATALOG_KEYWORDS {
+        assert key.len() > 0u64
+        if prev_key.len() > 0u64 {
+            assert std.text.cmp(prev_key, key) is .Less
+        }
+        prev_key = key.clone()
+        assert raw.len() > 0u64
+        let prev_tok: str = ""
+        for tok in raw.split(",") {
+            assert tok.len() > 0u64
+            for i in 0u64..tok.len() {
+                let b: u8 = tok.byte(i)
+                assert std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-'
+            }
+            if prev_tok.len() > 0u64 {
+                assert std.text.cmp(prev_tok, tok) is .Less
+            }
+            prev_tok = tok.clone()
+        }
+    }
+    provide { std.sys.SystemFs } {
+        let assert .Ok(root) = guide_tests_repo_root()
+        let errs: Vec<str> = []
+        let (manifests, _): (Vec<PkgManifestEntry>, Vec<str>) = pkg_collect_manifests("gen-packages", root, mut errs)
+        assert errs.len() == 0u64
+        let known: std.BTreeSet<str> = std.BTreeSet.new()
+        for m in manifests {
+            if !pkg_catalog_is_excluded(m.name) { let _ = known.insert(m.name.clone()) }
+        }
+        for (key, _) in PKG_CATALOG_KEYWORDS {
+            assert known.contains(key)
+        }
+    }
+}
+
+test "pkg_catalog_top_symbols ranks tiers, excludes child packages and members, and caps at 12" {
+    provide { std.sys.MemFs } {
+        pkg_test_write("/r/pkg/README.md", "## Core\n\n- `alpha`: Alpha.\n- `alpha.child`: Child.\n- `alias`: Alias.\n")?
+        pkg_test_write_pkg("/r/pkg/alpha", "alpha", "    caps: []\n")?
+        pkg_test_write_pkg("/r/pkg/alpha/child", "alpha.child", "    caps: []\n")?
+        pkg_test_write_pkg("/r/pkg/alias", "alias", "    caps: []\n")?
+        let src: str = "namespace alpha\n"
+        src.push("pub const MAX: u64 = 1u64\n")
+        src.push("pub service Svc { fn ping() -> u64 }\n")
+        src.push("pub trait Sink { fn push(x: u64) }\n")
+        src.push("pub struct Boxed { pub v: u64 }\n")
+        src.push("pub fn Boxed.new(v: u64) -> Boxed { Boxed { v } }\n")
+        src.push("pub enum Kind { A, B }\n")
+        src.push("pub type Id = u64\n")
+        src.push("pub layer Live: Svc { fn ping() -> u64 { 0u64 } }\n")
+        src.push("impl Sink for Boxed { fn push(x: u64) {} }\n")
+        for i in 0u64..10u64 {
+            src.push("pub fn f${i}() -> u64 { ${i}u64 }\n")
+        }
+        pkg_test_write("/r/pkg/alpha/lib.blood", src)?
+        pkg_test_write("/r/pkg/alpha/child/lib.blood", "namespace alpha.child\npub service ChildSvc { fn go() }\n")?
+        pkg_test_write("/r/pkg/alias/lib.blood", "namespace other_ns\npub struct Item {}\n")?
+
+        let assert .Ok(rows) = pkg_catalog_load("/r")
+        assert rows.len() == 3u64
+        let alpha_syms: Vec<str> = rows[0u64].symbols.split(",")
+        assert alpha_syms.len() == PKG_CATALOG_MAX_SYMBOLS
+        assert alpha_syms[0u64] == "Svc"
+        assert alpha_syms[1u64] == "Sink"
+        assert alpha_syms[2u64] == "Boxed"
+        assert alpha_syms[3u64] == "Id"
+        assert alpha_syms[4u64] == "Kind"
+        assert alpha_syms[5u64] == "Live"
+        assert alpha_syms[6u64] == "f0"
+        assert alpha_syms[11u64] == "f5"
+        assert !rows[0u64].symbols.contains("ChildSvc")
+        assert !rows[0u64].symbols.contains("MAX")
+        assert !rows[0u64].symbols.contains("Boxed.new")
+        assert rows[1u64].symbols == "ChildSvc"
+        assert rows[2u64].symbols == "other_ns.Item"
+    }
+}
