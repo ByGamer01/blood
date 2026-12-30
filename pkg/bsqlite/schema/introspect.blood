@@ -463,7 +463,7 @@ priv fn push_index_list_row(mut r: Relation, seq: u64, ix: DbIndex, origin: str)
 /// them from the table DDL so `PRAGMA integrity_check` enforces the same
 /// column checks on readers and writers. When full DDL parsing declines a table
 /// (for example an unknown column collation), still honor `STRICT` via
-/// `table_columns_with_options` and `ddl_strict_type`, or fail `Unsupported`.
+/// `table_option` and `ddl_strict_type`, or fail `Unsupported`.
 priv fn integrity_rules_for(t: Table, rules: Rules, hash_key: std.crypto.SipKey) -> Option<Rules> fails { Error } {
     if rules.required.len() == t.cols.len() { return .None }
     let def = table_def_for_with_key(t, hash_key)
@@ -475,9 +475,7 @@ priv fn integrity_rules_for(t: Table, rules: Rules, hash_key: std.crypto.SipKey)
             move d.strict
         }
         .None => {
-            let pk: Vec<IndexKey> = []
-            let (_, opts) = table_columns_with_options(t.sql, mut pk)
-            if opts.strict {
+            if table_option(t.sql, "STRICT") {
                 let classes: Vec<StrictClass> = Vec.with_capacity(t.cols.len())
                 for ci in 0..t.cols.len() {
                     let cls = try { ddl_strict_type(t.cols[ci].decl, 0)? } catch { _ => fail Error.Unsupported }
@@ -494,19 +492,34 @@ priv fn integrity_rules_for(t: Table, rules: Rules, hash_key: std.crypto.SipKey)
 }
 
 /// Build the primary-tree sink for `PRAGMA integrity_check`, dropping
-/// admission-only class histograms and relaxing admission-only `.Unknown`
-/// defaults that reads still accept (such as STRICT defaults needing affinity
-/// conversion, or expression defaults that read as NULL on short records).
-priv fn integrity_primary_sink(primary: TreeSpec, t: Table, rules: Rules) -> AdmitSink fails { Error } {
+/// admission-only class histograms and resolving readable `.Unknown` defaults:
+/// expression defaults that read as NULL map to `.Null`, and STRICT literal
+/// defaults are coerced via `ss_defaults_at` and checked with `strict_admits`
+/// (marking mismatches `.Invalid` so only rows omitting that slot fail Corrupt).
+priv fn integrity_primary_sink(primary: TreeSpec, t: Table, rules: Rules, now_ns: i64) -> AdmitSink fails { Error } {
     let sink = primary_sink(primary, t, rules)?
     sink.plans.clear()
+    let coerced: Option<Vec<OwnedVal>> = .None
     for si in 0..sink.defaults.len() {
         if sink.defaults[si] is .Unknown && primary.slots[si] is .Column(col) {
             let dflt = t.cols[col.raw].dflt
             if dflt is .Expr(e) && e.short is .Null {
                 sink.defaults[si] = .Null
             } else if !dflt_short_unsupported(dflt) {
-                sink.defaults[si] = missing_value(dflt)
+                if rules.strict.len() == 0 {
+                    sink.defaults[si] = missing_value(dflt)
+                } else {
+                    if coerced is .None { coerced = .Some(ss_defaults_at(t, now_ns)?) }
+                    let .Some(vals) = coerced else { fail Error.Corrupt }
+                    let val = vals[col.raw]
+                    sink.defaults[si] = if val is .Null {
+                        .Null
+                    } else if strict_admits(rules.strict[col.raw], tr_serial(val)?) {
+                        missing_value(dflt)
+                    } else {
+                        .Invalid
+                    }
+                }
             }
         }
     }
@@ -598,9 +611,10 @@ priv fn introspection_report(mut s: Session, op: PragmaOp, labels: bool, mut out
                     }
                     let primary = cat.trees[cat.tables[ti].primary.raw]
                     let owned_rules = integrity_rules_for(t, cat.tables[ti], cat.schema.hash_key)?
+                    let now_ns = s.pager.sql.now_ns
                     let row_sink = match owned_rules {
-                        .Some(orules) => integrity_primary_sink(primary, t, orules)?,
-                        .None => integrity_primary_sink(primary, t, cat.tables[ti])?,
+                        .Some(orules) => integrity_primary_sink(primary, t, orules, now_ns)?,
+                        .None => integrity_primary_sink(primary, t, cat.tables[ti], now_ns)?,
                     }
                     if proof_walk_live(mut s.pager, mut a, primary, mut row_sink)? is .None {
                         clean = false

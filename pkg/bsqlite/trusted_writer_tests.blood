@@ -977,6 +977,17 @@ priv fn write_single_row_table_leaf(mut img: Vec<u8>, pg: u32, page_sz: u64, row
     img[off + cell_off + 3] = 8u8
 }
 
+priv fn replace_first_bytes(mut img: Vec<u8>, lo: u64, hi: u64, needle: [u8], rep: [u8]) -> bool {
+    if needle.len() != rep.len() || hi < lo + needle.len() { return false }
+    for i in lo..=(hi - needle.len()) {
+        if img.view_of()[i..(i + needle.len())].eq(needle) {
+            for k in 0..rep.len() { img[i + k] = rep[k] }
+            return true
+        }
+    }
+    false
+}
+
 priv fn append_zero_page(mut img: Vec<u8>, page_sz: u64) -> u32 {
     for _ in 0..page_sz { img.push(0u8) }
     let pages = (img.len() / page_sz).to_u32()
@@ -1394,16 +1405,30 @@ test "trusted writer: PRAGMA integrity_check checks freelist, orphan pages, NOT 
         assert st_w == "corruption in table st\n"
         assert st_r == "corruption in table st\n"
 
-        // Healthy STRICT short record whose ALTER default needs affinity conversion stays ok.
+        // Healthy STRICT short record whose ALTER default converts cleanly stays ok;
+        // patching 0.0 -> 1.5 fails only when a row actually omits the column.
         {
             let db = Database.open_writer("/tw_ic_alt.db", "/")?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size=512; CREATE TABLE s(k INT) STRICT; INSERT INTO s VALUES(1);")?
             let _ = db.exec("ALTER TABLE s ADD COLUMN a INT DEFAULT (-(-(-0.0)));")?
+            let _ = db.exec("CREATE TABLE sf(k INT, a INT DEFAULT 1.5) STRICT; INSERT INTO sf VALUES(1, 2);")?
         }
         let (alt_w, alt_r) = integrity_report_both("/tw_ic_alt.db")?
         assert alt_w == "ok\n"
         assert alt_r == "ok\n"
+        {
+            let db = Database.open_writer("/tw_ic_alt_bad.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE s(k INT) STRICT; INSERT INTO s VALUES(1);")?
+            let _ = db.exec("ALTER TABLE s ADD COLUMN a INT DEFAULT 0.0;")?
+        }
+        let ab_img = std.sys.Fs.read("/tw_ic_alt_bad.db")?
+        assert replace_first_bytes(mut ab_img, 100, 512, b"0.0", b"1.5")
+        std.sys.Fs.write("/tw_ic_alt_bad.db", ab_img)?
+        let (ab_w, ab_r) = integrity_report_both("/tw_ic_alt_bad.db")?
+        assert ab_w == "corruption in table s\n"
+        assert ab_r == "corruption in table s\n"
 
         // Reader STRICT fallback still catches a malformed value when an unknown
         // column collation makes full DDL parsing decline the table.
@@ -1414,17 +1439,7 @@ test "trusted writer: PRAGMA integrity_check checks freelist, orphan pages, NOT 
         }
         let sc_root = jp_table_root("/tw_ic_sc.db", "sc")?
         let sc_img = std.sys.Fs.read("/tw_ic_sc.db")?
-        let patched_coll = false
-        for i in 100u64..506u64 {
-            if sc_img[i] == 'B' && sc_img[i + 1] == 'I' && sc_img[i + 2] == 'N' &&
-                sc_img[i + 3] == 'A' && sc_img[i + 4] == 'R' && sc_img[i + 5] == 'Y' {
-                let rep = b"custom"
-                for k in 0u64..6u64 { sc_img[i + k] = rep[k] }
-                patched_coll = true
-                break
-            }
-        }
-        assert patched_coll
+        assert replace_first_bytes(mut sc_img, 100, 512, b"BINARY", b"custom")
         let sc_off = (sc_root.to_u64() - 1) * 512
         let sc_cell = sc_off + be16(sc_img.view_of(), sc_off + 8)?.to_u64()
         // cell: [payload_len=7, rowid=1, hdr_len=4, st_id=0, st_x=1, st_label=17, 97, 'h', 'i']
@@ -1457,5 +1472,22 @@ test "trusted writer: PRAGMA integrity_check checks freelist, orphan pages, NOT 
         let (vg_w, vg_r) = integrity_report_both("/tw_ic_vg.db")?
         assert vg_w == "corruption in table vg\n"
         assert vg_r == "corruption in table vg\n"
+
+        // STRICT VIRTUAL generated column catches a type mismatch (ANY 'a' -> INT).
+        {
+            let db = Database.open_writer("/tw_ic_vs.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE vs(x ANY, y INT AS (x) VIRTUAL) STRICT; INSERT INTO vs(x) VALUES(97);")?
+        }
+        let vs_root = jp_table_root("/tw_ic_vs.db", "vs")?
+        let vs_img = std.sys.Fs.read("/tw_ic_vs.db")?
+        let vs_off = (vs_root.to_u64() - 1) * 512
+        let vs_cell = vs_off + be16(vs_img.view_of(), vs_off + 8)?.to_u64()
+        assert vs_img[vs_cell + 3] == 1u8
+        vs_img[vs_cell + 3] = 15u8
+        std.sys.Fs.write("/tw_ic_vs.db", vs_img)?
+        let (vs_w, vs_r) = integrity_report_both("/tw_ic_vs.db")?
+        assert vs_w == "corruption in table vs\n"
+        assert vs_r == "corruption in table vs\n"
     }
 }
