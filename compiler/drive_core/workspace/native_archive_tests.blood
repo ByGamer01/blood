@@ -156,8 +156,12 @@ test "native archive install unpacks .tar.zst in-process and rejects corrupt or 
         std.sys.Fs.make_dir_all("$src/lib")?
         std.sys.write_text("$src/include/demo.h", "#define DEMO_ZST 1\n")?
         std.sys.write_text("$src/lib/libdemo.a", "!<arch>\n")?
+        // Seal directories/files read-only (0555/0444) like Thorn store archives.
+        assert tc_run_ok(["chmod", "-R", "a-w", src.clone()])
         let plain = "$root/demo.tar"
-        assert tc_run_ok(["tar", "-cf", plain.clone(), "-C", "$root/src", "out"])
+        let tar_ok = tc_run_ok(["tar", "-cf", plain.clone(), "-C", "$root/src", "out"])
+        tc_chmod_u_rwx(src)
+        assert tar_ok
         let raw_tar = std.sys.Fs.read(plain)?
         let compressed = std.compress.zstd.compress(raw_tar.view_of())
         let tzst = "$root/demo.tar.zst"

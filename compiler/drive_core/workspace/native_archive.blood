@@ -421,6 +421,9 @@ priv fn native_archive_install_locked(req: NativeArchiveInstall) -> Result<str, 
     }
 
     native_archive_check_tree(stage, label)?
+    // Sealed store archives (e.g. Thorn) pack directories as 0555 and files as 0444; make the
+    // verified symlink-free tree owner-writable so the receipt can be written and pruned later.
+    tc_chmod_u_rwx(stage)
     let payload = native_archive_payload_root(stage, label)?
 
     let receipt = join_root_rel(payload, TC_ARCHIVE_SHA_FILE)
