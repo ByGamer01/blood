@@ -1,0 +1,528 @@
+/// Mechanical trust-boundary, constant-purity, axiom-allowlist, and `SPEC_LOCK`
+/// checker (generalizing BoringSSL's `verify/test/CheckContracts.lean`).
+///
+/// Enforces on a checked `Env` (inspecting ALL constants, never skipping private ones):
+/// 1. **Import / reachability boundary:** no constant in `spec_prefixes` or
+///    `contract_prefixes` (nor any headline `Prop`, paired `sat_prop`, or headline
+///    theorem's type) may transitively reference any constant under
+///    `forbidden_prefixes` (e.g. `proofs`, `Proofs`, `lib`, `test`, `Lean`).
+///    All namespace and axiom comparisons use structural `NameId`s (never
+///    formatted strings), so embedded dots in `Name.str` cannot collide.
+/// 2. **Architecture isolation:** shared contracts (outside `contracts.<arch>`)
+///    cannot reference any `all_arches` prefix; `contracts.<arch>` cannot
+///    reference a different architecture's prefix.
+/// 3. **Purity:** no `opaque` (catches `partial` / hidden defs) or `axiom`
+///    declared inside `spec_prefixes`/`contract_prefixes` (and no `sorryAx`,
+///    `Lean.ofReduceBool`, `Lean.ofReduceNat`, or `Lean.trustCompiler` anywhere).
+/// 4. **Digest-pinned axiom allowlist:** every axiom in the environment (and
+///    transitively used by checked headlines/specs) must match a structural
+///    `NameId` AND its exact transitive BLAKE3 `full_digest`. The three standard
+///    Lean 4 axioms (`propext`, `Quot.sound`, `Classical.choice`) are pinned to
+///    `LEAN4_AXIOM_PINS` and cannot be overridden; any custom axiom in
+///    `allowed_axioms` must be specified as `NAME=HEX64`.
+/// 5. **Closed headline `Prop`s + semantically linked `*Satisfiable`:** each
+///    `HeadlineReq` checks `prop_name` is a closed 0-lparam `Def : Prop`,
+///    `proof_name` is a 0-lparam `Thm` whose type is definitionally equal to
+///    `prop_name`, and (when present) the paired `sat_prop_name` /
+///    `sat_proof_name` is a genuine positive witness: for
+///    `Contracts.<sym>.{bir_valid,verified}` with `Specs.<sym>.{pre,post}` in
+///    `env`, `sat_prop` must contain (under outer `Exists` and `And` only) both
+///    `Specs.<sym>.pre a_0..a_{n-1}` and `Specs.<sym>.post a_0..a_{n-1} ...`
+///    with alpha-equal input arguments; for generic headlines, `sat_prop` must
+///    not be `True` and must share at least one non-logical constant with
+///    `prop_name`.
+/// 6. **Deterministic `SPEC_LOCK`:** BLAKE3 over sorted structural `(Name, digest)`
+///    of every constant in `spec_prefixes` and `contract_prefixes` (independent
+///    of `proofs/` and `Thm` proof bodies).
+namespace proof
+
+pub const DOMAIN_SPEC_LOCK: str = "blood.proof.cic.v1.spec_lock"
+
+@derive(Eq, Show)
+pub struct HeadlineReq {
+    pub prop_name: str,
+    pub proof_name: str,
+    pub sat_prop_name: Option<str> = .None,
+    pub sat_proof_name: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct BoundaryPolicy {
+    pub spec_prefixes: Vec<str> = [],
+    pub contract_prefixes: Vec<str> = [],
+    pub forbidden_prefixes: Vec<str> = ["proofs", "Proofs", "lib", "test", "Lean"],
+    pub allowed_axioms: Vec<str> = ["propext", "Quot.sound", "Classical.choice"],
+    pub arch: Option<str> = .None,
+    pub all_arches: Vec<str> = [],
+    pub headlines: Vec<HeadlineReq> = [],
+    pub forbid_opaque_in_specs: bool = true,
+    pub check_all_env_axioms: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct BoundaryReport {
+    pub ok: bool,
+    pub spec_consts: u64,
+    pub contract_consts: u64,
+    pub headlines_checked: u64,
+    pub axioms_seen: Vec<str>,
+    pub spec_lock: [u8; 32],
+    pub violations: Vec<str>,
+}
+
+priv fn intern_prefixes(mut a: Arena, prefixes: [str]) -> Vec<NameId> {
+    let out: Vec<NameId> = []
+    for p in prefixes {
+        if p.len() == 0 { continue }
+        out.push(a.name_from_dotted(p))
+    }
+    out
+}
+
+priv fn has_any_name_prefix(a: Arena, n: NameId, prefixes: [NameId]) -> bool {
+    for p in prefixes {
+        if a.name_is_prefix(p, n) { return true }
+    }
+    false
+}
+
+priv fn is_never_allowed_axiom(wk: WellKnown, n: NameId) -> bool {
+    n == wk.sorry_ax || n == wk.of_reduce_bool || n == wk.of_reduce_nat || n == wk.trust_compiler
+}
+
+priv fn std_axiom_pin(name: str) -> Option<[u8; 32]> {
+    for (nm, hex) in LEAN4_AXIOM_PINS {
+        if nm == name { return parse_digest_hex(hex) }
+    }
+    .None
+}
+
+priv fn is_std_axiom_name(name: str) -> bool {
+    name == "propext" || name == "Quot.sound" || name == "Classical.choice"
+}
+
+priv fn parse_allowed_axioms(mut a: Arena, specs: [str], mut violations: Vec<str>) -> Map<u32, [u8; 32]> {
+    let out: Map<u32, [u8; 32]> = Map.new()
+    for raw in specs {
+        let parts: Vec<str> = [p.clone() for p in raw.split("=")]
+        if parts.len() == 1 {
+            let nm = parts[0]
+            if !is_std_axiom_name(nm) {
+                violations.push("custom allowed axiom `$nm` must pin full_digest as `NAME=HEX64`")
+                continue
+            }
+            let .Some(d) = std_axiom_pin(nm) else {
+                violations.push("missing built-in digest pin for standard axiom `$nm`")
+                continue
+            }
+            let nid = a.name_from_dotted(nm)
+            out.insert(nid.raw, d)
+        } else if parts.len() == 2 && parts[0].len() > 0 {
+            let nm = parts[0]
+            let .Some(d) = parse_digest_hex(parts[1]) else {
+                violations.push("invalid 64-hex digest in allowed axiom `$raw`")
+                continue
+            }
+            if is_std_axiom_name(nm) {
+                let .Some(sd) = std_axiom_pin(nm) else {
+                    violations.push("missing built-in digest pin for standard axiom `$nm`")
+                    continue
+                }
+                if d != sd {
+                    violations.push("cannot override canonical digest pin for standard axiom `$nm`")
+                    continue
+                }
+            }
+            let nid = a.name_from_dotted(nm)
+            out.insert(nid.raw, d)
+        } else {
+            violations.push("invalid allowed axiom entry `$raw` (expected NAME or NAME=HEX64)")
+        }
+    }
+    out
+}
+
+priv fn check_axiom_allowed(ct: ConstTable, a: Arena, ax: NameId, allowed: Map<u32, [u8; 32]>) -> Option<str> {
+    let nm = a.format_name(ax)
+    if is_never_allowed_axiom(a.wk, ax) {
+        return .Some("forbidden unsound/compiler-trusting axiom `$nm`")
+    }
+    let .Some(want) = allowed.lookup(ax.raw) else {
+        return .Some("disallowed axiom `$nm`")
+    }
+    let .Some(idx) = ct.find_idx(ax) else {
+        return .Some("unknown axiom `$nm`")
+    }
+    let got = ct.entry(idx).full_digest
+    if got != want {
+        return .Some("axiom `$nm` digest mismatch (got ${digest_hex(got)}, want ${digest_hex(want)})")
+    }
+    .None
+}
+
+priv fn direct_refs(ct: ConstTable, a: Arena, ci: ConstInfo) -> Vec<NameId> {
+    let seen_e: Set<u32> = Set.new()
+    let used: Set<u32> = Set.new()
+    a.collect_consts(ci.ty, mut seen_e, mut used)
+    match ci.kind {
+        .Def { value, .. } | .Opaque { value } => a.collect_consts(value, mut seen_e, mut used)
+        .Thm { .. } => ()
+        .Inductive { ctors, all, .. } => {
+            for c in ctors { let _ = used.insert(c.raw) }
+            for m in all { let _ = used.insert(m.raw) }
+        }
+        .Ctor { induct, .. } => { let _ = used.insert(induct.raw) }
+        .Rec { all, rules, .. } => {
+            for m in all { let _ = used.insert(m.raw) }
+            for r in rules { a.collect_consts(r.rhs, mut seen_e, mut used) }
+        }
+        .Axiom | .Quot { .. } => ()
+    }
+    let _ = ct
+    [NameId { raw: id } for id in used.items_view()]
+}
+
+priv fn check_headline_pair(
+    mut env: Env,
+    prop_s: str,
+    proof_s: str,
+    allowed: Map<u32, [u8; 32]>,
+    mut budget: Budget,
+    mut violations: Vec<str>,
+) {
+    let pn = env.arena.name_from_dotted(prop_s)
+    let tn = env.arena.name_from_dotted(proof_s)
+    let .Some(pi) = env.consts.find_idx(pn) else {
+        violations.push("missing headline Prop `$prop_s`"); return
+    }
+    let pci = env.consts.entries[pi].clone()
+    if !pci.is_def() { violations.push("headline `$prop_s` must be a `def`, not a theorem/axiom/opaque") }
+    if pci.lparams.len() != 0 { violations.push("headline `$prop_s` must be closed (0 universe params)") }
+    let tc = Checker.new([], .All)
+    let prop_e = env.arena.wk.prop_expr
+    let is_p = tc.is_def_eq(env.consts, mut env.arena, mut budget, pci.ty, prop_e) ?? false
+    if !is_p { violations.push("headline `$prop_s` must have type `Prop`") }
+
+    let .Some(ti) = env.consts.find_idx(tn) else {
+        violations.push("missing headline proof theorem `$proof_s` for `$prop_s`"); return
+    }
+    let tci = env.consts.entries[ti].clone()
+    if !tci.is_thm() { violations.push("headline proof `$proof_s` must be a `theorem`") }
+    if tci.lparams.len() != 0 { violations.push("headline proof `$proof_s` must have 0 universe params") }
+    let .Ok(pc) = (try env.arena.mk_const(pn, [])) else {
+        violations.push("budget error checking headline `$prop_s`"); return
+    }
+    let tc2 = Checker.new([], .All)
+    let matches = tc2.is_def_eq(env.consts, mut env.arena, mut budget, tci.ty, pc) ?? false
+    if !matches { violations.push("theorem `$proof_s` does not prove headline `$prop_s`") }
+    for ax in tci.axioms {
+        if check_axiom_allowed(env.consts, env.arena, ax, allowed) is .Some(why) {
+            violations.push("headline proof `$proof_s` depends on $why")
+        }
+    }
+}
+
+priv fn contract_spec_stem(prop_s: str) -> Option<str> {
+    if !prop_s.starts_with("Contracts.") { return .None }
+    let rest = prop_s[10..prop_s.len()]
+    if rest.ends_with(".bir_valid") && rest.len() > 10 {
+        return .Some(rest[0..(rest.len() - 10)].clone())
+    }
+    if rest.ends_with(".verified") && rest.len() > 9 {
+        return .Some(rest[0..(rest.len() - 9)].clone())
+    }
+    .None
+}
+
+priv fn collect_positive_conjuncts(a: Arena, root: ExprId, and_n: NameId, exists_n: NameId) -> Vec<ExprId> {
+    // Peel outer `Exists (fun x => ...)` binders (keeping one shared binder depth for alpha_eq),
+    // then flatten strictly positive `And` trees. Never descend into `Or`, `Pi`/`Not`, or `Iff`.
+    let cur = root
+    let peeled: u32 = 0
+    while peeled < 64u32 {
+        let args: Vec<ExprId> = []
+        let fn_e = a.get_app_args(cur, mut args)
+        if a.is_const_named(fn_e, exists_n) && args.len() == 2 {
+            if a.node(args[1]) is .Lam { body, .. } {
+                cur = body; peeled += 1; continue
+            }
+        }
+        break
+    }
+    let out: Vec<ExprId> = []
+    let stack: Vec<ExprId> = [cur]
+    while stack.len() > 0 {
+        let e = stack.pop() catch { std.NotFound => break }
+        let args: Vec<ExprId> = []
+        let fn_e = a.get_app_args(e, mut args)
+        if a.is_const_named(fn_e, and_n) && args.len() == 2 {
+            stack.push(args[1]); stack.push(args[0])
+        } else {
+            out.push(e)
+        }
+    }
+    out
+}
+
+priv fn count_pi_arity(a: Arena, ty0: ExprId) -> u64 {
+    let cur = ty0
+    let n: u64 = 0
+    while a.node(cur) is .Pi { body, .. } {
+        n += 1; cur = body
+    }
+    n
+}
+
+priv fn is_logical_connective(a: Arena, n: NameId) -> bool {
+    let s = a.format_name(n)
+    s == "True" || s == "False" || s == "And" || s == "Or" || s == "Not"
+        || s == "Exists" || s == "Eq" || s == "Iff" || s == "True.intro" || s == "Eq.refl"
+}
+
+priv fn check_sat_pairing(
+    mut env: Env,
+    prop_s: str,
+    sat_s: str,
+    mut budget: Budget,
+    mut violations: Vec<str>,
+) {
+    let pn = env.arena.name_from_dotted(prop_s)
+    let sn = env.arena.name_from_dotted(sat_s)
+    if env.consts.find_idx(pn) is .None { return }
+    let .Some(si) = env.consts.find_idx(sn) else { return }
+    let .Def { value: sval, .. } = env.consts.entry(si).kind else { return }
+    let and_n = env.arena.name_from_dotted("And")
+    let exists_n = env.arena.name_from_dotted("Exists")
+
+    if contract_spec_stem(prop_s) is .Some(sym) {
+        let pre_n = env.arena.name_from_dotted("Specs.$sym.pre")
+        let post_n = env.arena.name_from_dotted("Specs.$sym.post")
+        if env.consts.find_idx(pre_n) is .Some(pre_i) && env.consts.find_idx(post_n) is .Some(post_i) {
+            let pre_ar = count_pi_arity(env.arena, env.consts.entry(pre_i).ty)
+            let post_ar = count_pi_arity(env.arena, env.consts.entry(post_i).ty)
+            let conjs = collect_positive_conjuncts(env.arena, sval, and_n, exists_n)
+            let pre_calls: Vec<Vec<ExprId>> = []
+            let post_calls: Vec<Vec<ExprId>> = []
+            for c in conjs {
+                let args: Vec<ExprId> = []
+                let fn_e = env.arena.get_app_args(c, mut args)
+                if env.arena.is_const_named(fn_e, pre_n) && args.len() == pre_ar {
+                    pre_calls.push(move args)
+                } else if env.arena.is_const_named(fn_e, post_n) && args.len() == post_ar && post_ar >= pre_ar {
+                    post_calls.push(move args)
+                }
+            }
+            let matched = for pa in pre_calls {
+                let hit = for qa in post_calls {
+                    let same = for k in 0..pre_ar {
+                        if !env.arena.alpha_eq(pa[k], qa[k]) { break false }
+                    } else { true }
+                    if same { break true }
+                } else { false }
+                if hit { break true }
+            } else { false }
+            if !matched {
+                violations.push("satisfiable Prop `$sat_s` for `$prop_s` must positively assert both `Specs.$sym.pre` and `Specs.$sym.post` on matching input arguments")
+            }
+            return
+        }
+    }
+
+    // Generic headline pairing (e.g. external Lean specs): reject trivial `True` and
+    // require sharing at least one non-logical constant with `prop_s`.
+    let true_n = env.arena.name_from_dotted("True")
+    if env.consts.contains(true_n) {
+        if (try env.arena.mk_const(true_n, [])) is .Ok(te) {
+            let tc = Checker.new([], .All)
+            if (tc.is_def_eq(env.consts, mut env.arena, mut budget, sval, te) ?? false) {
+                violations.push("satisfiable Prop `$sat_s` for `$prop_s` is trivially `True`")
+                return
+            }
+        }
+    }
+    let p_refs: Set<u32> = Set.new()
+    let p_stk: Vec<NameId> = [pn]
+    while p_stk.len() > 0 && p_refs.len() < 4096 {
+        let cur = p_stk.pop() catch { std.NotFound => break }
+        if !p_refs.insert(cur.raw) { continue }
+        if env.consts.find_idx(cur) is .Some(ci_i) {
+            for d in direct_refs(env.consts, env.arena, env.consts.entry(ci_i)) {
+                if !p_refs.contains(d.raw) { p_stk.push(d) }
+            }
+        }
+    }
+    let s_seen: Set<u32> = Set.new()
+    let s_used: Set<u32> = Set.new()
+    env.arena.collect_consts(sval, mut s_seen, mut s_used)
+    let shared = for id in s_used.items_view() {
+        let nid = NameId { raw: id }
+        if !is_logical_connective(env.arena, nid) && p_refs.contains(id) { break true }
+    } else { false }
+    if !shared {
+        violations.push("satisfiable Prop `$sat_s` shares no non-logical constant with headline `$prop_s`")
+    }
+}
+
+/// Run the full `CheckContracts` boundary/purity/axiom check and compute `SPEC_LOCK`.
+pub fn check_boundary(mut env: Env, policy: BoundaryPolicy, mut budget: Budget) -> BoundaryReport {
+    let violations: Vec<str> = []
+    let axioms_seen: Vec<str> = []
+    let wk = env.arena.wk.clone()
+    let allowed = parse_allowed_axioms(mut env.arena, policy.allowed_axioms.view_of(), mut violations)
+    let spec_prefs = intern_prefixes(mut env.arena, policy.spec_prefixes.view_of())
+    let contract_prefs = intern_prefixes(mut env.arena, policy.contract_prefixes.view_of())
+    let forbid_prefs = intern_prefixes(mut env.arena, policy.forbidden_prefixes.view_of())
+
+    // 1. Scan all declared axioms (structural NameId + pinned full_digest).
+    for i in 0..env.consts.len() {
+        let ci = env.consts.entry(i)
+        if ci.is_axiom() {
+            let nm = env.arena.format_name(ci.name)
+            axioms_seen.push(nm.clone())
+            if is_never_allowed_axiom(wk, ci.name) {
+                violations.push("forbidden unsound/compiler-trusting axiom `$nm`")
+            } else if policy.check_all_env_axioms {
+                if check_axiom_allowed(env.consts, env.arena, ci.name, allowed) is .Some(why) {
+                    violations.push(why)
+                }
+            }
+        }
+    }
+    axioms_seen.sort_by(|x, y| std.Ord.cmp(x, y))
+
+    // 2. Collect spec and contract roots and check local purity.
+    let spec_roots: Vec<(str, NameId, [u8; 32], bool)> = [] // (formatted, id, digest, is_contract)
+    let spec_count: u64 = 0
+    let contract_count: u64 = 0
+    for i in 0..env.consts.len() {
+        let ci = env.consts.entry(i)
+        let is_s = has_any_name_prefix(env.arena, ci.name, spec_prefs.view_of())
+        let is_c = has_any_name_prefix(env.arena, ci.name, contract_prefs.view_of())
+        if !is_s && !is_c { continue }
+        let nm = env.arena.format_name(ci.name)
+        if is_s { spec_count += 1 }
+        if is_c { contract_count += 1 }
+        if ci.is_axiom() {
+            violations.push("axiom `$nm` declared inside spec/contract namespace")
+        }
+        if policy.forbid_opaque_in_specs && ci.is_opaque() {
+            violations.push("opaque/partial constant `$nm` declared inside spec/contract namespace")
+        }
+        // `Thm` contributes only `type_digest` so proof edits never churn `SPEC_LOCK`.
+        let dig = if ci.is_thm() { ci.type_digest } else { ci.full_digest }
+        spec_roots.push((nm, ci.name, dig, is_c))
+    }
+
+    // 3. Walk transitive reachability from every spec/contract constant AND every
+    //    headline Prop / sat Prop / headline theorem type (excluding `Thm` proof bodies).
+    let visited: Set<u32> = Set.new()
+    let stack: Vec<(NameId, str)> = []
+    for (rnm, rid, _, _) in spec_roots {
+        stack.push((rid, rnm.clone()))
+    }
+    for hl in policy.headlines {
+        let pn = env.arena.name_from_dotted(hl.prop_name)
+        stack.push((pn, hl.prop_name.clone()))
+        let tn = env.arena.name_from_dotted(hl.proof_name)
+        if env.consts.find_idx(tn) is .Some(ti) {
+            for dep in direct_refs(env.consts, env.arena, env.consts.entry(ti)) {
+                stack.push((dep, "${hl.proof_name} (type)"))
+            }
+        }
+        if hl.sat_prop_name is .Some(sp) {
+            let sn = env.arena.name_from_dotted(sp)
+            stack.push((sn, sp.clone()))
+        }
+        if hl.sat_proof_name is .Some(st) {
+            let stn = env.arena.name_from_dotted(st)
+            if env.consts.find_idx(stn) is .Some(sti) {
+                for dep in direct_refs(env.consts, env.arena, env.consts.entry(sti)) {
+                    stack.push((dep, "$st (type)"))
+                }
+            }
+        }
+    }
+    while stack.len() > 0 {
+        let (cur, origin) = stack.pop() catch { std.NotFound => break }
+        if visited.contains(cur.raw) { continue }
+        let _ = visited.insert(cur.raw)
+        let cnm = env.arena.format_name(cur)
+        if has_any_name_prefix(env.arena, cur, forbid_prefs.view_of()) {
+            violations.push("spec/contract `$origin` transitively reaches forbidden constant `$cnm`")
+        }
+        if is_never_allowed_axiom(wk, cur) {
+            violations.push("spec/contract `$origin` transitively reaches forbidden axiom `$cnm`")
+        }
+        let .Some(idx) = env.consts.find_idx(cur) else { continue }
+        let ci = env.consts.entry(idx)
+        if policy.forbid_opaque_in_specs && ci.is_opaque() {
+            violations.push("spec/contract `$origin` transitively reaches opaque constant `$cnm`")
+        }
+        if ci.is_axiom() {
+            if check_axiom_allowed(env.consts, env.arena, cur, allowed) is .Some(why) {
+                violations.push("spec/contract `$origin` transitively reaches $why")
+            }
+        }
+        for dep in direct_refs(env.consts, env.arena, ci) {
+            if !visited.contains(dep.raw) { stack.push((dep, origin.clone())) }
+        }
+    }
+
+    // 4. Architecture isolation across contract constants (structural `NameId` prefixes).
+    if policy.all_arches.len() > 0 {
+        let arch_prefs: Vec<(str, Vec<NameId>)> = []
+        for ar in policy.all_arches {
+            let ps: Vec<NameId> = []
+            for cp in policy.contract_prefixes {
+                if cp.len() > 0 { ps.push(env.arena.name_from_dotted("$cp.$ar")) }
+            }
+            arch_prefs.push((ar.clone(), move ps))
+        }
+        for (rnm, rid, _, is_c) in spec_roots {
+            if !is_c { continue }
+            let own_arch: Option<str> = for (ar, ps) in arch_prefs {
+                if has_any_name_prefix(env.arena, rid, ps.view_of()) { break .Some(ar.clone()) }
+            } else { .None }
+            let .Some(idx) = env.consts.find_idx(rid) else { continue }
+            for dep in direct_refs(env.consts, env.arena, env.consts.entry(idx)) {
+                for (ar, ps) in arch_prefs {
+                    if has_any_name_prefix(env.arena, dep, ps.view_of()) && own_arch != .Some(ar.clone()) {
+                        let dnm = env.arena.format_name(dep)
+                        violations.push("contract `$rnm` crosses architecture boundary into `$dnm`")
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Check closed headline `Prop`s + optional paired `*Satisfiable`.
+    let hl_count: u64 = 0
+    for hl in policy.headlines {
+        check_headline_pair(mut env, hl.prop_name, hl.proof_name, allowed, mut budget, mut violations)
+        match (hl.sat_prop_name.clone(), hl.sat_proof_name.clone()) {
+            (.Some(sp), .Some(st)) => {
+                check_headline_pair(mut env, sp, st, allowed, mut budget, mut violations)
+                check_sat_pairing(mut env, hl.prop_name, sp, mut budget, mut violations)
+            }
+            (.Some(sp), .None) => violations.push("headline `${hl.prop_name}` specifies satisfiable Prop `$sp` without proof")
+            (.None, .Some(_)) => violations.push("headline `${hl.prop_name}` specifies satisfiable proof without Prop")
+            (.None, .None) => ()
+        }
+        hl_count += 1
+    }
+
+    // 6. Compute deterministic `SPEC_LOCK` digest (structural Name encoding).
+    spec_roots.sort_by(|x, y| std.Ord.cmp(x.0, y.0))
+    let h = std.hash.Blake3.derive_key(DOMAIN_SPEC_LOCK)
+    h_u64(mut h, spec_roots.len())
+    for (_, rid, dig, _) in spec_roots {
+        hash_name(mut h, env.arena, rid)
+        h.update(dig)
+    }
+    let spec_lock = h.finish()
+    let ok = violations.len() == 0
+    BoundaryReport {
+        ok, spec_consts: spec_count, contract_consts: contract_count,
+        headlines_checked: hl_count, axioms_seen, spec_lock, violations,
+    }
+}
