@@ -1,0 +1,374 @@
+/// Unit and stub-subprocess regression tests for `blood-dev ci smoke-real-pkg`.
+namespace bdev;
+
+test "smoke-real-pkg: parse_time_stats Darwin and GNU valid and invalid cases" {
+    // Darwin (-l) valid cases.
+    let d0: str = "        0.00 real         0.00 user         0.00 sys\n             1048576  maximum resident set size\n"
+    assert parse_time_stats(.Darwin, d0) == .Some(TimeStats { wall_ms: 0u64, rss_mib: 1u64 })
+
+    let d1: str = "        1.234 real        0.50 user         0.10 sys\n            52428800  maximum resident set size\n"
+    assert parse_time_stats(.Darwin, d1) == .Some(TimeStats { wall_ms: 1234u64, rss_mib: 50u64 })
+
+    // Half-up rounding and first matching line wins.
+    let d_round: str = "        1.2345 real       0.00 user\n        9.999 real       0.00 user\n             1572864  maximum resident set size\n             9999999  maximum resident set size\n"
+    assert parse_time_stats(.Darwin, d_round) == .Some(TimeStats { wall_ms: 1235u64, rss_mib: 2u64 })
+
+    // GNU (-v) valid cases.
+    let g0: str = "\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.00\n\tMaximum resident set size (kbytes): 1024\n"
+    assert parse_time_stats(.Gnu, g0) == .Some(TimeStats { wall_ms: 0u64, rss_mib: 1u64 })
+
+    let g1: str = "\tElapsed (wall clock) time (h:mm:ss or m:ss): 1:02:03.4\n\tMaximum resident set size (kbytes): 20480\n"
+    assert parse_time_stats(.Gnu, g1) == .Some(TimeStats { wall_ms: 3_723_400u64, rss_mib: 20u64 })
+
+    let g_round: str = "\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:01.0005\n\tMaximum resident set size (kbytes): 1536\n"
+    assert parse_time_stats(.Gnu, g_round) == .Some(TimeStats { wall_ms: 1001u64, rss_mib: 2u64 })
+
+    // Empty and garbage.
+    assert parse_time_stats(.Darwin, "") is .None
+    assert parse_time_stats(.Gnu, "") is .None
+    assert parse_time_stats(.Darwin, "unexpected output\n") is .None
+    assert parse_time_stats(.Gnu, "unexpected output\n") is .None
+
+    // Missing RSS / missing wall.
+    assert parse_time_stats(.Darwin, "        0.50 real\n") is .None
+    assert parse_time_stats(.Darwin, "        0.50 real \n") is .None
+    assert parse_time_stats(.Darwin, "             1048576  maximum resident set size\n") is .None
+    assert parse_time_stats(.Gnu, "\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:01.00\n") is .None
+    assert parse_time_stats(.Gnu, "\tMaximum resident set size (kbytes): 1024\n") is .None
+
+    // Non-numeric / malformed fields.
+    assert parse_time_stats(.Darwin, "        abc real\n             1048576  maximum resident set size\n") is .None
+    assert parse_time_stats(.Darwin, "        abc real \n             1048576  maximum resident set size\n") is .None
+    assert parse_time_stats(.Darwin, "        0.50 real \n             abc  maximum resident set size\n") is .None
+    assert parse_time_stats(.Gnu, "\tElapsed (wall clock) time (h:mm:ss or m:ss): 12\n\tMaximum resident set size (kbytes): 1024\n") is .None
+    assert parse_time_stats(.Gnu, "\tElapsed (wall clock) time (h:mm:ss or m:ss): 1:2:3:4\n\tMaximum resident set size (kbytes): 1024\n") is .None
+    assert parse_time_stats(.Gnu, "\tElapsed (wall clock) time (h:mm:ss or m:ss): 1.5:02\n\tMaximum resident set size (kbytes): 1024\n") is .None
+    assert parse_time_stats(.Gnu, "\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:01.00\n\tMaximum resident set size (kbytes): 12k\n") is .None
+
+    // Missing file fails closed for both flavors.
+    provide { std.sys.MemFs } {
+        assert read_time_stats(.Darwin, "/missing.time") is .None
+        assert read_time_stats(.Gnu, "/missing.time") is .None
+    }
+}
+
+test "smoke-real-pkg: lint_output_ok accepts clean or advice-only and fails closed otherwise" {
+    assert lint_output_ok("ok: 0 lint findings\n")
+    let advice: str = "cst.blood:807:1: advice lint[bool_param_flag] (toml.build_cst_validated): function `toml.build_cst_validated` takes 2 `bool` parameters | fix: group flags\nparse/value.blood:12: advice lint[needless_clone] (toml.test (case 1)): copy passed to read param\ntoml.helper: advice lint[too_many_params]: takes 12 parameters\n"
+    assert lint_output_ok(advice)
+
+    // Missing file fails closed.
+    provide { std.sys.MemFs } {
+        assert !lint_file_ok("/missing.lint")
+    }
+
+    // Empty, blank, trailing blank, garbage, warning, error, spoof, mixed, trailing garbage, ok+advice, dup-ok.
+    assert !lint_output_ok("")
+    assert !lint_output_ok("\n")
+    assert !lint_output_ok("\n\n")
+    assert !lint_output_ok("ok: 0 lint findings\n\n")
+    assert !lint_output_ok("unexpected output\n")
+    assert !lint_output_ok("cst.blood:1:1: warning lint[unused_local] (toml.f): unused local `x`\n")
+    assert !lint_output_ok("cst.blood:1:1: error check[type_mismatch] (toml.f): expected u64\n")
+    assert !lint_output_ok("cst.blood:1:1: warning lint[unused_local] (toml.f): advice lint[bool_param_flag]: spoof\n")
+    assert !lint_output_ok("cst.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\ncst.blood:2:1: warning lint[unused_local] (toml.f): unused local `x`\n")
+    assert !lint_output_ok("cst.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\nstderr noise\n")
+    assert !lint_output_ok("ok: 0 lint findings\ncst.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\n")
+    assert !lint_output_ok("ok: 0 lint findings\nok: 0 lint findings\n")
+    assert !lint_output_ok("cst.blood:1:1: advice lint[bool_param_flag] (): empty symbol\n")
+    assert !lint_output_ok("cst.blood:1:1: advice lint[bool_param_flag]: \n")
+}
+
+test "smoke-real-pkg: CLI parsing, env scrubbing, show --sig, and test --list checks" {
+    assert parse_smoke_args(["-h"]) is .Ok(.Help)
+    assert parse_smoke_args(["--help"]) is .Ok(.Help)
+    let .Ok(.Run(def_cfg)) = parse_smoke_args(["/bin/blood", "pkg/toml"]) else { assert false; return }
+    assert def_cfg.show_sym == "toml.parse"
+    assert def_cfg.vm_filter == "TOML 1.1"
+    assert def_cfg.min_passed == 60u64
+    assert def_cfg.blood == "/bin/blood"
+    assert def_cfg.pkg_src == "pkg/toml"
+
+    let .Ok(.Run(eq_cfg)) = parse_smoke_args([
+        "--show=a.b",
+        "--vm-filter", "custom",
+        "--min-passed=7",
+        "--",
+        "-blood",
+        "-pkg",
+    ]) else { assert false; return }
+    assert eq_cfg.show_sym == "a.b"
+    assert eq_cfg.vm_filter == "custom"
+    assert eq_cfg.min_passed == 7u64
+    assert eq_cfg.blood == "-blood"
+    assert eq_cfg.pkg_src == "-pkg"
+
+    assert parse_smoke_args(["--bogus", "b", "p"]) is .Err(e1) && e1.show_usage
+    assert parse_smoke_args(["--show"]) is .Err(e2) && !e2.show_usage
+    assert parse_smoke_args(["--vm-filter"]) is .Err(_)
+    assert parse_smoke_args(["--min-passed"]) is .Err(_)
+    assert parse_smoke_args(["--min-passed", "abc", "b", "p"]) is .Err(_)
+    assert parse_smoke_args(["--min-passed", "", "b", "p"]) is .Err(_)
+    assert parse_smoke_args(["only-one"]) is .Err(e3) && e3.show_usage
+    assert parse_smoke_args(["a", "b", "c"]) is .Err(e4) && e4.show_usage
+
+    // Env scrubbing keeps only BLOOD_STD_STORE, BLOOD_THREADS, BLOOD_JOBS among BLOOD_*.
+    let base: [str; 8] = [
+        "PATH=/usr/bin:/bin",
+        "BLOOD_STD_STORE=/sys",
+        "BLOOD_THREADS=4",
+        "BLOOD_JOBS=2",
+        "BLOOD_DB=/leak",
+        "BLOOD_CACHE_DIR=/leak2",
+        "HOME=/orig-home",
+        "LC_ALL=en_US.UTF-8",
+    ]
+    let scrubbed: Vec<str> = scrub_smoke_env(base, "/tmp/work")
+    assert ci_vec_contains(scrubbed.view_of(), "PATH=/usr/bin:/bin")
+    assert ci_vec_contains(scrubbed.view_of(), "BLOOD_STD_STORE=/sys")
+    assert ci_vec_contains(scrubbed.view_of(), "BLOOD_THREADS=4")
+    assert ci_vec_contains(scrubbed.view_of(), "BLOOD_JOBS=2")
+    assert ci_vec_contains(scrubbed.view_of(), "LC_ALL=C")
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let want_home: str = std.path.join_in(flavor, "/tmp/work", "home")
+    let want_tmp: str = std.path.join_in(flavor, "/tmp/work", "tmp")
+    let want_cache: str = std.path.join_in(flavor, want_home, ".cache")
+    assert ci_vec_contains(scrubbed.view_of(), "HOME=${want_home}")
+    assert ci_vec_contains(scrubbed.view_of(), "TMPDIR=${want_tmp}")
+    assert ci_vec_contains(scrubbed.view_of(), "XDG_CACHE_HOME=${want_cache}")
+    for entry in scrubbed {
+        assert !entry.starts_with("BLOOD_DB=")
+        assert !entry.starts_with("BLOOD_CACHE_DIR=")
+        assert entry != "HOME=/orig-home"
+        assert entry != "LC_ALL=en_US.UTF-8"
+    }
+
+    // show --sig matching.
+    assert show_sig_matches("pub fn toml.parse(s: str) -> u64\n", "toml.parse")
+    assert show_sig_matches("fn toml.parse<T>(s: str)\n", "toml.parse")
+    assert show_sig_matches("pub fn root.toml.parse(s: str)\n", "toml.parse")
+    assert !show_sig_matches("pub fn tomlXparse(s: str)\n", "toml.parse")
+    assert !show_sig_matches("pub myfn toml.parse(s: str)\n", "toml.parse")
+    assert !show_sig_matches("pub fn toml.parse_doc(s: str)\n", "toml.parse")
+    assert !show_sig_matches("pub fn other.parse(s: str)\n", "toml.parse")
+
+    // test --list . rejects std.* and skipped std.*.
+    assert !has_listed_std_test("toml.parse_ok\nlisted=1 picked=1 skipped=0\n")
+    assert has_listed_std_test("std.core.eq\nlisted=1 picked=1 skipped=0\n")
+    assert has_listed_std_test("skipped std.core.eq\nlisted=0 picked=0 skipped=1\n")
+    assert !has_listed_std_test("my_std.core.eq\n")
+
+    // Warm JSON parser fails closed on malformed/missing fields.
+    assert parse_warm_test_json("") is .Err(_)
+    assert parse_warm_test_json("{bad") is .Err(_)
+    assert parse_warm_test_json("[]") is .Err(_)
+    assert parse_warm_test_json("{\"executed\":0}") is .Err(_)
+    assert parse_warm_test_json("{\"choices\":[]}") is .Err(_)
+    assert parse_warm_test_json("{\"choices\":[{\"tier\":1,\"cached\":true}],\"executed\":0}") is .Err(_)
+    assert parse_warm_test_json("{\"choices\":[{\"tier\":\"Pure\",\"cached\":\"yes\"}],\"executed\":0}") is .Err(_)
+    assert parse_warm_test_json("{\"choices\":[{\"tier\":\"Pure\"}],\"executed\":0}") is .Err(_)
+    assert parse_warm_test_json("{\"choices\":[{\"cached\":true}],\"executed\":0}") is .Err(_)
+    assert parse_warm_test_json("{\"choices\":[{\"tier\":\"Pure\",\"cached\":true}],\"executed\":\"0\"}") is .Err(_)
+    let .Ok(empty_ws) = parse_warm_test_json("{\"choices\":[],\"executed\":0}") else { assert false; return }
+    assert empty_ws.total == 0u64 && empty_ws.tiers == ""
+}
+
+priv fn write_fake_smoke_blood(root: str, id: str, mode: str, count: u64, json: str) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    let target: str = "${root}/fake-blood-${id}"
+    let jf: str = "${root}/fake-json-${id}"
+    let state: str = "${root}/fake-calls-${id}"
+    try {
+        std.sys.write_text(jf, "${json}\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write ${jf}: ${kind}"),
+    }
+    let script: str = "#!/bin/sh\nmode=${mode}\nstate='${state}'\ncase \"$$*\" in\n    *--version*) printf 'blood 0.0.0 (stub)\\n' ;;\n    *\" check\") printf 'ok: check\\n' ;;\n    *\" show --sig \"*) printf 'pub fn toml.parse(s: str) -> u64\\n' ;;\n    *\" map --sig\"*) i=0; while [ \"$$i\" -lt 10 ]; do printf 'pub fn f%d()\\n' \"$$i\"; i=$$((i + 1)); done ;;\n    *\" lint\")\n        if [ \"$$mode\" = ok ]; then\n            printf 'ok: 0 lint findings\\n'\n        elif [ \"$$mode\" = stderr ]; then\n            printf 'ok: 0 lint findings\\n'\n            printf 'stderr noise\\n' >&2\n        elif [ \"$$mode\" = same ]; then\n            printf 'a.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\\n'\n        elif [ ! -f \"$$state\" ]; then\n            : > \"$$state\"\n            printf 'a.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\\n'\n        else\n            printf 'a.blood:2:1: advice lint[bool_param_flag] (toml.g): two bools\\n'\n        fi\n        ;;\n    *\" --json test\") cat '${jf}' ;;\n    *\" test --list .\")\n        if [ \"$$mode\" = stdlist ]; then\n            printf 'std.leaked\\n'\n        fi\n        printf 'listed=${count} picked=${count} skipped=0\\n'\n        ;;\n    *\" test --engine vm \"*) printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\\n' ;;\n    *\" test\")\n        if [ ! -f \"$$state.t\" ]; then\n            : > \"$$state.t\"\n            printf 'ok listed=0 picked=${count} executed=${count} passed=${count} failed=0 skipped=0 refused=0\\n'\n        else\n            printf 'ok listed=0 picked=${count} executed=0 passed=${count} failed=0 skipped=0 refused=0 cached=${count}\\n'\n        fi\n        ;;\nesac\n"
+    match ci_write_executable(target, script) {
+        .Ok(_) => .Ok(target),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn has_trailing_ok_row(text: str) -> bool {
+    for line in kaizen_raw_lines(text) {
+        if line.ends_with("  ok") { return true }
+    }
+    false
+}
+
+test "smoke-real-pkg: end-to-end stub time, lint parity, stderr merge, and tier gate" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let .Ok(root) = ci_make_temp_dir("smoke-real-pkg-test") else { assert false; return }
+        defer ci_remove_tree_quiet(root)
+
+        let fake_pkg: str = "${root}/fake-pkg"
+        let pkg_ok: bool = try {
+            std.sys.Fs.make_dir_all(fake_pkg)?
+            std.sys.write_text("${fake_pkg}/package.blood", "Package { name: \"fake\" src: \".\" }\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert pkg_ok
+
+        // Stub time that emits nothing to -o.
+        let stub_time: str = "${root}/stub-time"
+        let stub_time_src: str = "#!/bin/sh\nif [ \"$${1:-}\" = \"--version\" ]; then\n    printf 'GNU time (stub)\\n'\n    exit 0\nfi\nshift 3\nexec \"$$@\"\n"
+        assert ci_write_executable(stub_time, stub_time_src) is .Ok(_)
+
+        let bare_blood: str = "${root}/fake-blood"
+        assert ci_write_executable(bare_blood, "#!/bin/sh\nprintf 'ok: 0 lint findings\\n'\nexit 0\n") is .Ok(_)
+
+        let out_miss: str = ""
+        let err_miss: str = ""
+        let rc_miss: u8 = run_smoke_real_pkg_with(["--min-passed", "0", bare_blood.clone(), fake_pkg.clone()], stub_time, mut out_miss, mut err_miss)
+        assert rc_miss == 1u8
+        assert out_miss.contains("missing or unparsed wall time; missing or unparsed peak RSS")
+        assert !has_trailing_ok_row(out_miss)
+
+        // Stub time that writes valid Darwin/GNU stats.
+        let ok_time: str = "${root}/ok-time"
+        let ok_time_src: str = "#!/bin/sh\nif [ \"$${1:-}\" = \"--version\" ]; then\n    printf 'GNU time (stub)\\n'\n    exit 0\nfi\nflag=$$1\ntfile=$$3\nshift 3\nrc=0\n\"$$@\" || rc=$$?\nif [ \"$$flag\" = -l ]; then\n    printf '        0.01 real         0.00 user         0.00 sys\\n             1048576  maximum resident set size\\n' > \"$$tfile\"\nelse\n    printf '\\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.01\\n\\tMaximum resident set size (kbytes): 1024\\n' > \"$$tfile\"\nfi\nexit \"$$rc\"\n"
+        assert ci_write_executable(ok_time, ok_time_src) is .Ok(_)
+
+        let one_pure: str = "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true}],\"executed\":0,\"ok\":true}"
+
+        // Matching advice-only cold/warm lint passes.
+        let .Ok(fb_same) = write_fake_smoke_blood(root, "same", "same", 1u64, one_pure) else { assert false; return }
+        let out_same: str = ""
+        let err_same: str = ""
+        assert run_smoke_real_pkg_with(["--min-passed", "1", fb_same, fake_pkg.clone()], ok_time, mut out_same, mut err_same) == 0u8
+        assert out_same.contains("smoke-real-pkg: ok")
+
+        // Differing warm lint output fails closed.
+        let .Ok(fb_diff) = write_fake_smoke_blood(root, "diff", "diff", 1u64, one_pure) else { assert false; return }
+        let out_diff: str = ""
+        let err_diff: str = ""
+        assert run_smoke_real_pkg_with(["--min-passed", "1", fb_diff, fake_pkg.clone()], ok_time, mut out_diff, mut err_diff) == 1u8
+        assert out_diff.contains("warm lint output differs from cold")
+
+        // Stderr noise in lint is merged and fails closed.
+        let .Ok(fb_stderr) = write_fake_smoke_blood(root, "stderr", "stderr", 1u64, one_pure) else { assert false; return }
+        let out_stderr: str = ""
+        let err_stderr: str = ""
+        assert run_smoke_real_pkg_with(["--min-passed", "1", fb_stderr, fake_pkg.clone()], ok_time, mut out_stderr, mut err_stderr) == 1u8
+        assert out_stderr.contains("lint output has errors, warnings, or unexpected format")
+
+        // test --list . leaking std.* fails closed.
+        let .Ok(fb_stdlist) = write_fake_smoke_blood(root, "stdlist", "stdlist", 1u64, one_pure) else { assert false; return }
+        let out_stdlist: str = ""
+        let err_stdlist: str = ""
+        assert run_smoke_real_pkg_with(["--min-passed", "1", fb_stdlist, fake_pkg.clone()], ok_time, mut out_stdlist, mut err_stdlist) == 1u8
+        assert out_stdlist.contains("listed a std.* test from mounted std-store")
+
+        // Warm --json tier gate checks.
+        let cases: [(str, str, u8, str); 10] = [
+            (
+                "all-pure",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"Pure\",\"cached\":true}],\"executed\":0,\"ok\":true}",
+                0u8,
+                "warm tiers: Pure=2 (cached 2/2)",
+            ),
+            (
+                "pure-target-pure",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"TargetPure\",\"cached\":true}],\"executed\":0,\"ok\":true}",
+                0u8,
+                "warm tiers: Pure=1 TargetPure=1 (cached 2/2)",
+            ),
+            (
+                "all-target-pure",
+                "{\"choices\":[{\"tier\":\"TargetPure\",\"cached\":true},{\"tier\":\"TargetPure\",\"cached\":true}],\"executed\":0,\"ok\":true}",
+                1u8,
+                "0/2 Pure (want >= 1)",
+            ),
+            (
+                "sandboxed",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"Sandboxed\",\"cached\":true}],\"executed\":0,\"ok\":true}",
+                1u8,
+                "only 1/2 Pure or TargetPure",
+            ),
+            (
+                "run-dependent",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"RunDependent\",\"cached\":true}],\"executed\":0,\"ok\":true}",
+                1u8,
+                "only 1/2 Pure or TargetPure",
+            ),
+            (
+                "host-effectful",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"HostEffectful\",\"cached\":true}],\"executed\":0,\"ok\":true}",
+                1u8,
+                "only 1/2 Pure or TargetPure",
+            ),
+            (
+                "other",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"Other\",\"cached\":true}],\"executed\":0,\"ok\":true}",
+                1u8,
+                "only 1/2 Pure or TargetPure",
+            ),
+            (
+                "uncached-target-pure",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"TargetPure\",\"cached\":false}],\"executed\":0,\"ok\":true}",
+                1u8,
+                "only 1/2 choices cached",
+            ),
+            (
+                "executed-nonzero",
+                "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"TargetPure\",\"cached\":true}],\"executed\":1,\"ok\":true}",
+                1u8,
+                "executed != 0",
+            ),
+            (
+                "malformed-json",
+                "{\"tier\":\"Pure\",\"cached\":true,\"executed\":0,}",
+                1u8,
+                "invalid JSON in warm test output",
+            ),
+        ]
+        for (slug, json, want_rc, want_msg) in cases {
+            let .Ok(fb) = write_fake_smoke_blood(root, "tier-${slug}", "ok", 2u64, json) else { assert false; return }
+            let out_c: str = ""
+            let err_c: str = ""
+            let got_rc: u8 = run_smoke_real_pkg_with(["--min-passed", "2", fb, fake_pkg.clone()], ok_time, mut out_c, mut err_c)
+            std.r#test.assert_msg(got_rc == want_rc && out_c.contains(want_msg), "case ${slug}: rc=${got_rc} want=${want_rc} msg=${want_msg}\n${out_c}")
+        }
+
+        // Invalid blood / missing package.blood / invalid TMPDIR exit 2.
+        let out_bad: str = ""
+        let err_bad: str = ""
+        assert run_smoke_real_pkg_with(["${root}/nope", fake_pkg.clone()], ok_time, mut out_bad, mut err_bad) == 2u8
+        assert err_bad.contains("not an executable")
+
+        let no_pkg: str = "${root}/empty-pkg"
+        let _ = try std.sys.Fs.make_dir_all(no_pkg)
+        let err_nopkg: str = ""
+        assert run_smoke_real_pkg_with([bare_blood.clone(), no_pkg], ok_time, mut out_bad, mut err_nopkg) == 2u8
+        assert err_nopkg.contains("no package.blood")
+
+        // Symlinked blood keeps its symlink directory and basename.
+        let link_dir: str = "${root}/link-dir"
+        let link_blood: str = "${link_dir}/blood-link"
+        let linked: bool = try {
+            std.sys.Fs.make_dir_all(link_dir)?
+            std.sys.Fs.symlink(bare_blood, link_blood)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert linked
+        assert resolve_smoke_blood(link_blood) == .Ok(link_blood)
+
+        // Invalid TMPDIR exits 2.
+        let .Ok(bad_env) = (try std.sys.EnvMap.from([
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", "${root}/does-not-exist"),
+        ])) else { assert false; return }
+        provide { std.sys.Env.Fixed(move bad_env) } {
+            let err_tmp: str = ""
+            assert run_smoke_real_pkg_with([bare_blood, fake_pkg], ok_time, mut out_bad, mut err_tmp) == 2u8
+            assert err_tmp.contains("cannot resolve TMPDIR")
+        }
+    }
+}
