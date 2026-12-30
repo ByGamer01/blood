@@ -42,13 +42,14 @@ priv fn result_str_candidate_slot(types: blood.Types, ty: blood.TyId) -> Option<
 /// building a transitive `Sigs` environment for bodyless services and traits.
 pub fn result_str_return_slots(sig: blood.Sig) -> Vec<u16> {
     let out: Vec<u16> = []
+    let seen = Set.new<u16>()
     match sig.node {
         blood.SigNode.Service { ops, foreign: false, .. }
         | blood.SigNode.Trait { ops, .. } => {
             for op in ops {
                 if op.private || op.symbol is .Some { continue }
                 let .Some(slot) = result_str_candidate_slot(sig.types, op.ret) else { continue }
-                if !out.contains(slot) { out.push(slot) }
+                if seen.insert(slot) { out.push(slot) }
             }
         }
         _ => ()

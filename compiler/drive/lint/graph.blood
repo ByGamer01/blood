@@ -120,74 +120,56 @@ priv fn lint_is_std_result_row(row: blood.query.FrontSigRow) -> bool {
     row.sig.node is blood.SigNode.Enum { origin, .. } && origin == blood.STD_RESULT_ORIGIN
 }
 
-/// Direct followed lineages for the candidate `T<_, str>` return slots of a bodyless `service` or
-/// `trait` signature (no transitive edges).
-priv fn lint_result_str_lineages(sig: blood.Sig, targets: [blood.ingest.Target]) -> Vec<Option<blood.ingest.Lineage>> {
+/// Direct followed `DefId`s for the candidate `T<_, str>` return slots of a bodyless `service` or
+/// `trait` signature (deduplicated, no transitive edges).
+priv fn lint_result_str_ids(sig: blood.Sig, targets: [blood.ingest.Target]) -> Vec<blood_core.DefId> {
     let slots = blood.lint.result_str_return_slots(sig)
     if slots.len() == 0 { return [] }
-    let out: Vec<Option<blood.ingest.Lineage>> = []
+    let out: Vec<blood_core.DefId> = []
+    let seen = Set.new<blood_core.DefId>()
     for s in slots {
         let si = s.to_u64()
         if si < targets.len() && targets[si] is blood.ingest.Target.Follow { lineage } {
-            out.push(.Some(lineage))
+            let id = blood.query.as_id(lineage)
+            if seen.insert(id) { out.push(id) }
         }
     }
     out
 }
 
-/// Build a shallow `Sigs` containing only `std.Result` rows (with empty edges) for a bodyless
-/// public `service` or `trait`, avoiding transitive closure walks across parameter/payload types.
+/// Build a shallow `Sigs` containing only `std.Result` rows (empty `edges` and empty `slot` table,
+/// matched by lineage in `def_slot_env_row_in`) for a bodyless public `service` or `trait`,
+/// avoiding transitive closure walks across parameter or payload types.
 priv fn lint_result_str_env_from_cache(
     contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>,
-    own: blood.ingest.Lineage,
-    own_hash: blood.Hash,
     sig: blood.Sig,
     targets: [blood.ingest.Target],
 ) -> blood.Sigs {
-    let slins = lint_result_str_lineages(sig, targets)
-    if slins.len() == 0 { return blood.Sigs.empty() }
-    let has_result = false
-    for so in slins {
-        if so is .Some(lin) && contracts.get_view(blood.query.as_id(lin)) is .Some(.Some(r)) && lint_is_std_result_row(r) {
-            has_result = true
-            break
+    let env = blood.Sigs.empty()
+    for id in lint_result_str_ids(sig, targets) {
+        if contracts.get_view(id) is .Some(opt) && opt is .Some(r) && lint_is_std_result_row(r) {
+            let subj = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+            let _ = env.push_owned_row(r.def_hash, subj, r.sig.clone(), [])
         }
     }
-    if !has_result { return blood.Sigs.empty() }
-    let b = blood.query.RowsEnvBuilder.new(own, slins.view_of())
-    while b.next_needed() is .Some(id) {
-        if contracts.get_view(id) is .Some(.Some(r)) && lint_is_std_result_row(r) {
-            b.supply_row(id, r.def_hash, r.sig.clone(), [])
-        } else {
-            b.supply_missing(id)
-        }
-    }
-    b.finish(own, own_hash, slins.view_of(), [])
+    env
 }
 
 /// Serial counterpart of `lint_result_str_env_from_cache`: fetches only direct candidate return
-/// rows and clones only `std.Result` with empty edges.
+/// rows and installs only `std.Result` with empty edges.
 priv fn lint_fetch_result_str_env(
     mut cs: blood.query.QuerySession,
-    own: blood.ingest.Lineage,
-    own_hash: blood.Hash,
     sig: blood.Sig,
     targets: [blood.ingest.Target],
 ) -> blood.Sigs needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let slins = lint_result_str_lineages(sig, targets)
-    if slins.len() == 0 { return blood.Sigs.empty() }
-    let hits = Map.new<blood_core.DefId, Option<blood.query.FrontSigRow>>()
-    for so in slins {
-        let .Some(lin) = so else { continue }
-        let id = blood.query.as_id(lin)
-        if hits.contains(id) { continue }
-        let row = cs.contract_row(id)?
-        if row is .Some(r) && lint_is_std_result_row(r) {
-            hits.insert(id, .Some(r))
+    let env = blood.Sigs.empty()
+    for id in lint_result_str_ids(sig, targets) {
+        if cs.contract_row(id)? is .Some(r) && lint_is_std_result_row(r) {
+            let subj = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+            let _ = env.push_owned_row(r.def_hash, subj, r.sig.clone(), [])
         }
     }
-    if hits.len() == 0 { return blood.Sigs.empty() }
-    lint_result_str_env_from_cache(hits, own, own_hash, sig, targets)
+    env
 }
 
 /// Decode one admitted member with every facet intrinsic lint rules read.
@@ -227,7 +209,7 @@ priv fn lint_k2_decode_member(
     let env = if checked is Option.Some || header {
         cs.rows_env(blood.query.as_lineage(entry.id), def_hash, slins, shashes)?
     } else if input.visibility is .Public && sig is .Some(s) {
-        lint_fetch_result_str_env(mut cs, blood.query.as_lineage(entry.id), def_hash, s, input.targets.view_of())?
+        lint_fetch_result_str_env(mut cs, s, input.targets.view_of())?
     } else { blood.Sigs.empty() }
     if env.lineages.len() != 0 {
         let env_names: Vec<str> = Vec.with_capacity(env.lineages.len())
