@@ -405,9 +405,6 @@ test "smoke-real-pkg: end-to-end stub time, lint parity, stderr merge, and tier 
             std.sys.IoError { .. } => false,
         }
         assert alias_ok
-        assert dir_has_ancestor_id(alias_pkg, case_pkg)
-        assert dir_has_ancestor_id(alias_nested, case_pkg)
-        assert !dir_has_ancestor_id(root, case_pkg)
 
         let alias_tmps: Vec<str> = [alias_pkg, alias_nested]
         let lower_pkg: str = "${root}/mypkg"
@@ -418,8 +415,6 @@ test "smoke-real-pkg: end-to-end stub time, lint parity, stderr merge, and tier 
             && cid == lid
         {
             let lower_nested: str = "${lower_pkg}/nested-tmp"
-            assert dir_has_ancestor_id(lower_pkg, case_pkg)
-            assert dir_has_ancestor_id(lower_nested, case_pkg)
             alias_tmps.push(lower_pkg)
             alias_tmps.push(lower_nested)
         }

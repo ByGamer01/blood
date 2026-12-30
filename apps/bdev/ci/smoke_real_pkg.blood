@@ -570,29 +570,7 @@ priv fn detect_time_flavor(time_bin: str) -> Result<TimeFlavor, str> needs { std
     .Err("needs GNU time at /usr/bin/time for wall time and peak RSS (apt-get install time)")
 }
 
-/// Returns `true` when `candidate` or any of its ancestors resolves (following symlinks) to the
-/// same [[std.sys.FileId]] as `target`, catching case-insensitive aliases and bind mounts that
-/// lexical prefix checks miss.
-priv fn dir_has_ancestor_id(candidate: str, target: str) -> bool needs { std.sys.Fs } {
-    let .Some(target_st) = bench_stat(target) else { return false }
-    let .Some(target_id) = target_st.file_id() else { return false }
-    let flavor: std.path.PathFlavor = std.path.host_flavor()
-    let cur: str = std.path.trim_dir_in(flavor, candidate)
-    while !cur.is_empty() {
-        if bench_stat(cur) is .Some(st) && st.file_id() is .Some(cid) && cid == target_id {
-            return true
-        }
-        if std.path.is_root_in(flavor, cur) { break }
-        let next: str = std.path.parent_in(flavor, cur) catch {
-            std.NotFound => break,
-        }
-        if next.is_empty() || next == cur { break }
-        cur = next
-    }
-    false
-}
-
-priv fn validate_smoke_tmpdir(pkg_real: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+priv fn validate_smoke_tmpdir(pkg_real: str, pkg_id: std.sys.FileId) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
     let raw_opt: Option<str> = try { opt_env_str("TMPDIR")? } catch {
         ToolError.Usage { message } | ToolError.Runtime { message } => return .Err(message),
         ToolError.Interrupted { .. } => return .Err("interrupted"),
@@ -609,8 +587,12 @@ priv fn validate_smoke_tmpdir(pkg_real: str) -> Result<(), str> needs { std.sys.
     }
     // Reject TMPDIR equal to or inside pkg_src before creating a temp dir inside it;
     // pkg_src living under TMPDIR (e.g. /tmp/my-pkg) is allowed because work is a sibling.
-    let prefix: str = if pkg_real == "/" { "/" } else { "${pkg_real}/" }
-    if resolved == pkg_real || resolved.starts_with(prefix) || dir_has_ancestor_id(resolved, pkg_real) {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let anc: Vec<std.sys.FileId> = match bootstrap_ancestor_ids(resolved, flavor) {
+        .Ok(ids) => ids,
+        .Err(msg) => return .Err(msg),
+    }
+    if bootstrap_path_same_or_under(pkg_real, resolved, flavor) || anc.contains(pkg_id) {
         return .Err("TMPDIR (${resolved}) must not be equal to or inside package directory (${pkg_real})")
     }
     .Ok(())
@@ -939,20 +921,19 @@ priv fn run_smoke_staged(
     flavor: TimeFlavor,
     blood: str,
     pkg_real: str,
+    pkg_id: std.sys.FileId,
     watch: Option<std.sys.SignalWatcher>,
     mut out: SmokeOutput,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { BenchDie } {
     iu_check_signals(watch)?
     let work: str = smoke_ok(ci_make_temp_dir("blood-real-pkg"))?
     defer cleanup_smoke_workdir(work)
-    if (try iu_check_no_repo_overlap(work, pkg_real)) is .Err(_)
-        || dir_has_ancestor_id(work, pkg_real)
-        || dir_has_ancestor_id(pkg_real, work)
-    {
+    let path_flavor: std.path.PathFlavor = std.path.host_flavor()
+    let work_real: str = iu_resolve_or_die(work, "cannot resolve staging directory: ${work}")?
+    let work_anc: Vec<std.sys.FileId> = smoke_ok(bootstrap_ancestor_ids(work_real, path_flavor))?
+    if (try iu_check_no_repo_overlap(work, pkg_real)) is .Err(_) || work_anc.contains(pkg_id) {
         fail bench_die("staging directory (${work}) overlaps package directory (${pkg_real})")
     }
-
-    let path_flavor: std.path.PathFlavor = std.path.host_flavor()
     let home: str = std.path.join_in(path_flavor, work, "home")
     let tmp: str = std.path.join_in(path_flavor, work, "tmp")
     let pkg: str = std.path.join_in(path_flavor, work, "pkg")
@@ -1027,10 +1008,12 @@ priv fn run_smoke_real_pkg_with(args: [str], time_bin: str, mut out: SmokeOutput
             fail bench_die("no package.blood in ${cfg.pkg_src}")
         }
         let pkg_real: str = iu_resolve_or_die(cfg.pkg_src, "cannot resolve package directory: ${cfg.pkg_src}")?
+        let pkg_st: std.sys.Stat = smoke_ok(bootstrap_require_kind(pkg_real, .Dir, "package directory"))?
+        let pkg_id: std.sys.FileId = smoke_ok(bootstrap_require_file_id(pkg_st, pkg_real))?
         let flavor: TimeFlavor = smoke_ok(detect_time_flavor(time_bin))?
-        smoke_ok(validate_smoke_tmpdir(pkg_real))?
+        smoke_ok(validate_smoke_tmpdir(pkg_real, pkg_id))?
         let watch: Option<std.sys.SignalWatcher> = iu_open_signals()?
-        let inner: Result<u8, BenchDie> = try run_smoke_staged(cfg, time_bin, flavor, blood, pkg_real, watch, mut out)
+        let inner: Result<u8, BenchDie> = try run_smoke_staged(cfg, time_bin, flavor, blood, pkg_real, pkg_id, watch, mut out)
         bench_close_signals(move watch)
         match inner {
             .Ok(rc) => rc,
