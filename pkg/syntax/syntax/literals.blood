@@ -126,23 +126,35 @@ priv fn syntax_tpl_for_width(pd: u32, bd: u32, p_over: bool, b_over: bool) -> u3
 
 priv fn syntax_scan_number(bytes: [u8], at: u64, n: u64) -> u64 {
     let i = at + 1u64
-    let is_radix: bool = bytes[at] == 48u8 && i < n
-        && (bytes[i] == 120u8 || bytes[i] == 88u8
-            || bytes[i] == 98u8 || bytes[i] == 66u8
-            || bytes[i] == 111u8 || bytes[i] == 79u8)
+    let is_hex: bool = bytes[at] == 48u8 && i < n
+        && (bytes[i] == 120u8 || bytes[i] == 88u8)
+    let is_radix: bool = is_hex || (bytes[at] == 48u8 && i < n
+        && (bytes[i] == 98u8 || bytes[i] == 66u8
+            || bytes[i] == 111u8 || bytes[i] == 79u8))
+    let saw_dot: bool = false
     let saw_exp: bool = false
     while i < n {
         let c = bytes[i]
-        if !is_radix && !saw_exp && (c == 101u8 || c == 69u8)
-            && (syntax_is_digit(bytes[i - 1u64]) || bytes[i - 1u64] == 95u8 || bytes[i - 1u64] == 46u8)
-            && i + 1u64 < n && (bytes[i + 1u64] == 43u8 || bytes[i + 1u64] == 45u8)
-            && i + 2u64 < n && syntax_is_digit(bytes[i + 2u64])
+        let prev = bytes[i - 1u64]
+        let is_exp: bool = !saw_exp && if is_hex {
+            (c == 112u8 || c == 80u8) && (std.text.is_ascii_hexdigit(prev) || prev == 95u8)
+        } else {
+            !is_radix && (c == 101u8 || c == 69u8) && (syntax_is_digit(prev) || prev == 95u8)
+        }
+        if is_exp && i + 2u64 < n && (bytes[i + 1u64] == 43u8 || bytes[i + 1u64] == 45u8)
+            && syntax_is_digit(bytes[i + 2u64])
         {
             saw_exp = true
             i += 3u64
+        } else if is_exp && i + 1u64 < n && syntax_is_digit(bytes[i + 1u64]) {
+            saw_exp = true
+            i += 2u64
         } else if syntax_is_digit(c) || syntax_is_letter(c) || c == 95u8 {
             i += 1u64
-        } else if !is_radix && !saw_exp && c == 46u8 && i + 1u64 < n && syntax_is_digit(bytes[i + 1u64]) {
+        } else if (!is_radix || is_hex) && !saw_dot && !saw_exp && c == 46u8
+            && i + 1u64 < n && syntax_is_digit(bytes[i + 1u64])
+        {
+            saw_dot = true
             i += 1u64
         } else {
             break
