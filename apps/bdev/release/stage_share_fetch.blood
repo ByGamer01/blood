@@ -515,42 +515,16 @@ priv fn stage_share_gh_env_from(base_env: [str], gh_host: str, casing: EnvCase) 
     }
 }
 
-priv fn stage_share_lookup_env(base_env: [str], key: str, casing: EnvCase) -> Option<str> {
-    let found: Option<str> = .None
-    let prefix_len: u64 = key.len() + 1u64
-    for entry in base_env {
-        if env_entry_matches_key(entry, key, casing) {
-            found = .Some(entry[prefix_len..entry.len()].clone())
-        }
-    }
-    found
-}
-
 /// Marker file placed in a `--fetch-prev` `--out` directory so subsequent runs only clear
 /// `sigs`/`src`/`none`/`exclude` inside a directory owned by `--fetch-prev` (or initially empty).
 priv const STAGE_SHARE_OUT_MARKER: str = ".blood-stage-share-prev"
 priv const STAGE_SHARE_OUT_MARKER_BODY: str = "blood-dev stage-compiler-share --fetch-prev\n"
 
-priv fn stage_share_env_key_has_prefix(entry: str, prefix: str, casing: EnvCase) -> bool {
-    let eb: [u8] = entry
-    let pb: [u8] = prefix
-    if eb.len <= pb.len { return false }
-    let ci: bool = casing is EnvCase.Insensitive
-    for i in 0u64..pb.len {
-        let a: u8 = if ci { std.text.ascii_lower(eb[i]) } else { eb[i] }
-        let b: u8 = if ci { std.text.ascii_lower(pb[i]) } else { pb[i] }
-        if a != b { return false }
-    }
-    for i in pb.len..eb.len {
-        if eb[i] == '=' { return true }
-    }
-    false
-}
-
-/// Builds the full child environment for `git` on top of [[git_isolated_env_from_case]], stripping
-/// inherited `GIT_CONFIG*`, `GIT_TRACE*`, `GIT_SSL_NO_VERIFY`, `GIT_CURL_VERBOSE`, askpass, and
-/// unrelated token vars (while keeping proxy and CA variables such as `https_proxy` and
-/// `GIT_SSL_CAINFO`), and passing host-scoped credentials when requested.
+/// Builds the full child environment for `git` on top of [[git_isolated_env_from_case]] (disabling
+/// system/global Git config and stripping `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`, and ambient `GIT_*`
+/// except `GIT_SSL_CAINFO`/`GIT_SSL_CAPATH`, while keeping proxy and CA environment variables),
+/// stripping `STAGE_GIT_*` and unrelated token vars, and passing host-scoped credentials when
+/// requested.
 priv fn stage_share_git_env_from(
     base_env: [str],
     gh_host: str,
@@ -558,23 +532,8 @@ priv fn stage_share_git_env_from(
     token: Option<str>,
     casing: EnvCase,
 ) -> Vec<str> fails { ToolError } {
-    let filtered: Vec<str> = Vec.with_capacity(base_env.len)
-    for entry in base_env {
-        if stage_share_env_key_has_prefix(entry, "GIT_CONFIG", casing)
-            || stage_share_env_key_has_prefix(entry, "GIT_TRACE", casing)
-        {
-            continue
-        }
-        filtered.push(entry.clone())
-    }
-    let isolated: Vec<str> = git_isolated_env_from_case(filtered.view_of(), .Allow, casing)
-    let unsets: Vec<str> = [
-        "GIT_ASKPASS",
-        "STAGE_GIT_TOKEN",
-        "STAGE_GIT_HOST",
-        "GIT_SSL_NO_VERIFY",
-        "GIT_CURL_VERBOSE",
-    ]
+    let isolated: Vec<str> = git_isolated_env_from_case(base_env, .Allow, casing)
+    let unsets: Vec<str> = ["STAGE_GIT_TOKEN", "STAGE_GIT_HOST"]
     if auth is .Authenticated && token is .Some(tok) && !tok.is_empty() {
         stage_share_validate_token(tok)?
         let tok_bytes: [u8] = tok
@@ -698,17 +657,28 @@ priv fn stage_share_prepare_out_dir(
             if !(st.kind is .File) {
                 fail .Runtime { message: "refusing non-regular out marker: ${bdev_escape_path(marker_path)}" }
             }
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(marker_path, STAGE_SHARE_OUT_MARKER_BODY.len() + 1u64) catch {
+                std.sys.IoError { kind: .Invalid, .. } => fail .Runtime {
+                    message: "refusing invalid out marker: ${bdev_escape_path(marker_path)}",
+                },
+                std.sys.IoError { kind, .. } => fail .Runtime {
+                    message: "cannot read out marker: ${bdev_escape_path(marker_path)}: $kind",
+                },
+            }
+            if !std.bytes.eq(raw.view_of(), STAGE_SHARE_OUT_MARKER_BODY) {
+                fail .Runtime { message: "refusing invalid out marker: ${bdev_escape_path(marker_path)}" }
+            }
             true
         },
         .None => false,
     }
     if !has_marker {
-        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(out_abs) catch {
+        let listing: std.os.DirListing = std.sys.Fs.list_lossless(out_abs) catch {
             std.sys.IoError { kind, .. } => fail .Runtime {
                 message: "cannot list out directory: ${bdev_escape_path(out_abs)}: $kind",
             },
         }
-        if !entries.is_empty() {
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() {
             fail .Runtime {
                 message: "refusing non-empty out directory without ${STAGE_SHARE_OUT_MARKER} marker: ${bdev_escape_path(out_abs)}",
             }
