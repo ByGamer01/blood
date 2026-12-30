@@ -5229,17 +5229,18 @@ test "SystemFs.resolve rejects paths below a regular file with NotDir (matching 
         let is_win = std.os.target() is .Windows
         let verbatim = is_win && std.path.win_kind_seps_literal(std.path.parse_win_prefix(dir).kind)
         if !verbatim {
-            for suffix in ["/child", "/a/b", "/./child", "/sub/../meta", "/../meta", "/..", "/", "/."] {
+            for suffix in ["/child", "/child/..", "/a/b", "/./child", "/sub/../meta", "/../meta", "/..", "/", "/.", "/NUL"] {
                 assert resolve_err_is("$file$suffix", .NotDir)
             }
         }
         if is_win {
-            for suffix in ["\\child", "\\a\\b", "\\.\\child", "\\sub\\..\\meta", "\\..\\meta", "\\..", "\\", "\\."] {
+            for suffix in ["\\child", "\\child\\..", "\\a\\b", "\\.\\child", "\\sub\\..\\meta", "\\..\\meta", "\\..", "\\", "\\.", "\\NUL"] {
                 assert resolve_err_is("$file$suffix", .NotDir)
             }
             if std.path.parse_win_prefix(dir).kind is .DriveAbs {
                 assert resolve_err_is("\\\\?\\$file\\child", .NotDir)
                 assert resolve_err_is("\\\\?\\$file\\a\\b", .NotDir)
+                assert resolve_err_is("\\\\?\\$file\\NUL", .NotDir)
             }
         }
         // Positive controls: leaf file, missing trailing components under a directory, and `..`.
@@ -5253,9 +5254,37 @@ test "SystemFs.resolve rejects paths below a regular file with NotDir (matching 
     }
     provide { std.sys.MemFs } {
         std.sys.write_text("f", "hi")?
-        for p in ["f/child", "f/a/b", "f/./child", "f/sub/../meta", "f/../meta", "f/..", "f/", "f/."] {
+        for p in ["f/child", "f/child/..", "f/a/b", "f/./child", "f/sub/../meta", "f/../meta", "f/..", "f/", "f/.", "f/NUL"] {
             assert resolve_err_is(p, .NotDir)
         }
+    }
+}
+
+test "SystemFs.resolve expands Windows directory junctions and rejects files beneath them" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("resolve_junc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let win = std.path.PathFlavor.Windows
+        let dir = std.sys.Fs.resolve(std.r#test.TempDir.path(td))?
+        let real = std.path.join_in(win, dir, "real")
+        let file = std.path.join_in(win, real, "f")
+        let junc = std.path.join_in(win, dir, "junc")
+        let missing_tgt = std.path.join_in(win, dir, "missing_tgt")
+        let dang = std.path.join_in(win, dir, "dang")
+        std.sys.Fs.create_dir(real)?
+        std.sys.Fs.write(file, [1u8])?
+        std.r#test.make_dir_link(junc, real)?
+        std.r#test.make_dir_link(dang, missing_tgt)?
+
+        assert std.sys.Fs.resolve(junc)? == real
+        assert std.sys.Fs.resolve("$junc\\f")? == file
+        assert std.sys.Fs.resolve("$junc\\missing")? == std.path.join_in(win, real, "missing")
+        assert resolve_err_is("$junc\\f\\child", .NotDir)
+        assert resolve_err_is("$junc\\f\\NUL", .NotDir)
+        assert std.sys.Fs.resolve(dang)? == missing_tgt
+        assert std.sys.Fs.resolve("$dang\\child")? == std.path.join_in(win, missing_tgt, "child")
+        assert resolve_err_is("$dang\\..", .NotFound)
     }
 }
 
