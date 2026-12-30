@@ -6,6 +6,7 @@ Each `.blood` file belongs to one package. `namespace a.b` runs to the next `nam
 `pub` exports an item or field. A `priv` item is for its file and, by its bare name, for other files of its namespace and package. A `priv fn T.f` is only for its file. You can read a `priv` field only in its package, and write it or build, update or destructure its struct only in its namespace. With neither, it's public for now.
 ```blood
 namespace shop.cart
+pub const MAX_QTY: u64 = 99
 pub struct Line { sku: str, qty: u64 = 1 }
 @derive(Copy, Eq, Show) pub enum Status { Open, Paid { at: u64 } }
 pub fn Line.total(l: Line) -> u64 { l.qty * 3 }
