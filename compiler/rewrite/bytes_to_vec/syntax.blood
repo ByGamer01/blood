@@ -19,6 +19,8 @@ priv enum ParentRole {
     InsideMove { parent: u32 }
     /// Owning sink (`let`, `return`, `break`, `assign`, `match` scrutinee, field, tuple, list).
     OwnedSink
+    /// Owning sink carrying an explicit path type annotation (preserves a `Vec<u8>` expected type).
+    TypedOwnedSink
     /// Borrowed `let` annotation (`[T]` or `view T`) or `for`/comprehension source (no `move`).
     BorrowedSink
     /// Transparent control-flow tail (`Block.tail`, `If` branch, `Match` arm, `Let.body`, etc.).
@@ -34,7 +36,8 @@ priv struct SurfaceIndex {
     priv quotes: Vec<blood.TextSpan>
     priv stmt_exprs: Set<u32>
     priv call_by_span: Map<BytesToVec.Span, u32>
-    priv dot_recv_spans: Set<BytesToVec.Span>
+    /// Receiver span of each `DotCall`, mapped to whether the call carries explicit `type_args`.
+    priv dot_recv_spans: Map<BytesToVec.Span, bool>
     priv parents: Vec<ParentRole>
 }
 
@@ -47,7 +50,7 @@ priv fn build_surface_index(tree: blood.Surface) -> SurfaceIndex {
     let quotes = collect_quote_spans(tree)
     let stmt_exprs = Set.new<u32>()
     let call_by_span = Map.new<BytesToVec.Span, u32>()
-    let dot_recv_spans = Set.new<BytesToVec.Span>()
+    let dot_recv_spans = Map.new<BytesToVec.Span, bool>()
     let parents = Vec.filled<ParentRole>(n, .Root)
     for i in 0..n {
         let e = tree.exprs[i]
@@ -58,9 +61,13 @@ priv fn build_surface_index(tree: blood.Surface) -> SurfaceIndex {
                 set_parent_role(mut parents, callee, .PostfixBase)
                 for a in args { set_parent_role(mut parents, a.value, .CallArg { parent: pid, binder: a.binder }) }
             }
-            .DotCall { recv, args, .. } => {
+            .DotCall { recv, type_args, args, .. } => {
                 call_by_span.insert(byte_span_of(e.span), pid)
-                if recv.index() < n { let _ = dot_recv_spans.insert(byte_span_of(tree.exprs[recv.index()].span)) }
+                if recv.index() < n {
+                    let rsp = byte_span_of(tree.exprs[recv.index()].span)
+                    let has_ta = type_args.len() > 0 || (dot_recv_spans.get_cloned(rsp) ?? false)
+                    dot_recv_spans.insert(rsp, has_ta)
+                }
                 set_parent_role(mut parents, recv, .DotRecv { parent: pid })
                 for a in args { set_parent_role(mut parents, a.value, .CallArg { parent: pid, binder: a.binder }) }
             }
@@ -86,12 +93,11 @@ priv fn build_surface_index(tree: blood.Surface) -> SurfaceIndex {
                 }
             }
             .Let { ty, value, body, .. } => {
-                let role: ParentRole = if is_borrowed_annotation(tree, ty) { .BorrowedSink } else { .OwnedSink }
-                set_parent_role(mut parents, value, role)
+                set_parent_role(mut parents, value, let_value_role(tree, ty))
                 set_parent_role(mut parents, body, .TailOf { parent: pid })
             }
             .LetPat { ty, value, otherwise, body, .. } => {
-                let role: ParentRole = if is_borrowed_annotation(tree, ty) { .BorrowedSink } else { .OwnedSink }
+                let role = let_value_role(tree, ty)
                 set_parent_role(mut parents, value, role)
                 if otherwise is .Some(ow) { set_parent_role(mut parents, ow, .Discarded) }
                 set_parent_role(mut parents, body, .TailOf { parent: pid })
@@ -141,12 +147,21 @@ priv fn build_surface_index(tree: blood.Surface) -> SurfaceIndex {
                 set_parent_role(mut parents, body, .TailOf { parent: pid })
             }
             .Fork { body } => set_parent_role(mut parents, body, .OwnedSink)
-            .Closure { body, .. } => set_parent_role(mut parents, body, .OwnedSink)
+            .Closure { ret, body, .. } => {
+                let role: ParentRole = if is_annotated_path_ty(tree, ret) { .TypedOwnedSink } else { .OwnedSink }
+                set_parent_role(mut parents, body, role)
+            }
             _ => ()
         }
     }
-    for it in tree.items { mark_item_stmts(tree, it, mut stmt_exprs) }
-    for m in tree.members { mark_item_stmts(tree, m, mut stmt_exprs) }
+    for it in tree.items {
+        mark_item_stmts(tree, it, mut stmt_exprs)
+        mark_item_typed_root(tree, it, mut parents)
+    }
+    for m in tree.members {
+        mark_item_stmts(tree, m, mut stmt_exprs)
+        mark_item_typed_root(tree, m, mut parents)
+    }
     // Also mark block non-tail statements and loop/if-without-else/closure bodies inside
     // value-producing expressions (such as `let x = { b.set(0, 1); 2 }`).
     for i in 0..n {
@@ -177,6 +192,31 @@ priv fn set_parent_role(mut parents: Vec<ParentRole>, child: blood.SurfaceExprId
 priv fn is_borrowed_annotation(tree: blood.Surface, ty: Option<blood.SurfaceTyId>) -> bool {
     let .Some(id) = ty else { return false }
     id.index() < tree.types.len() && tree.types[id.index()].kind is .Slice | .View
+}
+
+priv fn is_annotated_path_ty(tree: blood.Surface, ty: Option<blood.SurfaceTyId>) -> bool {
+    let .Some(id) = ty else { return false }
+    id.index() < tree.types.len()
+        && tree.types[id.index()].kind is .Path { name, .. }
+        && name != "_"
+}
+
+priv fn let_value_role(tree: blood.Surface, ty: Option<blood.SurfaceTyId>) -> ParentRole {
+    if is_borrowed_annotation(tree, ty) { .BorrowedSink }
+    else if is_annotated_path_ty(tree, ty) { .TypedOwnedSink }
+    else { .OwnedSink }
+}
+
+priv fn mark_item_typed_root(tree: blood.Surface, it: blood.SurfaceItem, mut parents: Vec<ParentRole>) {
+    match it.kind {
+        .Fn { ret, body, .. } => if is_annotated_path_ty(tree, ret) {
+            set_parent_role(mut parents, body, .TypedOwnedSink)
+        }
+        .Const { ty, value } => if is_annotated_path_ty(tree, .Some(ty)) {
+            set_parent_role(mut parents, value, .TypedOwnedSink)
+        }
+        _ => ()
+    }
 }
 
 priv fn is_unit_return(tree: blood.Surface, ret: Option<blood.SurfaceTyId>) -> bool {
@@ -276,6 +316,51 @@ priv fn outer_identity_context(
 
 priv fn expr_is_atom(kind: blood.SurfaceExprKind) -> bool {
     kind is .Path | .Field | .Call | .DotCall | .Index | .ByteSlice | .List | .Tuple | .Lit | .Block | .Construct
+}
+
+/// Whether stripping a qualified `std.bytes.Bytes.from_vec(id)` without an enclosing `Vec<u8>`
+/// expected type can lose the `Vec` or `u8` type hint (for example list/`b"..."` literals, which
+/// otherwise synthesize `[T; N]`, leading-dot calls, or unannotated generic `std.Vec` ctors).
+priv fn from_vec_needs_hint(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+    generic_vec_ctor_calls: Set<u32>,
+    depth: u32,
+) -> bool {
+    if depth > blood.MAX_PARSE_DEPTH || id.index() >= tree.exprs.len() { return true }
+    let next = depth + 1
+    match tree.exprs[id.index()].kind {
+        .List | .Repeat | .Comprehension => true
+        .Call { callee, type_args, .. } =>
+            (callee.index() < tree.exprs.len() && tree.exprs[callee.index()].kind is .ImplicitVariant)
+                || (type_args.len() == 0 && generic_vec_ctor_calls.contains(id.index().to_u32()))
+        .DotCall { type_args, .. } =>
+            type_args.len() == 0 && generic_vec_ctor_calls.contains(id.index().to_u32())
+        .Move { value: inner } | .Let { body: inner, .. } | .LetPat { body: inner, .. }
+        | .Defer { body: inner, .. } | .Errdefer { body: inner, .. } | .Provide { body: inner, .. }
+        | .Scope { body: inner, .. } | .WithTimeout { body: inner, .. } | .TailLoop { body: inner, .. } =>
+            from_vec_needs_hint(tree, inner, generic_vec_ctor_calls, next)
+        .Block { tail, .. } => match tail {
+            .Some(t) => from_vec_needs_hint(tree, t, generic_vec_ctor_calls, next)
+            .None => false
+        }
+        .If { then_branch, else_branch, .. } =>
+            from_vec_needs_hint(tree, then_branch, generic_vec_ctor_calls, next)
+                || (else_branch is .Some(eb) && from_vec_needs_hint(tree, eb, generic_vec_ctor_calls, next))
+        .Match { arms, .. } => for arm in arms {
+            if from_vec_needs_hint(tree, arm.body, generic_vec_ctor_calls, next) { break true }
+        } else { false }
+        .Try { body, arms, .. } =>
+            from_vec_needs_hint(tree, body, generic_vec_ctor_calls, next) || (for arm in arms {
+                if from_vec_needs_hint(tree, arm.body, generic_vec_ctor_calls, next) { break true }
+            } else { false })
+        .Default { operand, fallback } =>
+            from_vec_needs_hint(tree, operand, generic_vec_ctor_calls, next)
+                || from_vec_needs_hint(tree, fallback, generic_vec_ctor_calls, next)
+        .For { otherwise: .Some(ow), .. } =>
+            from_vec_needs_hint(tree, ow, generic_vec_ctor_calls, next)
+        _ => false
+    }
 }
 
 priv fn pure_place_segments(tree: blood.Surface, id: blood.SurfaceExprId) -> Option<Vec<str>> {
