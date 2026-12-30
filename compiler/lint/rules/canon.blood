@@ -77,7 +77,7 @@ priv fn flag_result_str_return(
         subject.def_name,
         .Decl { part },
         "public $kind `$target` returns `Result<_, str>` instead of a typed error",
-        "declare a typed error with `fails { Error }` (or return `Result<T, Error>` for a structured error value)",
+        "declare a typed error with `fails { Error }` (or return `Result<T, Error>` only for a stored outcome or unconsumed move input)",
     )
 }
 
