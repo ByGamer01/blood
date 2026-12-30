@@ -343,12 +343,111 @@ test "scan_identifiers enforces max_nodes on unreferenced defs" {
     assert refused
 }
 
-test "multipleOf above u64.MAX accepts exact scaled multiple and limits huge remainder" {
+test "multipleOf above u64.MAX uses exact bigint modpow and honors max_steps" {
     let div = "1000000000000000000000001"
     check("{\"multipleOf\":${div}}", "${div}e5000", true)
-    let s = Schema.compile(parse_json("{\"not\":{\"multipleOf\":${div}}}")?)?
-    let v = s.validate(parse_json("2e5000")?)
-    assert v is .LimitExceeded { kind: .Steps }
+    check("{\"multipleOf\":${div}}", "2e5000", false)
+    // 10^24 == -1 (mod 10^24 + 1), so 10^48 == 1; 2^65 divides 10^5000.
+    check(r##"{"multipleOf":36893488147419103232}"##, "1e5000", true)
+    let tight = Schema.compile(
+        parse_json("{\"not\":{\"multipleOf\":${div}}}")?,
+        Options { max_steps: 10 },
+    )?
+    assert tight.validate(parse_json("2e5000")?) is .LimitExceeded { kind: .Steps }
+    let tight_u64 = Schema.compile(
+        parse_json(r##"{"multipleOf":3}"##)?,
+        Options { max_steps: 5 },
+    )?
+    assert tight_u64.validate(parse_json("1234567890")?) is .LimitExceeded { kind: .Steps }
+}
+
+test "regex compile caps pattern size, deduplicates, and format regex is syntax-only" {
+    let big = std.text.repeat("a", 4_097)
+    let big_sv = parse_json("{\"pattern\":\"${big}\"}")?
+    let refused: bool = try {
+        let _ = Schema.compile(big_sv)?
+        false
+    } catch {
+        Error { kind, .. } => kind is .LimitExceeded,
+    }
+    assert refused
+
+    // Repeated identical patterns deduplicate and stay under MAX_TOTAL_PATTERN_BYTES.
+    let pat = std.text.repeat("a", 2_000)
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    for i in 0..40u64 {
+        ks.push("p${i}")
+        vs.push(parse_json("{\"pattern\":\"${pat}\"}")?)
+    }
+    let rk = std.buf.new<str>()
+    let rv = std.buf.new<std.json.Value>()
+    rk.push("properties")
+    rv.push(.Object { keys: ks, values: vs })
+    let _ = Schema.compile(.Object { keys: rk, values: rv })?
+
+    let fr = Schema.compile(parse_json(r##"{"format":"regex"}"##)?, Options { format: .Assert })?
+    assert fr.is_valid(parse_json(r##""^[a-z]+$""##)?)
+    assert !fr.is_valid(parse_json(r##""[unclosed""##)?)
+}
+
+test "object scans, unevaluatedProperties, and compile defs/enum charge max_steps" {
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    for i in 0..50u64 {
+        ks.push("k${i}")
+        vs.push(std.json.Value.from_u64(i))
+    }
+    let obj = std.json.Value.Object { keys: ks, values: vs }
+    let s = Schema.compile(
+        parse_json(r##"{"required":["k0"]}"##)?,
+        Options { max_steps: 20 },
+    )?
+    assert s.validate(obj) is .LimitExceeded { kind: .Steps }
+
+    // Non-object `$defs` entries are charged against the shared compile step budget.
+    let dk = std.buf.new<str>()
+    let dv = std.buf.new<std.json.Value>()
+    for i in 0..30u64 {
+        dk.push("d${i}")
+        dv.push(.Bool { value: true })
+    }
+    let rk = std.buf.new<str>()
+    let rv = std.buf.new<std.json.Value>()
+    rk.push("$$defs")
+    rv.push(.Object { keys: dk, values: dv })
+    let defs_refused: bool = try {
+        let _ = Schema.compile(.Object { keys: rk, values: rv }, Options { max_steps: 10 })?
+        false
+    } catch {
+        Error { kind, .. } => kind is .LimitExceeded,
+    }
+    assert defs_refused
+
+    // Deep `$ref` fragment is rejected with LimitExceeded before interning.
+    let deep_ref = r##"{"$ref":"#/a/b/c/d/e/f"}"##
+    let deep_sv = parse_json(deep_ref)?
+    let ref_refused: bool = try {
+        let _ = Schema.compile(deep_sv, Options { max_depth: 3 })?
+        false
+    } catch {
+        Error { kind, .. } => kind is .LimitExceeded,
+    }
+    assert ref_refused
+}
+
+test "OpenAPI 3.0 ignores sibling keywords beside ref" {
+    let raw = r##"{
+      "$defs": { "AnyStr": { "type": "string" } },
+      "$ref": "#/$defs/AnyStr",
+      "minLength": 10
+    }"##
+    let oas = Schema.compile(parse_json(raw)?, Options { dialect: .OpenApi3_0 })?
+    assert oas.is_valid(parse_json(r##""hi""##)?)
+    assert !oas.is_valid(parse_json("123")?)
+
+    let d2020 = Schema.compile(parse_json(raw)?)?
+    assert !d2020.is_valid(parse_json(r##""hi""##)?)
 }
 
 test "malformed std.json.Number fails closed on type number and const" {

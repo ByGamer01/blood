@@ -5,6 +5,9 @@
 namespace jsonschema
 
 priv const REL_BASE_PREFIX: str = "https://jsonschema.invalid/"
+priv const MAX_PATTERNS: u64 = 1_024
+priv const MAX_PATTERN_BYTES: u64 = 4_096
+priv const MAX_TOTAL_PATTERN_BYTES: u64 = 65_536
 
 priv struct Compiler {
     priv options: Options
@@ -13,11 +16,37 @@ priv struct Compiler {
     priv resources: Vec<Resource>
     priv uri_to_res: std.BTreeMap<str, u32>
     priv loc_to_res: std.BTreeMap<u64, u32>
+    priv obj_index: std.BTreeMap<u64, std.BTreeMap<str, u64>>
     priv nodes: Vec<Node>
     priv matchers: Vec<regex.Matcher>
+    priv pattern_cache: std.BTreeMap<str, u32>
+    priv pattern_bytes: u64 = 0
     priv by_loc: std.BTreeMap<u64, SchemaId>
     priv scanned: u64 = 0
+    priv steps_left: u64
     priv has_dynamic_ref: bool = false
+}
+
+priv fn c_charge(mut c: Compiler, ptr_id: u32, cost: u64) fails { Error } {
+    if cost > c.steps_left {
+        c.steps_left = 0
+        fail cerr_at(c, .LimitExceeded, ptr_id, "schema compile step limit exceeded")
+    }
+    c.steps_left -= cost
+}
+
+priv fn sort_dedup_strs(mut items: Vec<str>) {
+    items.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
+    if items.len() <= 1 {
+        return
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() {
+        if i == 0 || items[i] != items[i - 1] {
+            out.push(items[i].clone())
+        }
+    }
+    items = out
 }
 
 priv fn loc_key(doc_idx: u32, ptr_id: u32) -> u64 {
@@ -54,9 +83,12 @@ pub fn Registry.compile(
         resources: [],
         uri_to_res: std.BTreeMap.new<str, u32>(),
         loc_to_res: std.BTreeMap.new<u64, u32>(),
+        obj_index: std.BTreeMap.new<u64, std.BTreeMap<str, u64>>(),
         nodes: [],
         matchers: [],
+        pattern_cache: std.BTreeMap.new<str, u32>(),
         by_loc: std.BTreeMap.new<u64, SchemaId>(),
+        steps_left: options.max_steps,
         has_dynamic_ref: false,
     }
 
@@ -208,6 +240,7 @@ priv fn scan_identifiers(
     if depth > c.options.max_depth {
         fail cerr_at(c, .LimitExceeded, ptr_id, "schema nesting exceeds ${c.options.max_depth}")
     }
+    c_charge(mut c, ptr_id, 1)?
     if !val.is_object() {
         return
     }
@@ -266,6 +299,8 @@ priv fn scan_identifiers(
         if val.get_view(k) is .Some(mv) {
             if mv is .Object { keys, values } {
                 let n = std.num.min<u64>(keys.len(), values.len())
+                // Charge every entry, including non-object `$defs` values.
+                c_charge(mut c, ptr_id, n)?
                 let pairs = sorted_object_indices(keys, n)
                 let mid = ptr_intern(mut c.ptrs, ptr_id, k)
                 for j in 0..pairs.len() {
@@ -284,6 +319,7 @@ priv fn scan_identifiers(
         let k = arr_keys[i]
         if val.get_view(k) is .Some(av) {
             if av is .List { items } {
+                c_charge(mut c, ptr_id, items.len())?
                 let aid = ptr_intern(mut c.ptrs, ptr_id, k)
                 for j in 0..items.len() {
                     let sub = items.get(j)
@@ -391,13 +427,32 @@ priv fn parse_num_kw(
 }
 
 priv fn compile_pattern(mut c: Compiler, pat: str, ptr_id: u32) -> u32 fails { Error } {
-    let m = regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime }) catch {
+    if c.pattern_cache.get_cloned(pat) is .Some(existing) {
+        return existing
+    }
+    if pat.len() > MAX_PATTERN_BYTES {
+        fail cerr_at(c, .LimitExceeded, ptr_id, "regex pattern exceeds ${MAX_PATTERN_BYTES} bytes")
+    }
+    if c.matchers.len() >= MAX_PATTERNS {
+        fail cerr_at(c, .LimitExceeded, ptr_id, "distinct regex count exceeds ${MAX_PATTERNS}")
+    }
+    let next_bytes = c.pattern_bytes.checked_add(pat.len()) ?? std.u64.MAX
+    if next_bytes > MAX_TOTAL_PATTERN_BYTES {
+        fail cerr_at(
+            c, .LimitExceeded, ptr_id,
+            "total regex pattern bytes exceed ${MAX_TOTAL_PATTERN_BYTES}",
+        )
+    }
+    c_charge(mut c, ptr_id, pat.len() + 64)?
+    let m = regex.Matcher.compile(pat, regex.CompileOptions { budget: .ConstBounded }) catch {
         regex.Refused { .. } => fail cerr_at(
-            c, .InvalidPattern, ptr_id, "invalid regex pattern '${pat}'",
+            c, .InvalidPattern, ptr_id, "invalid or over-budget regex pattern",
         ),
     }
     let idx = c.matchers.len().to_u32()
     c.matchers.push(move m)
+    c.pattern_cache.insert(pat.clone(), idx)
+    c.pattern_bytes = next_bytes
     idx
 }
 
@@ -465,8 +520,21 @@ priv fn compile_node(
         fail cerr_at(c, .InvalidSchema, ptr_id, "schema must be an object or boolean")
     }
 
+    c_charge(mut c, ptr_id, 1)?
     let id = reserve_node(mut c, doc_idx, res_id, ptr_id)?
     let node = Node { ptr_id, resource_id: res_id }
+
+    // OpenAPI 3.0 section 4.7.23: sibling keywords beside `$ref` are ignored.
+    if c.options.dialect is .OpenApi3_0 {
+        if val.get_view("$$ref") is .Some(v) {
+            let r = v.as_str() ?? fail cerr_kw(
+                c, .InvalidRef, ptr_id, "$$ref", "'$$ref' must be a string",
+            )
+            node.ref_raw = .Some(r)
+            c.nodes[id.raw.to_u64()] = move node
+            return id
+        }
+    }
 
     if val.get_view("type") is .Some(tv) {
         if tv.as_str() is .Some(s) {
@@ -509,13 +577,12 @@ priv fn compile_node(
         }
         let set = std.BTreeSet.new<str>()
         let scratch = std.text.Builder.with_capacity(64)
-        let steps: u64 = c.options.max_steps
         let hit: Option<LimitKind> = .None
         for i in 0..ev.len() {
             if ev.at_view(i) is .Some(item) {
                 scratch.clear()
                 if !push_canonical(
-                    mut scratch, item, 0, c.options.max_depth, mut steps, mut hit,
+                    mut scratch, item, 0, c.options.max_depth, mut c.steps_left, mut hit,
                 ) {
                     if hit is .Some(_) {
                         fail cerr_kw(
@@ -650,20 +717,13 @@ priv fn compile_node(
                 node.required.push(s)
             }
         }
-        node.required.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
-        if node.required.len() > 1 {
-            let dedup: Vec<str> = Vec.with_capacity<str>(node.required.len())
-            for i in 0..node.required.len() {
-                if i == 0 || node.required[i] != node.required[i - 1] {
-                    dedup.push(node.required[i].clone())
-                }
-            }
-            node.required = dedup
-        }
+        c_charge(mut c, ptr_id, node.required.len())?
+        sort_dedup_strs(mut node.required)
     }
     if val.get_view("properties") is .Some(v) {
         if v is .Object { keys, values } {
             let n = std.num.min<u64>(keys.len(), values.len())
+            c_charge(mut c, ptr_id, n)?
             let pairs = sorted_object_indices(keys, n)
             let pid = ptr_intern(mut c.ptrs, ptr_id, "properties")
             for i in 0..pairs.len() {
@@ -679,6 +739,7 @@ priv fn compile_node(
     if val.get_view("patternProperties") is .Some(v) {
         if v is .Object { keys, values } {
             let n = std.num.min<u64>(keys.len(), values.len())
+            c_charge(mut c, ptr_id, n)?
             let pairs = sorted_object_indices(keys, n)
             let pid = ptr_intern(mut c.ptrs, ptr_id, "patternProperties")
             for i in 0..pairs.len() {
@@ -716,6 +777,7 @@ priv fn compile_node(
     if val.get_view("dependentRequired") is .Some(v) {
         if v is .Object { keys, values } {
             let n = std.num.min<u64>(keys.len(), values.len())
+            c_charge(mut c, ptr_id, n)?
             let pairs = sorted_object_indices(keys, n)
             for i in 0..pairs.len() {
                 let (k, idx) = pairs[i]
@@ -736,6 +798,8 @@ priv fn compile_node(
                         reqs.push(s)
                     }
                 }
+                c_charge(mut c, ptr_id, reqs.len())?
+                sort_dedup_strs(mut reqs)
                 node.dependent_required.push((k.clone(), reqs))
             }
         } else {
@@ -748,6 +812,7 @@ priv fn compile_node(
     if val.get_view("dependentSchemas") is .Some(v) {
         if v is .Object { keys, values } {
             let n = std.num.min<u64>(keys.len(), values.len())
+            c_charge(mut c, ptr_id, n)?
             let pairs = sorted_object_indices(keys, n)
             let did = ptr_intern(mut c.ptrs, ptr_id, "dependentSchemas")
             for i in 0..pairs.len() {
@@ -830,7 +895,15 @@ priv fn compile_at_loc(
             "reference pointer depth ${tokens.len()} exceeds ${c.options.max_depth}",
         )
     }
-    let sub = lookup_pointer(c.docs[doc_idx.to_u64()], tokens.view_of()) ?? fail cerr_kw(
+    let hit: Option<LimitKind> = .None
+    let sub_opt = lookup_pointer_cached(
+        c.docs[doc_idx.to_u64()], doc_idx, 0u32, tokens.view_of(), 0,
+        mut c.ptrs, mut c.obj_index, mut c.steps_left, mut hit,
+    )
+    if hit is .Some(_) {
+        fail cerr_kw(c, .LimitExceeded, err_ptr, err_kw, "schema compile step limit exceeded")
+    }
+    let sub = sub_opt ?? fail cerr_kw(
         c, .UnresolvedRef, err_ptr, err_kw, "unresolved reference '${ref_str}'",
     )
     let res_id = enclosing_resource(c, doc_idx, target_ptr, fallback_res)
@@ -876,6 +949,15 @@ priv fn resolve_ref_target(
                 fail cerr_kw(c, .InvalidRef, err_ptr, err_kw, "invalid reference '${ref_str}'")
             },
         }
+        // Enforce `max_depth` before interning any pointer segment into `PtrArena`.
+        let total_depth = ptr_depth(c.ptrs, root_ptr).checked_add(tokens.len()) ?? std.u64.MAX
+        if total_depth > c.options.max_depth {
+            fail cerr_kw(
+                c, .LimitExceeded, err_ptr, err_kw,
+                "reference pointer depth ${total_depth} exceeds ${c.options.max_depth}",
+            )
+        }
+        c_charge(mut c, err_ptr, tokens.len())?
         let cur = root_ptr
         for i in 0..tokens.len() {
             cur = ptr_intern(mut c.ptrs, cur, tokens[i])

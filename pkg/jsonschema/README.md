@@ -52,13 +52,21 @@ Pure-Blood, zero-`unsafe` JSON Schema compiler and validator (`namespace jsonsch
   (1677-09-21 through 2262-04-11).
 - Custom `$vocabulary` metaschemas that disable standard vocabularies are not
   evaluated; all Draft 2020-12 validation and applicator keywords stay active.
-- `pattern` uses `pkg/regex` syntax rather than full ECMA-262 (backreferences are
-  refused at compile time with `Error.Kind.InvalidPattern`).
-- `multipleOf` with a divisor above `u64.MAX` reduces the significand first (so
-  exact multiples like `b * 10^5000` succeed); if a non-zero remainder would
-  require an exponent shift above 4,096 or more than 4,000,000 digit-pair steps,
-  evaluation returns `Verdict.LimitExceeded { kind: .Steps }` (so `not` never
-  flips an undecided result).
+- `pattern` and `patternProperties` use `pkg/regex` syntax under
+  `BudgetMode.ConstBounded` (backreferences and over-budget patterns are refused
+  with `Error.Kind.InvalidPattern`), deduplicated per schema and capped at 4,096
+  bytes per pattern, 1,024 distinct patterns, and 65,536 total distinct pattern
+  bytes. `format: "regex"` uses syntax-only `regex.parse_unicode` (charged to
+  `max_steps`).
+- `multipleOf` charges `max_steps` on both the `u64` and `> u64.MAX` paths;
+  divisors above `u64.MAX` use `std.bigint.BigInt` remainder and modular
+  exponentiation (`10^shift mod b`) with no fixed exponent-gap cutoff, returning
+  `Verdict.LimitExceeded { kind: .Steps }` if `max_steps` is exhausted.
+- `Dialect.OpenApi3_0` enables `nullable: true`, boolean `exclusiveMinimum` /
+  `exclusiveMaximum`, and boolean `additionalProperties`, rejects other boolean
+  schemas and array `type`, and ignores sibling keywords beside `$ref` (OAS 3.0
+  section 4.7.23). Other Draft 2020-12 keywords (such as `const` or `prefixItems`)
+  are not stripped when supplied under `OpenApi3_0`.
 - In `std.json.Value.Object` instances carrying duplicate keys, callers should
   deduplicate or reject duplicates at parse time; `const`, `enum`, `uniqueItems`,
   and schema compilation use last-key-wins, while `eval_object` scans all stored

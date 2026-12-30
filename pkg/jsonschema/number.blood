@@ -66,10 +66,6 @@ priv fn big_cmp(a: [u8], b: [u8]) -> std.Ordering {
     .Equal
 }
 
-priv fn big_ge(a: [u8], b: [u8]) -> bool {
-    !(big_cmp(a, b) is .Less)
-}
-
 priv fn big_add(a: [u8], b: [u8]) -> Vec<u8> {
     let al = a.len()
     let bl = b.len()
@@ -436,12 +432,82 @@ priv fn pow10_mod_big(digits: [u8], m: u64) -> u64 {
     res
 }
 
-/// Maximum digit-pair operations allowed in arbitrary-precision `multipleOf`.
-priv const MAX_BIG_DIV_WORK: u64 = 4_000_000
+/// Deducts `cost` from `steps_left`, setting `limit_hit = .Some(.Steps)` on exhaustion.
+priv fn charge_steps(
+    mut steps_left: u64,
+    mut limit_hit: Option<LimitKind>,
+    cost: u64,
+) -> bool {
+    if cost > steps_left {
+        steps_left = 0
+        limit_hit = .Some(.Steps)
+        return false
+    }
+    steps_left -= cost
+    true
+}
+
+priv fn digits_to_bigint(digits: [u8]) -> Option<std.bigint.BigInt> {
+    if digits.len() == 0 {
+        return .Some(std.bigint.BigInt.zero())
+    }
+    let b = std.text.Builder.with_capacity(digits.len())
+    for i in 0..digits.len() {
+        b.push_byte((digits[i] + '0') & 127u8)
+    }
+    let s = std.text.Builder.finish(move b)
+    let bi = std.bigint.BigInt.parse(s) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(bi)
+}
+
+priv fn bigint_mul_mod(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    let prod = a.mul(b)
+    prod.rem(m) catch { std.DivByZero { .. } => std.bigint.BigInt.zero() }
+}
+
+priv fn bigint_pow_mod_small(
+    base_in: std.bigint.BigInt,
+    exp: u8,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    let res = std.bigint.BigInt.one()
+    let base = base_in.rem(m) catch { std.DivByZero { .. } => return std.bigint.BigInt.zero() }
+    let e = exp
+    while e > 0u8 {
+        if (e & 1u8) == 1u8 {
+            res = bigint_mul_mod(res, base, m)
+        }
+        e = e >> 1u8
+        if e > 0u8 {
+            base = bigint_mul_mod(base, base, m)
+        }
+    }
+    res
+}
+
+/// Computes `10^digits mod m` using `std.bigint.BigInt` (for `m > 1`).
+priv fn bigint_pow10_mod(digits: [u8], m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let ten = std.bigint.BigInt.from_u64(10)
+    let res = std.bigint.BigInt.one()
+    for i in 0..digits.len() {
+        res = bigint_pow_mod_small(res, 10u8, m)
+        let d = digits[i]
+        if d > 0u8 {
+            let pd = bigint_pow_mod_small(ten, d, m)
+            res = bigint_mul_mod(res, pd, m)
+        }
+    }
+    res
+}
 
 /// Returns `.Some(true/false)` iff `a` is an exact integer multiple of `b` (`b > 0`),
-/// or `.None` when the division exceeds the bounded work budget (caller reports
-/// `LimitExceeded` so `not` never flips an undecided result).
+/// or `.None` when `st.steps_left` is exhausted (so `not` never flips an undecided result).
 priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum, mut st: EvalState) -> Option<bool> {
     if !exact_is_positive(b) { return .Some(false) }
     if exact_is_zero(a) { return .Some(true) }
@@ -454,6 +520,10 @@ priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum, mut st: EvalState) -> Opt
         return .Some(true)
     }
     if digits_to_u64(b.digits.view_of()) is .Some(divisor) {
+        let base_cost = a.digits.len().checked_add(1) ?? std.u64.MAX
+        if !charge_steps(mut st.steps_left, mut st.limit_hit, base_cost) {
+            return .None
+        }
         let rem: u64 = 0
         for i in 0..a.digits.len() {
             rem = mul_mod_u64(rem, 10, divisor)
@@ -463,6 +533,7 @@ priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum, mut st: EvalState) -> Opt
         if rem == 0 { return .Some(true) }
         let p: u64 = if a.exp10 is .Finite { val: av } {
             if b.exp10 is .Finite { val: bv } {
+                if !charge_steps(mut st.steps_left, mut st.limit_hit, 16) { return .None }
                 let diff = if av >= 0 && bv < 0 {
                     av.to_u64() + i64_abs_u64(bv)
                 } else {
@@ -471,57 +542,42 @@ priv fn exact_is_multiple_of(a: ExactNum, b: ExactNum, mut st: EvalState) -> Opt
                 pow_mod_u64(10, diff, divisor)
             } else {
                 let sd = exp_diff_digits(a.exp10, b.exp10)
+                let cost = sd.len().checked_mul(8) ?? std.u64.MAX
+                if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) { return .None }
                 pow10_mod_big(sd.view_of(), divisor)
             }
         } else {
             let sd = exp_diff_digits(a.exp10, b.exp10)
+            let cost = sd.len().checked_mul(8) ?? std.u64.MAX
+            if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) { return .None }
             pow10_mod_big(sd.view_of(), divisor)
         }
         return .Some(mul_mod_u64(rem, p, divisor) == 0)
     }
-    // Reduce `a.digits mod b.digits` first so exact multiples like `b * 10^5000` succeed.
-    let blen = b.digits.len()
-    let base_work = a.digits.len().checked_mul(blen) ?? std.u64.MAX
-    if base_work > MAX_BIG_DIV_WORK {
-        st.limit_hit = .Some(.Steps)
+    // Arbitrary-precision divisor (`> u64.MAX`): reuse `std.bigint.BigInt` rem + modpow.
+    let la = (a.digits.len() + 18) / 19
+    let lb = (b.digits.len() + 18) / 19
+    let rem_cost = (la.checked_mul(lb) ?? std.u64.MAX).checked_add(1) ?? std.u64.MAX
+    if !charge_steps(mut st.steps_left, mut st.limit_hit, rem_cost) {
         return .None
     }
-    let rem: Vec<u8> = []
-    for i in 0..a.digits.len() {
-        let d = a.digits[i]
-        if rem.len() > 0 || d != 0u8 {
-            rem.push(d)
-        }
-        while big_ge(rem.view_of(), b.digits.view_of()) {
-            big_sub_in_place(mut rem, b.digits.view_of())
-        }
-    }
-    if rem.len() == 0 {
+    let ba = digits_to_bigint(a.digits.view_of()) ?? return .Some(false)
+    let bb = digits_to_bigint(b.digits.view_of()) ?? return .Some(false)
+    let rem = ba.rem(bb) catch { std.DivByZero { .. } => return .Some(false) }
+    if rem.is_zero() {
         return .Some(true)
     }
     let sd = exp_diff_digits(a.exp10, b.exp10)
-    let shift = match digits_to_u64(sd.view_of()) {
-        .Some(s) => s,
-        .None => {
-            st.limit_hit = .Some(.Steps)
-            return .None
-        },
+    if sd.len() == 0 {
+        return .Some(false)
     }
-    let shift_work = shift.checked_mul(blen) ?? std.u64.MAX
-    if shift > 4096 || (base_work.checked_add(shift_work) ?? std.u64.MAX) > MAX_BIG_DIV_WORK {
-        st.limit_hit = .Some(.Steps)
+    let lb2 = lb.checked_mul(lb) ?? std.u64.MAX
+    let pow_cost = (sd.len().checked_mul(8) ?? std.u64.MAX).checked_mul(lb2) ?? std.u64.MAX
+    if !charge_steps(mut st.steps_left, mut st.limit_hit, pow_cost) {
         return .None
     }
-    for _ in 0..shift {
-        rem.push(0u8)
-        while big_ge(rem.view_of(), b.digits.view_of()) {
-            big_sub_in_place(mut rem, b.digits.view_of())
-        }
-        if rem.len() == 0 {
-            return .Some(true)
-        }
-    }
-    .Some(false)
+    let p = bigint_pow10_mod(sd.view_of(), bb)
+    .Some(bigint_mul_mod(rem, p, bb).is_zero())
 }
 
 priv fn push_exact_num_canon(mut b: std.text.Builder, en: ExactNum) {
@@ -601,6 +657,9 @@ priv fn push_canonical(
         },
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
+            if !charge_steps(mut steps_left, mut limit_hit, n) {
+                return false
+            }
             let pairs = sorted_object_indices(keys, n)
             b.push_byte('o')
             b.push_u64(pairs.len())
@@ -674,6 +733,12 @@ priv fn json_equal(
             .Object { keys: bk, values: bv } => {
                 let an = std.num.min<u64>(ak.len(), av.len())
                 let bn = std.num.min<u64>(bk.len(), bv.len())
+                if an == 0 && bn == 0 { return true }
+                if (an == 0) != (bn == 0) { return false }
+                let cost = an.checked_add(bn) ?? std.u64.MAX
+                if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) {
+                    return false
+                }
                 let ap = sorted_object_indices(ak, an)
                 let bp = sorted_object_indices(bk, bn)
                 if ap.len() != bp.len() { return false }

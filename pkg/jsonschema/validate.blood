@@ -25,7 +25,11 @@ priv fn ann_new() -> EvalAnn {
     }
 }
 
-priv fn ann_merge(mut dst: EvalAnn, src: EvalAnn) {
+priv fn ann_merge(mut dst: EvalAnn, src: EvalAnn, mut st: EvalState) {
+    let cost = src.props.len().checked_add(src.items.len()) ?? std.u64.MAX
+    if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) {
+        return
+    }
     if src.all_props {
         dst.all_props = true
     } else if !dst.all_props {
@@ -226,61 +230,7 @@ priv fn resolve_dynamic_target(c: Schema, scope: [u32], dr: DynamicRef) -> Schem
     dr.initial
 }
 
-priv fn find_sorted_prop(props: [(str, SchemaId)], key: str) -> Option<SchemaId> {
-    let lo: u64 = 0
-    let hi: u64 = props.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        match props[mid].0.cmp(key) {
-            .Equal => return .Some(props[mid].1),
-            .Less => lo = mid + 1,
-            .Greater => hi = mid,
-        }
-    }
-    .None
-}
 
-priv fn find_sorted_str(items: [str], key: str) -> Option<u64> {
-    let lo: u64 = 0
-    let hi: u64 = items.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        match items[mid].cmp(key) {
-            .Equal => return .Some(mid),
-            .Less => lo = mid + 1,
-            .Greater => hi = mid,
-        }
-    }
-    .None
-}
-
-priv fn find_sorted_dep_req(items: [(str, Vec<str>)], key: str) -> Option<u64> {
-    let lo: u64 = 0
-    let hi: u64 = items.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        match items[mid].0.cmp(key) {
-            .Equal => return .Some(mid),
-            .Less => lo = mid + 1,
-            .Greater => hi = mid,
-        }
-    }
-    .None
-}
-
-priv fn find_sorted_prop_idx(items: [(str, SchemaId)], key: str) -> Option<u64> {
-    let lo: u64 = 0
-    let hi: u64 = items.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        match items[mid].0.cmp(key) {
-            .Equal => return .Some(mid),
-            .Less => lo = mid + 1,
-            .Greater => hi = mid,
-        }
-    }
-    .None
-}
 
 priv fn eval_node(
     c: Schema,
@@ -399,7 +349,7 @@ priv fn eval_node(
     if node.ref_target is .Some(tid) {
         let sub_ann = ann_new()
         if eval_node(c, tid, val, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
-            if amode is .Track { ann_merge(mut ann, sub_ann) }
+            if amode is .Track { ann_merge(mut ann, sub_ann, mut st) }
         } else {
             mut_ok = false
             if should_bail(mode, st) { return false }
@@ -410,7 +360,7 @@ priv fn eval_node(
         let tid = resolve_dynamic_target(c, st.dyn_scope.view_of(), dr)
         let sub_ann = ann_new()
         if eval_node(c, tid, val, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
-            if amode is .Track { ann_merge(mut ann, sub_ann) }
+            if amode is .Track { ann_merge(mut ann, sub_ann, mut st) }
         } else {
             mut_ok = false
             if should_bail(mode, st) { return false }
@@ -422,7 +372,7 @@ priv fn eval_node(
         if eval_node(
             c, node.all_of[i], val, depth + 1, mode, amode, mut st, mut out, mut sub_ann,
         ) {
-            if amode is .Track { ann_merge(mut ann, sub_ann) }
+            if amode is .Track { ann_merge(mut ann, sub_ann, mut st) }
         } else {
             mut_ok = false
             if should_bail(mode, st) { return false }
@@ -439,7 +389,7 @@ priv fn eval_node(
             ) {
                 any_hit = true
                 if amode is .Track {
-                    ann_merge(mut ann, sub_ann)
+                    ann_merge(mut ann, sub_ann, mut st)
                 } else {
                     break
                 }
@@ -475,7 +425,7 @@ priv fn eval_node(
             if st.limit_hit is .Some(_) { return false }
         }
         if hits == 1 {
-            if amode is .Track { ann_merge(mut ann, matched_ann) }
+            if amode is .Track { ann_merge(mut ann, matched_ann, mut st) }
         } else {
             record(
                 c, mode, mut st, mut out, node, "oneOf",
@@ -505,11 +455,11 @@ priv fn eval_node(
         )
         if st.limit_hit is .Some(_) { return false }
         if cond {
-            if amode is .Track { ann_merge(mut ann, if_ann) }
+            if amode is .Track { ann_merge(mut ann, if_ann, mut st) }
             if node.then_schema is .Some(tid) {
                 let then_ann = ann_new()
                 if eval_node(c, tid, val, depth + 1, mode, amode, mut st, mut out, mut then_ann) {
-                    if amode is .Track { ann_merge(mut ann, then_ann) }
+                    if amode is .Track { ann_merge(mut ann, then_ann, mut st) }
                 } else {
                     mut_ok = false
                     if should_bail(mode, st) { return false }
@@ -518,7 +468,7 @@ priv fn eval_node(
         } else if node.else_schema is .Some(eid) {
             let else_ann = ann_new()
             if eval_node(c, eid, val, depth + 1, mode, amode, mut st, mut out, mut else_ann) {
-                if amode is .Track { ann_merge(mut ann, else_ann) }
+                if amode is .Track { ann_merge(mut ann, else_ann, mut st) }
             } else {
                 mut_ok = false
                 if should_bail(mode, st) { return false }
@@ -529,6 +479,9 @@ priv fn eval_node(
     if val is .List { items } {
         if node.unevaluated_items is .Some(uid) {
             if !ann.all_items {
+                if !charge_steps(mut st.steps_left, mut st.limit_hit, items.len()) {
+                    return false
+                }
                 for i in 0..items.len() {
                     if !ann.items.contains(i) {
                         if !eval_child_index(
@@ -548,6 +501,9 @@ priv fn eval_node(
         if node.unevaluated_properties is .Some(uid) {
             if !ann.all_props {
                 let n = std.num.min<u64>(keys.len(), values.len())
+                if !charge_steps(mut st.steps_left, mut st.limit_hit, n) {
+                    return false
+                }
                 for i in 0..n {
                     let k = keys.get(i)
                     if !ann.props.contains(k) {
@@ -681,7 +637,9 @@ priv fn eval_string(
     }
     if c.options.format is .Assert {
         if node.format is .Some(fmt) {
-            if !check_format(fmt, s) {
+            let fmt_ok = check_format(fmt, s, mut st)
+            if st.limit_hit is .Some(_) { return false }
+            if !fmt_ok {
                 record(
                     c, mode, mut st, mut out, node, "format",
                     "string does not match format '${fmt}'",
@@ -864,23 +822,37 @@ priv fn eval_object(
 
     // Single linear pass over object entries (no O(n^2) `Value.get_view`).
     if need_scan {
+        if !charge_steps(mut st.steps_left, mut st.limit_hit, n) {
+            return false
+        }
         for i in 0..n {
             let k = keys.get(i)
             let pv = values.get(i)
             if rlen > 0 {
-                if find_sorted_str(node.required.view_of(), k) is .Some(ri) {
-                    req_seen[ri] = true
-                }
+                let ri_opt: Option<u64> = try {
+                    .Some(std.slice.binary_search_by(
+                        node.required.view_of(), { (x: str) -> std.Ordering => x.cmp(k) },
+                    )?)
+                } catch { std.NotFound { .. } => .None }
+                if ri_opt is .Some(ri) { req_seen[ri] = true }
             }
             if has_dep_req {
-                if find_sorted_dep_req(node.dependent_required.view_of(), k) is .Some(di) {
-                    dep_req_hit[di] = true
-                }
+                let di_opt: Option<u64> = try {
+                    .Some(std.slice.binary_search_by(
+                        node.dependent_required.view_of(),
+                        { (x: (str, Vec<str>)) -> std.Ordering => x.0.cmp(k) },
+                    )?)
+                } catch { std.NotFound { .. } => .None }
+                if di_opt is .Some(di) { dep_req_hit[di] = true }
             }
             if has_dep_sch {
-                if find_sorted_prop_idx(node.dependent_schemas.view_of(), k) is .Some(di) {
-                    dep_sch_hit[di] = true
-                }
+                let di_opt: Option<u64> = try {
+                    .Some(std.slice.binary_search_by(
+                        node.dependent_schemas.view_of(),
+                        { (x: (str, SchemaId)) -> std.Ordering => x.0.cmp(k) },
+                    )?)
+                } catch { std.NotFound { .. } => .None }
+                if di_opt is .Some(di) { dep_sch_hit[di] = true }
             }
             if node.property_names is .Some(pnid) {
                 let kv = std.json.Value.Str { value: k.clone() }
@@ -891,7 +863,14 @@ priv fn eval_object(
             }
             let matched: bool = false
             if has_props {
-                if find_sorted_prop(node.properties.view_of(), k) is .Some(sid) {
+                let pi_opt: Option<u64> = try {
+                    .Some(std.slice.binary_search_by(
+                        node.properties.view_of(),
+                        { (x: (str, SchemaId)) -> std.Ordering => x.0.cmp(k) },
+                    )?)
+                } catch { std.NotFound { .. } => .None }
+                if pi_opt is .Some(pi) {
+                    let sid = node.properties[pi].1
                     matched = true
                     if amode is .Track { let _ = ann.props.insert(k.clone()) }
                     if !eval_child_token(c, sid, pv, k, depth, mode, mut st, mut out) {
@@ -951,6 +930,9 @@ priv fn eval_object(
             false
         }
         if any_dep {
+            if !charge_steps(mut st.steps_left, mut st.limit_hit, n) {
+                return false
+            }
             let present = std.BTreeSet.new<str>()
             for i in 0..n {
                 let _ = present.insert(keys.get(i).clone())
@@ -985,7 +967,7 @@ priv fn eval_object(
                 let (_, sid) = node.dependent_schemas[d]
                 let sub_ann = ann_new()
                 if eval_node(c, sid, val, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
-                    if amode is .Track { ann_merge(mut ann, sub_ann) }
+                    if amode is .Track { ann_merge(mut ann, sub_ann, mut st) }
                 } else {
                     ok = false
                     if should_bail(mode, st) { return false }
@@ -998,7 +980,7 @@ priv fn eval_object(
 
 /// Opt-in `format` checks reusing canonical `std` and `regex` parsers.
 /// Unknown formats succeed per JSON Schema Draft 2020-12.
-priv fn check_format(fmt: str, s: str) -> bool {
+priv fn check_format(fmt: str, s: str, mut st: EvalState) -> bool {
     match fmt {
         "uuid" => {
             let _ = std.Uuid.parse(s) catch { std.Malformed { .. } => return false }
@@ -1043,7 +1025,12 @@ priv fn check_format(fmt: str, s: str) -> bool {
             true
         },
         "regex" => {
-            let _ = regex.Matcher.compile(s, regex.CompileOptions { budget: .Runtime }) catch {
+            // Syntax-only parse under `ConstBounded` (no DFA/NFA unrolling).
+            let cost = s.len().checked_add(1) ?? std.u64.MAX
+            if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) {
+                return false
+            }
+            let _ = regex.parse_unicode(s) catch {
                 regex.Refused { .. } => return false,
             }
             true
