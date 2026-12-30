@@ -404,10 +404,13 @@ priv fn lockdep_init_tls_key(g: u64) {
         }
     } else if std.os.target_os() == 2u8 {
         let dtor: u64 = std.ffi.CFn.raw(provide { LockdepWinSyms } { LockdepWinSyms.dtor() });
-        let idx: u32 = provide { WinKernelSys } { WinKernelSys.fls_alloc(win_opt_ptr(dtor)) };
-        if idx != WIN_FLS_OUT_OF_INDEXES {
-            rt_store_u64(g, G_KEY_VAL, idx.to_u64());
-            st_u32(g, G_KEY_OK, 1u32);
+        // Pin the owning module before registering the FLS callback (fail closed on error).
+        if win_pin_module(dtor) {
+            let idx: u32 = provide { WinKernelSys } { WinKernelSys.fls_alloc(win_opt_ptr(dtor)) }
+            if idx != WIN_FLS_OUT_OF_INDEXES {
+                rt_store_u64(g, G_KEY_VAL, idx.to_u64())
+                st_u32(g, G_KEY_OK, 1u32)
+            }
         }
     }
 }
