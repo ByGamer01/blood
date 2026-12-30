@@ -7,10 +7,8 @@ Migration {
     schema_version: 1
     to: "0.0.28"
     rules: [
-        .Note { symbol: "blood_core.CACHE_FORMAT", message: "bumped from 47 to 48 (older local compiler cache entries are invalidated and rebuilt)", origin: .Blood }
         .Note { symbol: "crypto.openssl.Live", message: "removed with pkg/crypto/openssl; replace the dep with crypto.awslc (allow_ffi: true) and provide crypto.awslc.Sys, crypto.awslc.Live (includes Argon2d/i/id)", origin: .Blood }
         .Note { symbol: "crypto.openssl.Sys", message: "removed with pkg/crypto/openssl; replace the dep with crypto.awslc (allow_ffi: true) and provide crypto.awslc.Sys", origin: .Blood }
-        .Note { symbol: "std.meta.PatNode", message: "adds Typed { ty: std.meta.Def, name: Option<str> } for whole-type catch arm patterns (e: T and _: T); update exhaustive matches on std.meta.PatNode (DEF_DOMAIN bumped to blood.def.v5, SLOT_FORM_VERSION bumped to 6)", origin: .Blood }
         .Note { symbol: "tls.openssl.Live", message: "removed with pkg/tls/openssl; replace the dep with tls.awslc (allow_ffi: true, caps: [.Fs, .Random]) and provide tls.awslc.Sys, tls.awslc.Live (TLS 1.3 client and server; RsaPssPss* unsupported)", origin: .Blood }
         .Note { symbol: "tls.openssl.Sys", message: "removed with pkg/tls/openssl; replace the dep with tls.awslc (allow_ffi: true, caps: [.Fs, .Random]) and provide tls.awslc.Sys", origin: .Blood }
         .Note { symbol: "ui.Input", message: "Wheel variant adds defaulted notch: bool = false and page: bool = false (decoded from UI_WHEEL_NOTCH / UI_WHEEL_PAGE on EV_SCROLL); existing literals keep compiling, update exhaustive patterns without ..", origin: .Blood }
