@@ -32,15 +32,6 @@ on:
           - duplicate
           - needs-repro
           - needs-retest
-      state_reason:
-        description: "Close reason when mode=close"
-        required: false
-        type: choice
-        default: not_planned
-        options:
-          - not_planned
-          - completed
-          - duplicate
       tracker_issue:
         description: "Target issue number (required for preset=duplicate; optional otherwise)"
         required: false
@@ -85,7 +76,6 @@ jobs:
           INPUT_ISSUES: ${{ inputs.issues }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_PRESET: ${{ inputs.preset }}
-          INPUT_STATE_REASON: ${{ inputs.state_reason }}
           INPUT_TRACKER_ISSUE: ${{ inputs.tracker_issue }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           INPUT_REQUIRE_ZERO_ENGAGEMENT: ${{ inputs.require_zero_engagement }}
@@ -99,7 +89,6 @@ jobs:
               "p0", "p1", "needs-decision", "has-pr", "data-loss",
               "miscompile", "regression", "crash", "hang", "incremental-cache", "tracking",
             ]);
-            const VALID_REASONS = new Set(["not_planned", "completed", "duplicate"]);
             const LABEL_PRESETS = new Set(["needs-retest", "needs-repro"]);
             const CLOSE_PRESETS = new Set(["burst", "stale", "off-topic", "duplicate", "needs-repro"]);
             const MARKER = "<!-- triage-batch-close -->";
@@ -132,7 +121,7 @@ jobs:
 
             const mode = String(process.env.INPUT_MODE || "close").trim();
             const preset = String(process.env.INPUT_PRESET || "burst").trim();
-            const stateReason = String(process.env.INPUT_STATE_REASON || "not_planned").trim();
+            const stateReason = preset === "duplicate" ? "duplicate" : "not_planned";
             const trackerRaw = String(process.env.INPUT_TRACKER_ISSUE ?? "").trim();
             const releaseRaw = String(process.env.INPUT_RELEASE_TAG ?? "").trim();
             const requireZero = process.env.INPUT_REQUIRE_ZERO_ENGAGEMENT !== "false";
@@ -164,10 +153,6 @@ jobs:
             } else if (mode === "close") {
               if (!CLOSE_PRESETS.has(preset)) {
                 core.setFailed(`mode=close does not allow preset ${preset}`);
-                return;
-              }
-              if (!VALID_REASONS.has(stateReason)) {
-                core.setFailed(`Invalid state_reason: ${stateReason}`);
                 return;
               }
               if (preset === "duplicate" && trackerRaw === "") {
@@ -210,6 +195,7 @@ jobs:
 
             let acted = 0;
             let skipped = 0;
+            let needSleep = false;
             for (let idx = 0; idx < numbers.length; idx++) {
               const num = numbers[idx];
               if (trackerRaw && num === Number(trackerRaw)) {
@@ -217,6 +203,12 @@ jobs:
                 skipped++;
                 continue;
               }
+              // Pace before reading the next candidate so the live check immediately precedes the write.
+              if (!dryRun && needSleep) {
+                await sleep(sleepMs);
+                needSleep = false;
+              }
+              let mutated = false;
               try {
                 const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: num });
                 if (issue.pull_request !== undefined || issue.state !== "open") {
@@ -257,23 +249,37 @@ jobs:
                   acted++;
                   continue;
                 }
-                if (acted > 0) await sleep(sleepMs);
+                needSleep = true;
                 if (mode === "label") {
-                  await github.rest.issues.addLabels({ owner, repo, issue_number: num, labels: [preset] });
-                } else {
-                  await github.rest.issues.update({ owner, repo, issue_number: num, state: "closed", state_reason: stateReason });
-                }
-                acted++;
-                try {
+                  // Comment before labeling so a failed comment never starts the 7-day window silently.
                   await github.rest.issues.createComment({ owner, repo, issue_number: num, body: commentBody });
-                } catch (commentErr) {
-                  if (commentErr.status === 403 || commentErr.status === 429) throw commentErr;
-                  core.warning(`Updated #${num}, but failed to post comment: ${commentErr.message}`);
+                  try {
+                    await github.rest.issues.addLabels({ owner, repo, issue_number: num, labels: [preset] });
+                  } catch (labelErr) {
+                    core.warning(`Commented on #${num}, but failed to add label ${preset}: ${labelErr.message}`);
+                    if (labelErr.status === 403 || labelErr.status === 429) throw labelErr;
+                    skipped++;
+                    continue;
+                  }
+                  mutated = true;
+                  acted++;
+                  core.info(`Labeled #${num} (${preset})`);
+                } else {
+                  // Close before commenting so a partial failure never leaves a close note on an open issue.
+                  await github.rest.issues.update({ owner, repo, issue_number: num, state: "closed", state_reason: stateReason });
+                  mutated = true;
+                  acted++;
+                  try {
+                    await github.rest.issues.createComment({ owner, repo, issue_number: num, body: commentBody });
+                  } catch (commentErr) {
+                    core.warning(`Closed #${num}, but comment was not posted: ${commentErr.message}`);
+                    if (commentErr.status === 403 || commentErr.status === 429) throw commentErr;
+                  }
+                  core.info(`Closed #${num} (${stateReason})`);
                 }
-                core.info(`${mode === "label" ? `Labeled #${num} (${preset})` : `Closed #${num} (${stateReason})`}`);
               } catch (err) {
                 if (err.status === 403 || err.status === 429) {
-                  const remaining = numbers.slice(idx).join(",");
+                  const remaining = numbers.slice(mutated ? idx + 1 : idx).join(",");
                   core.setFailed(`Rate limited at #${num} (acted=${acted}, skipped=${skipped}). Remaining: ${remaining}`);
                   return;
                 }

@@ -119,13 +119,12 @@ jobs:
                 }
               }
               if (lastLabeledMs >= cutoffMs) return false;
-              if (comments.some((c) => !isBot(c.user) && EXEMPT_ASSOCIATIONS.has(c.author_association))) {
-                return false;
-              }
-              const authorLogin = (issue.user?.login ?? "").toLowerCase();
-              const lastHuman = [...comments].reverse().find((c) => !isBot(c.user));
-              if (authorLogin && lastHuman && (lastHuman.user?.login ?? "").toLowerCase() === authorLogin) {
-                const replyMs = Date.parse(lastHuman.created_at ?? "");
+              // Any non-bot comment at or after the latest eligible label (or ever, if no
+              // label event is present) counts as a reply and keeps the issue open.
+              for (const c of comments) {
+                if (isBot(c.user)) continue;
+                if (EXEMPT_ASSOCIATIONS.has(c.author_association)) return false;
+                const replyMs = Date.parse(c.created_at ?? "");
                 if (lastLabeledMs === 0 || !Number.isFinite(replyMs) || replyMs >= lastLabeledMs) {
                   return false;
                 }
@@ -173,8 +172,14 @@ jobs:
 
             let closed = 0;
             let skipped = 0;
+            let needSleep = false;
             for (const num of candidates) {
               if (closed >= maxClose) break;
+              // Pace before reading the next candidate so the live check immediately precedes the write.
+              if (!dryRun && needSleep) {
+                await sleep(sleepMs);
+                needSleep = false;
+              }
               try {
                 const [{ data: live }, comments, timeline] = await Promise.all([
                   github.rest.issues.get({ owner, repo, issue_number: num }),
@@ -190,8 +195,8 @@ jobs:
                   closed++;
                   continue;
                 }
-                if (closed > 0) await sleep(sleepMs);
                 // Close before commenting so a partial failure never leaves a close note on an open issue.
+                needSleep = true;
                 await github.rest.issues.update({
                   owner,
                   repo,

@@ -108,7 +108,7 @@ jobs:
             // so concurrent bursts deterministically keep the earliest issues open.
             let hourCount = 0;
             let dayCount = 0;
-            let sawTarget = false;
+            const seenNumbers = new Set();
             for (let page = 1; page <= MAX_PAGES; page++) {
               const { data: items } = await github.rest.issues.listForRepo({
                 owner,
@@ -134,7 +134,8 @@ jobs:
                 if (createdMs > targetMs || (createdMs === targetMs && item.number > issueNumber)) {
                   continue;
                 }
-                if (item.number === issueNumber) sawTarget = true;
+                if (seenNumbers.has(item.number)) continue;
+                seenNumbers.add(item.number);
                 dayCount++;
                 if (createdMs >= hourStartMs) hourCount++;
                 if (hourCount > MAX_PER_HOUR || dayCount > MAX_PER_DAY) break;
@@ -143,7 +144,7 @@ jobs:
                 break;
               }
             }
-            if (!sawTarget && hourCount <= MAX_PER_HOUR && dayCount <= MAX_PER_DAY) {
+            if (!seenNumbers.has(issueNumber) && hourCount <= MAX_PER_HOUR && dayCount <= MAX_PER_DAY) {
               dayCount++;
               hourCount++;
             }
