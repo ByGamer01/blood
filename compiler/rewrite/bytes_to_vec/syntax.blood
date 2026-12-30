@@ -319,8 +319,11 @@ priv fn expr_is_atom(kind: blood.SurfaceExprKind) -> bool {
 }
 
 /// Whether stripping a qualified `std.bytes.Bytes.from_vec(id)` without an enclosing `Vec<u8>`
-/// expected type can lose the `Vec` or `u8` type hint (for example list/`b"..."` literals, which
-/// otherwise synthesize `[T; N]`, leading-dot calls, or unannotated generic `std.Vec` ctors).
+/// expected type can lose the `Vec` or `u8` type hint at the surface/resolve level (for example
+/// list/`b"..."` literals, which otherwise synthesize `[T; N]`, leading-dot calls, unannotated
+/// generic `std.Vec` ctors, loops yielding via `break`, `race` arms, `?`, open `let` bindings, or
+/// builtin `.clone()`/`.to_owned()` receivers). Arbitrary generic calls returning an open type
+/// parameter are verified in `CheckCore` by the driver.
 priv fn from_vec_needs_hint(
     tree: blood.Surface,
     id: blood.SurfaceExprId,
@@ -330,20 +333,33 @@ priv fn from_vec_needs_hint(
     if depth > blood.MAX_PARSE_DEPTH || id.index() >= tree.exprs.len() { return true }
     let next = depth + 1
     match tree.exprs[id.index()].kind {
-        .List | .Repeat | .Comprehension => true
+        .List | .Repeat | .Comprehension | .ImplicitVariant | .TaggedFormat
+        | .TailLoop | .For { otherwise: .Some, .. } | .Hole { ty: .None, .. }
+        | .Quote | .Splice | .SpliceList | .QuoteRecord | .SpliceField | .QuoteMatch => true
+        .Construct { head, .. } =>
+            !(head.index() < tree.exprs.len()
+                && tree.exprs[head.index()].kind is .Applied { type_args, .. }
+                && type_args.len() > 0)
         .Call { callee, type_args, .. } =>
             (callee.index() < tree.exprs.len() && tree.exprs[callee.index()].kind is .ImplicitVariant)
                 || (type_args.len() == 0 && generic_vec_ctor_calls.contains(id.index().to_u32()))
-        .DotCall { type_args, .. } =>
-            type_args.len() == 0 && generic_vec_ctor_calls.contains(id.index().to_u32())
-        .Move { value: inner } | .Let { body: inner, .. } | .LetPat { body: inner, .. }
+        .DotCall { recv, member, type_args, .. } =>
+            (type_args.len() == 0 && generic_vec_ctor_calls.contains(id.index().to_u32()))
+                || (blood.builtin_self_member(member)
+                    && from_vec_needs_hint(tree, recv, generic_vec_ctor_calls, next))
+        .Let { ty, value, body, .. } =>
+            from_vec_needs_hint(tree, body, generic_vec_ctor_calls, next)
+                || (ty is .None && from_vec_needs_hint(tree, value, generic_vec_ctor_calls, next))
+        .LetPat { otherwise, body, .. } =>
+            from_vec_needs_hint(tree, body, generic_vec_ctor_calls, next)
+                || (otherwise is .Some(ow)
+                    && from_vec_needs_hint(tree, ow, generic_vec_ctor_calls, next))
+        .Move { value: inner } | .Propagate { operand: inner }
         | .Defer { body: inner, .. } | .Errdefer { body: inner, .. } | .Provide { body: inner, .. }
-        | .Scope { body: inner, .. } | .WithTimeout { body: inner, .. } | .TailLoop { body: inner, .. } =>
+        | .Scope { body: inner, .. } | .WithTimeout { body: inner, .. } =>
             from_vec_needs_hint(tree, inner, generic_vec_ctor_calls, next)
-        .Block { tail, .. } => match tail {
-            .Some(t) => from_vec_needs_hint(tree, t, generic_vec_ctor_calls, next)
-            .None => false
-        }
+        .Block { tail, .. } =>
+            tail is .Some(t) && from_vec_needs_hint(tree, t, generic_vec_ctor_calls, next)
         .If { then_branch, else_branch, .. } =>
             from_vec_needs_hint(tree, then_branch, generic_vec_ctor_calls, next)
                 || (else_branch is .Some(eb) && from_vec_needs_hint(tree, eb, generic_vec_ctor_calls, next))
@@ -354,12 +370,17 @@ priv fn from_vec_needs_hint(
             from_vec_needs_hint(tree, body, generic_vec_ctor_calls, next) || (for arm in arms {
                 if from_vec_needs_hint(tree, arm.body, generic_vec_ctor_calls, next) { break true }
             } else { false })
+        .Race { arms, .. } => for arm in arms {
+            if from_vec_needs_hint(tree, arm, generic_vec_ctor_calls, next) { break true }
+        } else { false }
         .Default { operand, fallback } =>
             from_vec_needs_hint(tree, operand, generic_vec_ctor_calls, next)
                 || from_vec_needs_hint(tree, fallback, generic_vec_ctor_calls, next)
-        .For { otherwise: .Some(ow), .. } =>
-            from_vec_needs_hint(tree, ow, generic_vec_ctor_calls, next)
-        _ => false
+        // Expressions that cannot inherit a `Vec<u8>` expected type to alter their own type.
+        .Lit | .Format | .Path | .Pinned | .Unary | .Binary | .Field | .Index | .ByteSlice
+        | .Is | .Closure | .Applied | .Return | .Hole { ty: .Some, .. } | .TryResult | .Fail
+        | .Assign | .Tuple | .For { otherwise: .None, .. } | .While | .Recur | .Break | .Assert
+        | .All | .Fork => false
     }
 }
 
