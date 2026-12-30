@@ -106,6 +106,7 @@ jobs:
             apps/bdev/kaizen/docs_drift_tests.blood \
             apps/bdev/kaizen/breaking_tests.blood \
             apps/bdev/docs_gate_tests.blood \
+            apps/bdev/release_readme_tests.blood \
             apps/bdev/ci/smoke_real_pkg_tests.blood
       - name: Release scripts and seed manifest are valid
         run: |
@@ -113,8 +114,6 @@ jobs:
           bash -c '. .github/release/lib.sh && validate_seed_manifest'
       - name: Installer self-test (Linux)
         run: sh tools/install/install_sh_test.sh
-      - name: Public shell tool self-tests
-        run: sh tools/release-readme-test.sh
 
   # Reads the PR's file list via a blobless git diff of the merge commit (zero REST API calls), so
   # the heavy jobs start in seconds and in parallel with `check` without burning the GITHUB_TOKEN
