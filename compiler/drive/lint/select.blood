@@ -727,7 +727,7 @@ priv fn lint_k2_batch_wave1(
                 match decoded {
                     Result.Ok(row) => {
                         if !(is_wrap || is_test_def) {
-                            slot.is_header = lint_sig_needs_header_env(row.sig.node)
+                            slot.is_header = row.sig.node is blood.SigNode.Struct | blood.SigNode.Enum
                             slot.def_hash = row.def_hash
                         }
                         slot.decoded_contract = Option.Some(row)
@@ -919,9 +919,11 @@ priv fn lint_k2_batch_wave2(
             sig = Option.Some(r.sig.clone())
         }
     }
-    let header = sig is .Some(s) && lint_sig_needs_header_env(s.node)
+    let header = match sig { Option.Some(s) => s.node is blood.SigNode.Struct | blood.SigNode.Enum, Option.None => false }
     let env = if checked is Option.Some || header {
         lint_build_env_from_cache(contracts, blood.query.as_lineage(id), def_hash, slins.view_of(), shashes.view_of())
+    } else if vis is .Public && !blood.lint.LintConfig.is_allowed(cfg, .ResultStrReturn) && sig is .Some(s) {
+        lint_result_str_env_from_cache(contracts, blood.query.as_lineage(id), def_hash, s, targets.view_of())
     } else { blood.Sigs.empty() }
     if env.lineages.len() != 0 {
         let env_names: Vec<str> = Vec.with_capacity(env.lineages.len())
@@ -1290,7 +1292,7 @@ priv fn lint_k2_stream_report_with(
             let con_fetched = false
             if contracts.get_view(entry.id) is Option.Some(opt) {
                 if opt is Option.Some(row) {
-                    is_header = lint_sig_needs_header_env(row.sig.node)
+                    is_header = row.sig.node is blood.SigNode.Struct | blood.SigNode.Enum
                     def_hash = row.def_hash
                 }
             } else {
@@ -1386,6 +1388,18 @@ priv fn lint_k2_stream_report_with(
             }
             if slots[si].need_env {
                 lint_ensure_env_contracts(mut cs, mut contracts, mut env_closed, slots[si].id, slots[si].slins.view_of())?
+            } else if !blood.lint.LintConfig.is_allowed(cfg, .ResultStrReturn) && slots[si].w2 is .Some(item) && item.vis is .Public && item.checked is .None {
+                let rs_lins: Vec<Option<blood.ingest.Lineage>> = match contracts.get_view(item.id) {
+                    .Some(.Some(row)) => lint_result_str_lineages(row.sig, item.targets.view_of())
+                    _ => []
+                }
+                for so in rs_lins {
+                    let .Some(lin) = so else { continue }
+                    let tid = blood.query.as_id(lin)
+                    if !contracts.contains(tid) {
+                        contracts.insert(tid, cs.contract_row(tid)?)
+                    }
+                }
             }
             if fetch_err is Option.Some { continue }
             let w2 = std.mem.replace<Option<LintWave2Input>>(mut slots[si].w2, Option.None)

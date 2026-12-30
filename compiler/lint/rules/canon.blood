@@ -13,13 +13,7 @@ priv const RETIRED_CODENAME_PREFIXES: [str; 3] = ["k2_", "qv2_", "b2b_"]
 
 priv fn check_too_many_params_fn(subject: LintSubject, func: blood.DefFn, mut out: LintReport) {
     if func.intrinsic is .Some || func.export_name is .Some { return }
-    let count = match subject.sig {
-        .Some(sig) => match sig.node {
-            blood.SigNode.Fn { params, .. } => params.len()
-            _ => func.params.len()
-        }
-        .None => func.params.len()
-    }
+    let count = func.params.len()
     if count < TOO_MANY_PARAMS_MIN { return }
     let label = subject.label()
     flag_finding(
@@ -32,24 +26,39 @@ priv fn check_too_many_params_fn(subject: LintSubject, func: blood.DefFn, mut ou
     )
 }
 
-priv fn sig_slot_env_row(subject: LintSubject, slot: blood.SlotPath) -> Option<u64> {
-    if slot.forwarded || slot.slots.len() == 0 { return .None }
-    if slot.slots.len() == 1 {
-        return def_slot_env_row_in(subject.def, subject.env, slot.slots[0])
+/// Direct single-hop slot of `ty` when it has the exact two-argument nominal shape `T<_, str>`.
+priv fn result_str_candidate_slot(types: blood.Types, ty: blood.TyId) -> Option<u16> {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return .None }
+    let blood.TyNode.Named { slot, args } = types.nodes[idx] else { return .None }
+    if slot.forwarded || slot.slots.len() != 1 || args.len() != 2 { return .None }
+    let err_idx = blood.Ordinal.index(args[1])
+    if err_idx >= types.nodes.len() || !(types.nodes[err_idx] is blood.TyNode.Str) { return .None }
+    .Some(slot.slots[0])
+}
+
+/// Direct nominal return slots on a non-foreign `service` or `trait` signature that could be
+/// `std.Result<_, str>`, deduplicated so the lint driver can inspect only those rows without
+/// building a transitive `Sigs` environment for bodyless services and traits.
+pub fn result_str_return_slots(sig: blood.Sig) -> Vec<u16> {
+    let out: Vec<u16> = []
+    match sig.node {
+        blood.SigNode.Service { ops, foreign: false, .. }
+        | blood.SigNode.Trait { ops, .. } => {
+            for op in ops {
+                if op.private || op.symbol is .Some { continue }
+                let .Some(slot) = result_str_candidate_slot(sig.types, op.ret) else { continue }
+                if !out.contains(slot) { out.push(slot) }
+            }
+        }
+        _ => ()
     }
-    match blood.row_at(subject.env, slot) {
-        .Some(row) => .Some(row.to_u64())
-        .None => .None
-    }
+    out
 }
 
 priv fn sig_ty_is_result_str(subject: LintSubject, types: blood.Types, ty: blood.TyId) -> bool {
-    let .Some(idx) = peel_sig_ty_idx(types, ty) else { return false }
-    let blood.TyNode.Named { slot, args } = types.nodes[idx] else { return false }
-    if args.len() != 2 { return false }
-    let .Some(err_idx) = peel_sig_ty_idx(types, args[1]) else { return false }
-    if !(types.nodes[err_idx] is blood.TyNode.Str) { return false }
-    let .Some(row) = sig_slot_env_row(subject, slot) else { return false }
+    let .Some(slot) = result_str_candidate_slot(types, ty) else { return false }
+    let .Some(row) = def_slot_env_row_in(subject.def, subject.env, slot) else { return false }
     if row >= subject.env.sig_count() { return false }
     subject.env.sig_view(row).node is blood.SigNode.Enum { origin, .. } && origin == blood.STD_RESULT_ORIGIN
 }
