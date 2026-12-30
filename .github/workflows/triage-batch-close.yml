@@ -171,7 +171,7 @@ jobs:
                 return `${MARKER}\nBlood has shipped newer releases since this issue was filed. Please retest on the latest release${relSuffix} and reply here with the output of \`blood --version\` (or \`<tool> --version\`) and a minimal standalone reproduction if it still happens. Issues labeled \`needs-retest\` close automatically as not planned after 7 days without a reply (see [CONTRIBUTING.md](${POLICY_URL})).`;
               }
               if (mode === "label" && preset === "needs-repro") {
-                return `${MARKER}\nPlease share the output of \`blood --version\` (or \`<tool> --version\`), your OS and architecture, and a minimal standalone reproduction. Issues labeled \`needs-repro\` close automatically as not planned after 7 days without a reply (see [CONTRIBUTING.md](${POLICY_URL})).`;
+                return `${MARKER}\nPlease reply here with the output of \`blood --version\` (or \`<tool> --version\`), your OS and architecture, and a minimal standalone reproduction. Issues labeled \`needs-repro\` close automatically as not planned after 7 days without a reply (see [CONTRIBUTING.md](${POLICY_URL})).`;
               }
               switch (preset) {
                 case "burst":
@@ -256,7 +256,8 @@ jobs:
                   try {
                     await github.rest.issues.addLabels({ owner, repo, issue_number: num, labels: [preset] });
                   } catch (labelErr) {
-                    core.warning(`Commented on #${num}, but failed to add label ${preset}: ${labelErr.message}`);
+                    mutated = true;
+                    core.warning(`Commented on #${num}, but failed to add label ${preset} (add the label manually): ${labelErr.message}`);
                     if (labelErr.status === 403 || labelErr.status === 429) throw labelErr;
                     skipped++;
                     continue;

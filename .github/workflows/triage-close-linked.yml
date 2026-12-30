@@ -47,57 +47,103 @@ jobs:
             const MAX_TARGETS = 10;
             const MAX_LINE_LEN = 200;
             const EXEMPT_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-            const PR_KEYWORDS = new Set(["supersedes", "replaces"]);
-            const ISSUE_KEYWORDS = new Set(["closes", "fixes", "resolves"]);
-            const DIRECTIVE_RE = /^(supersedes|replaces|closes|fixes|resolves):?\s+(.+?)\.?$/i;
+            const KEYWORD_KIND = {
+              supersedes: "pull",
+              replaces: "pull",
+              closes: "issue",
+              fixes: "issue",
+              resolves: "issue",
+            };
+            const DIRECTIVE_RE = /^([a-z]+):?\s+(.+?)\.?$/i;
             const REF_RE = /^#([1-9]\d{0,8})$/;
+            const FENCE_OPEN_RE = /^ {0,3}(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}|~{3,})/;
+            const SKIP_TAG_RE = /<(\/?)(s|del|strike|pre|code|blockquote)\b[^>]*>/gi;
+            const SKIP_TAG_UNCLOSED_RE = /<(?:s|del|strike|pre|code|blockquote)\b[^>]*$/i;
 
-            // Match only standalone whole-line directives outside code fences and HTML comments.
+            // Match only standalone whole-line directives (at start of body or after a blank line,
+            // heading, comment-only line, or another directive) outside fenced/indented code blocks,
+            // HTML comments, and deletion/literal/quote HTML blocks.
             function parseDirectives(body) {
-              const lines = String(body ?? "").replaceAll("\r\n", "\n").split("\n");
+              const lines = String(body ?? "").replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
               const found = [];
               let fence = null;
               let inComment = false;
+              let skipDepth = 0;
+              let prevAllowsDirective = true;
               for (let line of lines) {
-                if (inComment) {
-                  const end = line.indexOf("-->");
-                  if (end === -1) continue;
-                  inComment = false;
-                  line = line.slice(end + 3);
-                }
                 const trimmed = line.trim();
                 if (fence !== null) {
                   if (trimmed.startsWith(fence) && [...trimmed].every((c) => c === fence[0])) {
                     fence = null;
                   }
+                  prevAllowsDirective = false;
                   continue;
                 }
-                const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-                if (fenceMatch && (fenceMatch[1][0] === "~" || !trimmed.slice(fenceMatch[1].length).includes("`"))) {
-                  fence = fenceMatch[1];
+                let hadMarkup = false;
+                if (inComment) {
+                  const end = line.indexOf("-->");
+                  if (end === -1) continue;
+                  inComment = false;
+                  line = line.slice(end + 3);
+                  hadMarkup = true;
+                }
+                // Reject indented code on the original line before trimming or stripping comments.
+                if (!hadMarkup && /^(?: {4}|\t)/.test(line)) {
+                  prevAllowsDirective = false;
                   continue;
                 }
-                if (trimmed.includes("<!--")) {
-                  let rest = trimmed;
-                  while (rest.includes("<!--")) {
-                    const start = rest.indexOf("<!--");
-                    const end = rest.indexOf("-->", start + 4);
-                    if (end === -1) {
-                      rest = rest.slice(0, start);
-                      inComment = true;
-                      break;
-                    }
-                    rest = rest.slice(0, start) + " " + rest.slice(end + 3);
+                if (!hadMarkup) {
+                  const fm = FENCE_OPEN_RE.exec(line);
+                  if (fm && (fm[1][0] === "~" || !line.slice(fm[0].length).includes("`"))) {
+                    fence = fm[1];
+                    prevAllowsDirective = false;
+                    continue;
                   }
-                  line = rest;
                 }
-                // Ignore indented code blocks and overly long lines.
-                if (/^(?: {4}|\t)/.test(line)) continue;
+                // Strip inline code spans before scanning for HTML comments or skip tags.
+                let scan = line.replace(/`+[^`\n]*`+/g, " ");
+                while (scan.includes("<!--")) {
+                  hadMarkup = true;
+                  const start = scan.indexOf("<!--");
+                  const end = scan.indexOf("-->", start + 4);
+                  if (end === -1) {
+                    scan = scan.slice(0, start);
+                    inComment = true;
+                    break;
+                  }
+                  scan = scan.slice(0, start) + " " + scan.slice(end + 3);
+                }
+                SKIP_TAG_RE.lastIndex = 0;
+                let tm;
+                while ((tm = SKIP_TAG_RE.exec(scan)) !== null) {
+                  hadMarkup = true;
+                  if (tm[0].endsWith("/>")) continue;
+                  if (tm[1] === "/") skipDepth = Math.max(0, skipDepth - 1);
+                  else skipDepth++;
+                }
+                if (SKIP_TAG_UNCLOSED_RE.test(scan)) {
+                  hadMarkup = true;
+                  skipDepth++;
+                }
+                if (hadMarkup || skipDepth > 0) {
+                  prevAllowsDirective = scan.trim() === "" && !inComment && skipDepth === 0;
+                  continue;
+                }
                 const candidate = line.trim();
-                if (!candidate || candidate.length > MAX_LINE_LEN) continue;
+                if (!candidate || /^#{1,6}\s/.test(candidate)) {
+                  prevAllowsDirective = true;
+                  continue;
+                }
+                if (!prevAllowsDirective || candidate.length > MAX_LINE_LEN) {
+                  prevAllowsDirective = false;
+                  continue;
+                }
                 const m = DIRECTIVE_RE.exec(candidate);
-                if (!m) continue;
-                const keyword = m[1].toLowerCase();
+                const keyword = m ? m[1].toLowerCase() : "";
+                if (!m || !Object.hasOwn(KEYWORD_KIND, keyword)) {
+                  prevAllowsDirective = false;
+                  continue;
+                }
                 const parts = m[2].split(/\s*,\s*(?:and\s+)?|\s+and\s+/i);
                 const nums = [];
                 let valid = true;
@@ -106,13 +152,18 @@ jobs:
                   if (!rm) { valid = false; break; }
                   nums.push(Number(rm[1]));
                 }
-                if (!valid || nums.length === 0) continue;
-                if (PR_KEYWORDS.has(keyword)) {
-                  for (const number of nums) found.push({ number, keyword, targetKind: "pull" });
-                } else if (ISSUE_KEYWORDS.has(keyword) && nums.length >= 2) {
-                  // GitHub natively closes the first bare issue reference; emit only continuations.
-                  for (const number of nums.slice(1)) found.push({ number, keyword, targetKind: "issue" });
+                if (!valid || nums.length === 0) {
+                  prevAllowsDirective = false;
+                  continue;
                 }
+                const targetKind = KEYWORD_KIND[keyword];
+                if (targetKind === "pull") {
+                  for (const number of nums) found.push({ number, keyword, targetKind });
+                } else if (nums.length >= 2) {
+                  // GitHub natively closes the first bare issue reference; emit only continuations.
+                  for (const number of nums.slice(1)) found.push({ number, keyword, targetKind });
+                }
+                prevAllowsDirective = true;
               }
               return found;
             }
