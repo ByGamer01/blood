@@ -264,6 +264,61 @@ test "a Release unit stamps its inputs without storing a direct input, and a dev
     }
 }
 
+priv fn sort_hashes(mut hs: Vec<blood.Hash>) {
+    hs.sort_by(|a: blood.Hash, b: blood.Hash| -> std.Ordering {
+        if blood.hash_before(a, b) { .Less } else if blood.hash_before(b, a) { .Greater } else { .Equal }
+    })
+}
+
+priv fn portable_store_digests(pad_defs: u64, dev_image: bool) -> (blood_core.DefId, Vec<blood.Hash>, Vec<blood.Hash>) fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            if pad_defs > 0u64 {
+                let pad = real_check("fn pad_one() -> u64 { 1 }\nfn pad_two() -> u64 { 2 }", cutoff_request())?
+                assert pad.is_clean()
+                pad.close()
+            }
+            let src = "struct Pair { a: u64, b: u64 }\npub fn main() -> u64 { sum(Pair { a: 3, b: 4 }) }\nfn sum(p: Pair) -> u64 { p.a + p.b }"
+            let init = real_check(src, cutoff_request())?
+            assert init.is_clean()
+            let found: Option<blood_core.DefId> = .None
+            for lo in 1u64..16u64 {
+                let cand = blood_core.DefId { hi: IMAGE_WRITER, lo }
+                if init.binding(cand) is .Some(dn) && dn.label == "main" { found = .Some(cand); break }
+            }
+            init.close()
+            let .Some(main_id) = found else { fail QueryFault.Invalid }
+            let root = member_product(main_id, .Link)
+            let req = image_request(main_id, .Link)
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "aarch64-apple-darwin", dev_image, portable_stamp: true }))
+            let pin = blood.store_v2.recover_tip("/store")?
+            let cs = QuerySession.check(move pin, req)?
+            defer cs.close()
+            assert cs.is_clean()
+            let link = cs.selected_link(root)?
+            let phys: Vec<blood.Hash> = [row.stamp for row in link.units]
+            let port: Vec<blood.Hash> = [node.summary.unit_digest for node in link.graph]
+            sort_hashes(mut phys)
+            sort_hashes(mut port)
+            (main_id, phys, port)
+        }
+    }
+}
+
+test "portable_stamp yields identical unit digests across two stores with diverged DefIds" {
+    for dev_image in [true, false] {
+        let (id_a, phys_a, port_a) = portable_store_digests(0u64, dev_image)?
+        let (id_b, phys_b, port_b) = portable_store_digests(2u64, dev_image)?
+        assert id_a != id_b
+        assert port_a.len() >= 2u64
+        if !dev_image { assert phys_a != phys_b }
+        assert port_a == port_b
+    }
+}
+
 /// One close of `inputs` over `cs`'s settled wave, pass by pass as `close_link` runs it: serially
 /// through `conduct_close_full`, or from `predecode_close_units`. Returns the bundle, the reads the
 /// recorder recorded and the reads pre-decoded bodies stood in for.

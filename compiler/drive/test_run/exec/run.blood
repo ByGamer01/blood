@@ -525,15 +525,10 @@ fn k2_prepare_choice_cohort(
     t.rerun_scope = env.hit.rerun_scope.clone()
     k2_retire_orphan_witnesses(mut h, env.hit.id, !(t.abi.kind is .SeedRing { .. }), env.listing)
     let bypass = k2_verdict_bypass(h, env.hit.id, is_seeded, replay_witness is .Some)
-    let portable_dn: Option<blood_core.DefName> = if h.portable_keys is .Some(_) { cs.binding(env.hit.id) } else { .None }
-    let portable_t: Option<blood.runner.SelectedTest> = if h.portable_keys is .Some(_) {
-        fill_portable_choice_keys(mut disk, mut h, mut native_memo, env.hit.id, portable_dn.clone(), t, env.path, bypass, mut c)
-        .Some(t.clone())
-    } else { .None }
-    let .Some(remembered) = k2_prepare_probe(mut disk, mut h, mut native_memo, env.hit.id, t, env.path, env.listing, mut c, bypass) else {
-        if portable_t is .Some(pt) { settle_portable_choice_keys(h, portable_dn, pt, bypass, mut c) }
-        return true
+    if h.portable_keys is .Some(_) {
+        fill_portable_choice_keys(mut disk, mut h, mut native_memo, cs.binding(env.hit.id), t, env.path, bypass, mut c)
     }
+    let remembered = k2_prepare_probe(mut disk, mut h, mut native_memo, env.hit.id, t, env.path, env.listing, mut c, bypass) ?? return true
     let cacheable = k2_choice_cacheable(c)
     if env.row.counted_group != 0u32 { return false }
     let (cut, step) = k2_resolve_direct_step(disk, h, remembered.cut, mut t)?
@@ -651,7 +646,6 @@ fn k2_prepare_choice_cohort(
     let revoke_skip_all = bypass is .SkipAll && cacheable && k2_should_revoke_skip_all(h, c, obs, replay_key is .Some)
     c.implicit_replay = replay_key is .Some
     c.observation = .Some(move obs)
-    if portable_t is .Some(pt) { settle_portable_choice_keys(h, portable_dn, pt, bypass, mut c) }
     if revoke_skip_all {
         h.extra_revoke_choices.push(("${env.hit.id.hi}:${env.hit.id.lo}", env.hit.name.clone()))
     }
@@ -703,15 +697,10 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     t.rerun_scope = hit.rerun_scope.clone()
     k2_retire_orphan_witnesses(mut h, hit.id, !(t.abi.kind is .SeedRing { .. }), listing)
     let bypass = k2_verdict_bypass(h, hit.id, is_seeded, replay_witness is .Some)
-    let portable_dn: Option<blood_core.DefName> = if h.portable_keys is .Some(_) { cs.binding(hit.id) } else { .None }
-    let portable_t: Option<blood.runner.SelectedTest> = if h.portable_keys is .Some(_) {
-        fill_portable_choice_keys(mut disk, mut h, mut native_memo, hit.id, portable_dn.clone(), t, path, bypass, mut c)
-        .Some(t.clone())
-    } else { .None }
-    let .Some(remembered) = k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, path, listing, mut c, bypass) else {
-        if portable_t is .Some(pt) { settle_portable_choice_keys(h, portable_dn, pt, bypass, mut c) }
-        return
+    if h.portable_keys is .Some(_) {
+        fill_portable_choice_keys(mut disk, mut h, mut native_memo, cs.binding(hit.id), t, path, bypass, mut c)
     }
+    let remembered = k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, path, listing, mut c, bypass) ?? return
     let cacheable = k2_choice_cacheable(c)
     let (cut, step) = k2_resolve_direct_step(disk, h, remembered.cut, mut t)?
     let scratch_c: Option<str> = .None
@@ -804,7 +793,6 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     let revoke_skip_all = bypass is .SkipAll && cacheable && k2_should_revoke_skip_all(h, c, obs, replay_key is .Some)
     c.implicit_replay = replay_key is .Some
     c.observation = .Some(move obs)
-    if portable_t is .Some(pt) { settle_portable_choice_keys(h, portable_dn, pt, bypass, mut c) }
     if revoke_skip_all {
         h.extra_revoke_choices.push(("${hit.id.hi}:${hit.id.lo}", hit.name.clone()))
     }
@@ -948,7 +936,7 @@ fn k2_run_cohort_session(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
             }
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
             let prev_queued = queued.len()
-            let session_lifetime: K2SessionLifetime = if is_last_group && !r.listing && h.portable_keys is .None && session_state is .Active && !has_x64_queued && !k2_cache_has_x64_image(cohorts) {
+            let session_lifetime: K2SessionLifetime = if is_last_group && !r.listing && session_state is .Active && !has_x64_queued && !k2_cache_has_x64_image(cohorts) {
                 .ReleaseBeforeEmit
             } else {
                 .Keep
@@ -2535,7 +2523,7 @@ priv fn k2_probe_wide_manifest(
         let probe_choice = r.choices[i].clone()
         // `k2_wide_seeded_blocked` and the initial `!h.frozen` guarantee no witness replay or
         // forced-fresh bypass applies, so this probe reads cached verdicts normally.
-        if h.portable_keys is .None && k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, info.path, false, mut probe_choice, .None, .Some(proof_mode)) is .None {
+        if k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, info.path, false, mut probe_choice, .None, .Some(proof_mode)) is .None {
             hits.push((i, move probe_choice))
             if !(t.abi.kind is .SeedRing { .. }) { retire_ids.push(hit.id) }
         } else {

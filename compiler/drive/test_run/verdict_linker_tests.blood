@@ -630,21 +630,19 @@ test "verdict context: default ELF linker on LinkLld.Absent, fail-closed gates, 
     }
 }
 
-test "portable keys fail closed on replay, bypass, quoted defs, unknown pkg, VM emitter, cutover, and whole-run replay" {
+test "portable keys fail closed on replay, bypass, quoted defs, guard, sanitizer, unknown pkg, and list cache" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let dir = "/tmp/blood-portable-key-req-test"
         let req_pk = TestRequest { portable_keys: true }
         let req_list_pk = TestRequest { list: true, portable_keys: true }
-        assert !k2_run_request(kv_inv(dir, req_pk, false), req_pk)
+        assert (try k2_test_request(kv_inv(dir, req_pk, false))) is .Err(HostRefusal { text }) && text == "--portable-keys requires --list"
+        assert !k2_run_request(kv_inv(dir, req_list_pk, false), req_list_pk)
         assert !k2_list_request(kv_inv(dir, req_list_pk, false), req_list_pk)
 
         let h = kp_host()?
-        let ctx = PortableKeyCtx {
-            old_pure_ctx: kv_hash("old-pure"),
-            old_native_ctx: .Some(kv_hash("old-nat")),
+        let ctx = PortableKeyContext {
             portable_pure_ctx: kv_hash("port-pure"),
             portable_native_ctx: .Some(kv_hash("port-nat")),
-            emitter_native_ctx: .Some(kv_hash("emit-nat")),
         }
         h.portable_keys = .Some(ctx.clone())
         let mem = blood.drive_core.mem_files()
@@ -655,8 +653,8 @@ test "portable keys fail closed on replay, bypass, quoted defs, unknown pkg, VM 
 
         // Unknown package ownership (h.program == None) fails closed.
         let c_unk = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
-        fill_portable_choice_keys(mut mem, mut h, mut nm, id, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_unk)
-        assert !c_unk.eligible && c_unk.allow_ffi && c_unk.key_reason == "unknown_package" && c_unk.portable_key == "" && c_unk.emitter_key == ""
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_unk)
+        assert !c_unk.eligible && c_unk.allow_ffi && c_unk.key_reason == "unknown_package" && c_unk.portable_key == ""
 
         // Known non-FFI package owning "src".
         let pkg = blood.PkgMeta { id: blood.PackageId.of_root("src"), trust: .User, allow_ffi: false, root: "src", entry: "", name: "app" }
@@ -664,58 +662,61 @@ test "portable keys fail closed on replay, bypass, quoted defs, unknown pkg, VM 
 
         // Path outside every package root also fails closed.
         let c_out = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
-        fill_portable_choice_keys(mut mem, mut h, mut nm, id, .Some(dn.clone()), sel_vm, "other/t_tests.blood", .None, mut c_out)
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_vm, "other/t_tests.blood", .None, mut c_out)
         assert !c_out.eligible && c_out.allow_ffi && c_out.key_reason == "unknown_package"
 
-        // Pure VM test publishes portable_key and omits emitter_key.
+        // Auto-routed pure VM test may cut over to native, so it binds portable_native_ctx
+        // (and fails closed when portable_native_ctx is absent); --engine vm stays on pure ctx.
+        h.policy.engine = .Auto
+        let c_auto = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_auto)
+        assert c_auto.eligible && c_auto.key_reason == "ok" && c_auto.portable_key != ""
+        h.portable_keys = .Some(PortableKeyContext { portable_pure_ctx: ctx.portable_pure_ctx, portable_native_ctx: .None })
+        let c_auto_nonat = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_auto_nonat)
+        assert !c_auto_nonat.eligible && c_auto_nonat.key_reason == "no_native_ctx" && c_auto_nonat.portable_key == ""
+
+        h.policy.engine = .Vm
         let c_vm = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
-        fill_portable_choice_keys(mut mem, mut h, mut nm, id, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_vm)
-        assert c_vm.eligible && c_vm.key_reason == "ok" && c_vm.portable_key != "" && c_vm.emitter_key == ""
-        let vm_key = c_vm.portable_key.clone()
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_vm)
+        assert c_vm.eligible && c_vm.key_reason == "ok" && c_vm.portable_key != "" && c_vm.portable_key != c_auto.portable_key
+        h.portable_keys = .Some(ctx.clone())
+        h.policy.engine = .Auto
 
-        // Staying on VM keeps the pure-VM key and empty emitter_key.
-        c_vm.observation = .Some(blood.runner.TestObservation { engine: .Vm, stop: .Complete, ran: 1 })
-        settle_portable_choice_keys(h, .Some(dn.clone()), sel_vm, .None, mut c_vm)
-        assert c_vm.eligible && c_vm.portable_key == vm_key && c_vm.emitter_key == ""
-
-        // VM-to-native cutover with a native context re-keys onto native + publishes emitter_key.
-        let c_cut = c_vm.clone()
-        c_cut.observation = .Some(blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1, cutover: .Some("step-budget") })
-        settle_portable_choice_keys(h, .Some(dn.clone()), sel_vm, .None, mut c_cut)
-        assert c_cut.eligible && c_cut.portable_key != "" && c_cut.portable_key != vm_key && c_cut.emitter_key != ""
-
-        // VM-to-native cutover without a native context fails closed.
-        let h_nonat = kp_host()?
-        h_nonat.portable_keys = .Some(PortableKeyCtx { portable_native_ctx: .None, emitter_native_ctx: .None, ..ctx })
-        let c_cut_none = c_vm.clone()
-        c_cut_none.observation = .Some(blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1, cutover: .Some("step-budget") })
-        settle_portable_choice_keys(h_nonat, .Some(dn.clone()), sel_vm, .None, mut c_cut_none)
-        assert !c_cut_none.eligible && c_cut_none.key_reason == "no_native_ctx" && c_cut_none.portable_key == "" && c_cut_none.emitter_key == ""
+        // Guarded and sanitized tests report "guard" / "sanitizer" (not masked by "engine").
+        let sel_guard = blood.runner.SelectedTest { engine: .Guarded, guard: .On, ..sel_vm.clone() }
+        let c_guard = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_guard, "src/t_tests.blood", .None, mut c_guard)
+        assert !c_guard.eligible && c_guard.key_reason == "guard" && c_guard.portable_key == ""
+        let sel_san = blood.runner.SelectedTest { engine: .Native, sanitizer: .Address, ..sel_vm.clone() }
+        let c_san = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_san, "src/t_tests.blood", .None, mut c_san)
+        assert !c_san.eligible && c_san.key_reason == "sanitizer" && c_san.portable_key == ""
 
         // Quoted definition lineage cone is ineligible.
         let sel_q = blood.runner.SelectedTest { abi: blood.query.TestCasePlan { has_quoted_def: true, ..sel_vm.abi.clone() }, ..sel_vm.clone() }
         let c_q = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
-        fill_portable_choice_keys(mut mem, mut h, mut nm, id, .Some(dn.clone()), sel_q, "src/t_tests.blood", .None, mut c_q)
-        assert !c_q.eligible && c_q.key_reason == "quoted_def_id" && c_q.portable_key == "" && c_q.emitter_key == ""
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_q, "src/t_tests.blood", .None, mut c_q)
+        assert !c_q.eligible && c_q.key_reason == "quoted_def_id" && c_q.portable_key == ""
 
         // Non-default case sources and witness bypasses fail closed with replay_input.
         for bp in [VerdictBypass.SkipAll, VerdictBypass.SkipRead] {
             let c_bp = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
-            fill_portable_choice_keys(mut mem, mut h, mut nm, id, .Some(dn.clone()), sel_vm, "src/t_tests.blood", bp, mut c_bp)
+            fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_vm, "src/t_tests.blood", bp, mut c_bp)
             assert !c_bp.eligible && c_bp.key_reason == "replay_input" && c_bp.portable_key == ""
         }
         h.policy.source = .Replay(std.tape.Replay { suite: "app.t", seed: 7, draws: [1, 2] })
         let c_rep = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
-        fill_portable_choice_keys(mut mem, mut h, mut nm, id, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_rep)
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn.clone()), sel_vm, "src/t_tests.blood", .None, mut c_rep)
         assert !c_rep.eligible && c_rep.key_reason == "replay_input" && c_rep.portable_key == ""
         h.policy.source = .Seeds(blood.runner.SimSpan { start: 0, count: 4 })
         let c_seed = K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }
-        fill_portable_choice_keys(mut mem, mut h, mut nm, id, .Some(dn), sel_vm, "src/t_tests.blood", .None, mut c_seed)
+        fill_portable_choice_keys(mut mem, mut h, mut nm, .Some(dn), sel_vm, "src/t_tests.blood", .None, mut c_seed)
         assert !c_seed.eligible && c_seed.key_reason == "replay_input" && c_seed.portable_key == ""
 
-        // Plain --list --json omits all portable-key fields; --portable-keys emits booleans too.
+        // Plain --list --json omits all 5 portable-key fields; --portable-keys emits booleans too.
         let plain_json = k2_render(k2_reduce(K2Receipt { listing: true, choices: [K2Choice { name: "app.t", id: "11:1", depth: 0, reason: .Direct }] }), .Json).text
-        for field in ["\"def_name\"", "\"old_key\"", "\"portable_key\"", "\"emitter_key\"", "\"eligible\"", "\"old_eligible\"", "\"allow_ffi\"", "\"key_reason\""] {
+        for field in ["\"def_name\"", "\"portable_key\"", "\"eligible\"", "\"allow_ffi\"", "\"key_reason\""] {
             assert !plain_json.contains(field)
         }
         let pk_json = k2_render(k2_reduce(K2Receipt { listing: true, portable_keys: true, choices: [c_vm, c_seed] }), .Json).text
@@ -724,90 +725,38 @@ test "portable keys fail closed on replay, bypass, quoted defs, unknown pkg, VM 
     }
 }
 
-test "portable projection disables local verdict cache lookup and store for quoted-def cones" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
-        let base = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("blood-pk-quoted-local")?)
-        defer { let _ = try std.sys.Fs.remove_tree(base) }
-        let dir_pre = "$base/pre"
-        let dir_fresh = "$base/fresh"
-        let ctx_nat = kv_hash("local-nat")
-        let ctx_pure = kv_hash("local-pure")
-        let pk_ctx = PortableKeyCtx {
-            old_pure_ctx: ctx_pure,
-            old_native_ctx: .Some(ctx_nat),
-            portable_pure_ctx: kv_hash("port-pure"),
-            portable_native_ctx: .Some(kv_hash("port-nat")),
-            emitter_native_ctx: .Some(kv_hash("emit-nat")),
-        }
-        let mem = blood.drive_core.mem_files()
-        let id = blood_core.DefId { hi: 42, lo: 7 }
-        let target = "x86_64-unknown-linux-gnu"
+priv fn encode_portable_elf_linker(ld: Option<ObservedElfLinker>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    pack_portable_elf_linker(mut out, ld)
+    out
+}
 
-        for eng in [blood.runner.TestEngine.Vm, blood.runner.TestEngine.Native] {
-            let sel_plain = kv_selected(id, "app.q", target, .Pure, eng)
-            // Same test DefId and identical normalized cone digest as a changed quoted lineage.
-            let sel_q = blood.runner.SelectedTest {
-                abi: blood.query.TestCasePlan { has_quoted_def: true, ..sel_plain.abi.clone() },
-                ..sel_plain.clone()
-            }
+test "portable ELF linker framing, release clang-rt gate, and portable_library are path-free" {
+    let d = kv_hash("lld-bytes")
+    let b_none = encode_portable_elf_linker(.None)
+    let b_def = encode_portable_elf_linker(.Some(ObservedElfLinker { choice: .Default, program: "/usr/bin/ld", resolved: "/usr/bin/lld", digest: d }))
+    let b_lld = encode_portable_elf_linker(.Some(ObservedElfLinker { choice: .Lld, program: "/usr/bin/ld.lld", resolved: "/usr/bin/lld", digest: d }))
+    let b_ver = encode_portable_elf_linker(.Some(ObservedElfLinker { choice: .Versioned { ver: 18u64 }, program: "/usr/bin/ld.lld-18", resolved: "/usr/bin/lld", digest: d }))
+    let b_at_a = encode_portable_elf_linker(.Some(ObservedElfLinker { choice: .At { path: "/opt/a/ld.lld" }, program: "/opt/a/ld.lld", resolved: "/opt/a/lld", digest: d }))
+    let b_at_b = encode_portable_elf_linker(.Some(ObservedElfLinker { choice: .At { path: "/opt/b/ld.lld" }, program: "/opt/b/ld.lld", resolved: "/opt/b/lld", digest: d }))
+    let b_at_ld = encode_portable_elf_linker(.Some(ObservedElfLinker { choice: .At { path: "/opt/a/ld" }, program: "/opt/a/ld", resolved: "/opt/a/lld", digest: d }))
+    assert b_none != b_def && b_def != b_lld && b_lld != b_at_a && b_at_a != b_ver && b_def != b_ver && b_lld != b_ver
+    assert b_at_a == b_at_b
+    assert b_at_a != b_at_ld
 
-            // 1. Seed a passing local verdict without portable projection (physical cone).
-            let h_seed = kp_host()?
-            h_seed.verdicts = k2_verdicts_open(dir_pre.clone(), "", .ReadWrite, ctx_nat, ctx_pure)
-            let nm_seed = Map.new<(str, str), blood.emit.NativeLinkSpec>()
-            let p_seed = k2_verdict_probe(mut mem, mut h_seed, mut nm_seed, id, sel_q, "src/q_tests.blood")
-            assert p_seed.key is .Some(_) && p_seed.hit is .None
-            let c_seed = K2Choice {
-                name: "app.q", id: "42:7", depth: 0, reason: .Direct,
-                tier: .Some(.Pure), engine: .Some(eng), cases: 1, recallable: true,
-                observation: .Some(blood.runner.TestObservation { engine: eng, stop: .Complete, ran: 1 }),
-            }
-            verdict_finish_choice(mut h_seed, p_seed, mut c_seed)
-            let p_seed_hit = k2_verdict_probe(mut mem, mut h_seed, mut nm_seed, id, sel_q, "src/q_tests.blood")
-            assert p_seed_hit.hit is .Some(_)
+    let lin = blood.drive_core.LINUX_X64
+    let mac = blood.drive_core.MACOS_ARM64
+    assert portable_elf_needs_clang_rt(lin, .Release, ["-O3", "-fprofile-generate"], false, .None)
+    assert portable_elf_needs_clang_rt(lin, .Release, ["-fprofile-generate=/tmp/pgo"], false, .None)
+    assert !portable_elf_needs_clang_rt(lin, .Test, ["-fprofile-generate"], false, .None)
+    assert !portable_elf_needs_clang_rt(lin, .Release, ["-O3", "-flto=thin"], false, .None)
+    assert portable_elf_needs_clang_rt(lin, .Release, ["-O3"], false, .Address)
+    assert !portable_elf_needs_clang_rt(mac, .Release, ["-fprofile-generate"], false, .None)
+    assert blood.drive_core.link_flags_target(lin, .Test, .Elf).is_empty()
+    assert blood.drive_core.link_flags_target(lin, .Release, .Elf) != blood.drive_core.link_flags_target(lin, .Release, .ElfIcf)
 
-            // 2. Under portable projection, the same test ID + normalized cone MUST NOT hit the
-            //    pre-existing pass, and must not be marked recallable.
-            let h_port = kp_host()?
-            h_port.portable_keys = .Some(pk_ctx.clone())
-            h_port.verdicts = k2_verdicts_open(dir_pre.clone(), "", .ReadWrite, ctx_nat, ctx_pure)
-            let nm_port = Map.new<(str, str), blood.emit.NativeLinkSpec>()
-            let c_prep = K2Choice { name: "app.q", id: "42:7", depth: 0, reason: .Direct }
-            let prep = k2_prepare_probe(mut mem, mut h_port, mut nm_port, id, sel_q, "src/q_tests.blood", false, mut c_prep)
-            assert prep is .Some(pr) && pr.key is .None && pr.native_key is .None && pr.hit is .None
-            assert !c_prep.cached && !c_prep.recallable && c_prep.observation is .None
-
-            // 3. Under portable projection, settling a passing quoted-def test MUST NOT write a
-            //    local verdict entry into a fresh store (even when probed again without portable_keys).
-            let h_fresh = kp_host()?
-            h_fresh.portable_keys = .Some(pk_ctx.clone())
-            h_fresh.verdicts = k2_verdicts_open(dir_fresh.clone(), "", .ReadWrite, ctx_nat, ctx_pure)
-            let nm_fresh = Map.new<(str, str), blood.emit.NativeLinkSpec>()
-            let p_fresh = k2_verdict_probe(mut mem, mut h_fresh, mut nm_fresh, id, sel_q, "src/q_tests.blood")
-            assert p_fresh.key is .None && p_fresh.hit is .None
-            let c_fresh = K2Choice {
-                name: "app.q", id: "42:7", depth: 0, reason: .Direct,
-                tier: .Some(.Pure), engine: .Some(eng), cases: 1, recallable: false,
-                observation: .Some(blood.runner.TestObservation { engine: eng, stop: .Complete, ran: 1 }),
-            }
-            verdict_finish_choice(mut h_fresh, p_fresh, mut c_fresh)
-            let h_check = kp_host()?
-            h_check.verdicts = k2_verdicts_open(dir_fresh.clone(), "", .ReadOnly, ctx_nat, ctx_pure)
-            let nm_check = Map.new<(str, str), blood.emit.NativeLinkSpec>()
-            let p_after = k2_verdict_probe(mut mem, mut h_check, mut nm_check, id, sel_q, "src/q_tests.blood")
-            assert p_after.hit is .None
-
-            // 4. Non-quoted cones under portable projection remain locally cacheable.
-            let p_ok = k2_verdict_probe(mut mem, mut h_fresh, mut nm_fresh, id, sel_plain, "src/q_tests.blood")
-            assert p_ok.key is .Some(_) && p_ok.hit is .None
-            let c_ok = K2Choice {
-                name: "app.q", id: "42:7", depth: 0, reason: .Direct,
-                tier: .Some(.Pure), engine: .Some(eng), cases: 1, recallable: true,
-                observation: .Some(blood.runner.TestObservation { engine: eng, stop: .Complete, ran: 1 }),
-            }
-            verdict_finish_choice(mut h_fresh, p_ok, mut c_ok)
-            let p_ok_hit = k2_verdict_probe(mut mem, mut h_fresh, mut nm_fresh, id, sel_plain, "src/q_tests.blood")
-            assert p_ok_hit.hit is .Some(_)
-        }
-    }
+    let lib_a = QueryStd { dir: "/host-a/std", image: kv_hash("img"), rows: 3u64 }
+    let lib_b = QueryStd { dir: "/host-b/std", image: kv_hash("img"), rows: 3u64 }
+    assert portable_library(lib_a) == portable_library(lib_b)
+    assert k2_run_library(lib_a) != k2_run_library(lib_b)
 }

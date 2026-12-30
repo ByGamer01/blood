@@ -258,10 +258,6 @@ priv fn stage_query_owner(sym: compiler.SymbolName) -> bool {
     }
 }
 
-/// The `query` closure's roots: the named K2 host roots and every unit `stage_query_owner` keeps.
-/// Walking from them reaches the std, `blood_core` and runtime code K2 calls,
-/// so an edit to any of it moves the `query` digest, while an edit no K2 unit reaches (a CLI verb
-/// outside K2, apps) leaves it alone.
 /// Canonical `SymbolHash` sort key for one `FinalUnit` (`UnitId.Symbol`, falling back to
 /// [[compiler.symbol_hash]] for synthetic `UnitId.Content` fixtures, or `unit.hash` when unnamed)
 /// so stage-closure BFS visit order is independent of `prog.units` order and store-local lineages.
@@ -286,6 +282,19 @@ priv fn stage_sort_unit_pairs(mut pairs: Vec<(blood.Hash, u64)>) {
     })
 }
 
+/// Sort matched root unit indices by canonical `SymbolHash` when more than one is present, so
+/// stage-closure BFS order never depends on `prog.units` order (without sorting non-root generics).
+priv fn stage_sort_roots(prog: blood.query.ClosedBundle, roots: Vec<u64>) -> Vec<u64> {
+    if roots.len() <= 1u64 { return roots.clone() }
+    let pairs: Vec<(blood.Hash, u64)> = [(stage_unit_sort_key(prog.units[i]), i) for i in roots]
+    stage_sort_unit_pairs(mut pairs)
+    [p.1 for p in pairs]
+}
+
+/// The `query` closure's roots: the named K2 host roots and every unit `stage_query_owner` keeps.
+/// Walking from them reaches the std, `blood_core` and runtime code K2 calls,
+/// so an edit to any of it moves the `query` digest, while an edit no K2 unit reaches (a CLI verb
+/// outside K2, apps) leaves it alone.
 pub fn stage_query_roots(prog: blood.query.ClosedBundle, named: Vec<u64>) -> Vec<u64> {
     let owned: Vec<(blood.Hash, u64)> = []
     for i in 0..prog.units.len() {
@@ -304,32 +313,6 @@ pub fn stage_query_roots(prog: blood.query.ClosedBundle, named: Vec<u64>) -> Vec
 /// Whether a unit belongs to the emitter or a direct dev backend (`blood.emit`, `blood.dev`,
 /// `blood.dev_arm64`, `blood.dev_x64`). Lifted closures are reached through their parent unit's
 /// refs during `stage_walk`.
-/// Native batch dispatch, seed-range, rerun-reconciliation, and outcome-interpretation helpers in
-/// `compiler/drive/test_run/exec/batch.blood`. They depend only on `blood.runner`, `blood.query`
-/// (`TestTier`), and `std`, so seeding them into `Emit` invalidates native `emitter_key` digests
-/// when native batch dispatch or verdict interpretation changes without pulling the rest of
-/// `blood.drive` into the emitter closure.
-priv fn is_native_batch_observer_label(label: str) -> bool {
-    label == "k2_observe_batch_row" ||
-        label == "k2_seed_batch_limit" ||
-        label == "seed_ring_span_eligible" ||
-        label == "k2_seed_ring_args" ||
-        label == "apply_seed_ring_cmd_args" ||
-        label == "k2_seed_ring_non_timeout_detail" ||
-        label == "run_leased_window" ||
-        label == "k2_seed_ring_reconcile_rerun" ||
-        label == "observe_seed_ring_pass" ||
-        label == "try_observe_seed_ring_pass" ||
-        label == "seed_ring_skip_rerun"
-}
-
-priv fn is_native_batch_observer_name(name: str) -> bool {
-    if !name.starts_with("blood.drive.") { return false }
-    let tail = name[12..name.len()]
-    let label = if blood.ingest.vis_is_private(tail) { blood.ingest.vis_label(tail) } else { tail }
-    is_native_batch_observer_label(label)
-}
-
 priv fn stage_emit_owner(sym: compiler.SymbolName) -> bool {
     match sym {
         .Public { qualified, .. } => {
@@ -337,16 +320,14 @@ priv fn stage_emit_owner(sym: compiler.SymbolName) -> bool {
             name.starts_with("blood.emit.") ||
                 name.starts_with("blood.dev.") ||
                 name.starts_with("blood.dev_arm64.") ||
-                name.starts_with("blood.dev_x64.") ||
-                is_native_batch_observer_name(name)
+                name.starts_with("blood.dev_x64.")
         }
-        .Private { file, name, .. } => {
+        .Private { file, .. } => {
             file.starts_with("compiler/emit/") ||
                 file.starts_with("compiler/dev/") ||
                 file.starts_with("compiler/dev_arm64/") ||
                 file.starts_with("compiler/dev_x64/") ||
-                file == "compiler/drive_core/identity/stage_record.blood" ||
-                (file == "compiler/drive/test_run/exec/batch.blood" && is_native_batch_observer_label(name))
+                file == "compiler/drive_core/identity/stage_record.blood"
         }
         .Lifted | .Entry => false
     }
@@ -372,24 +353,14 @@ priv fn stage_emit_roots(prog: blood.query.ClosedBundle, named: Vec<u64>) -> Vec
     out
 }
 
-/// Each public unit of `prog` by the function it is, with multiple instances of a generic root
-/// sorted by canonical `SymbolHash` so BFS root order never depends on `prog.units` order.
-/// A generic root (`blood.query.*<R: Reads>`) is closed only as instances (`close_symbol` names
+/// Each public unit of `prog` by the function it is, in unit order. A generic root
+/// (`blood.query.*<R: Reads>`) is closed only as instances (`close_symbol` names
 /// `<pkg>:<name>#<hash>`, and `inst` carries any instantiation args); every instance is filed
 /// under `<name>` (`stage_root_name`), so indexing plain names alone would leave it unbound.
 pub fn stage_public_index(prog: blood.query.ClosedBundle) -> Map<str, Vec<u64>> {
-    let raw: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
-    for i in 0..prog.units.len() { stage_index_unit(mut raw, prog.units[i].unit.symbol, i) }
-    let keys = raw.keys()
-    for k in keys {
-        let .Some(list) = raw.lookup(k) else { continue }
-        if list.len() <= 1u64 { continue }
-        let pairs: Vec<(blood.Hash, u64)> = [(stage_unit_sort_key(prog.units[i]), i) for i in list]
-        stage_sort_unit_pairs(mut pairs)
-        let sorted: Vec<u64> = [p.1 for p in pairs]
-        raw.insert(k.clone(), move sorted)
-    }
-    raw
+    let out: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    for i in 0..prog.units.len() { stage_index_unit(mut out, prog.units[i].unit.symbol, i) }
+    out
 }
 
 /// Files unit `i` under the function it is when `symbol` is public, instance or not.
@@ -480,17 +451,18 @@ priv fn stage_put_const_in(
             .None => out.push(0u8)
         }
     }
-    bind.Pack.pack(c.slice.ty, mut out)
-    bind.Pack.pack(c.slice.types, mut out)
-    bind.put_le(mut out, c.slice.defs.len(), 8)
-    for lh in c.slice.defs {
+    let blood.link.UnitConstSlice { id: _, ty, types, defs, static_text, baked_bufs, static_scalar, backing } = c.slice
+    bind.Pack.pack(ty, mut out)
+    bind.Pack.pack(types, mut out)
+    bind.put_le(mut out, defs.len(), 8)
+    for lh in defs {
         let ord = stage_intern_nominal_in(mut nom_ordinals, mut nom_roots, lh)
         bind.put_le(mut out, ord, 8)
     }
-    bind.Pack.pack(c.slice.static_text, mut out)
-    bind.Pack.pack(c.slice.baked_bufs, mut out)
-    bind.Pack.pack(c.slice.static_scalar, mut out)
-    bind.Pack.pack(c.slice.backing, mut out)
+    bind.Pack.pack(static_text, mut out)
+    bind.Pack.pack(baked_bufs, mut out)
+    bind.Pack.pack(static_scalar, mut out)
+    bind.Pack.pack(backing, mut out)
     bind.Pack.pack(c.baked.ty, mut out)
     bind.Pack.pack(c.baked.refs, mut out)
     bind.Pack.pack(c.baked.nodes, mut out)

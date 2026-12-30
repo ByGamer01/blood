@@ -43,7 +43,7 @@ priv fn stage_nominals_index(all: Map<blood.link.LayoutId, blood.link.NominalLay
         let g_edges: Vec<blood.link.LayoutId> = []
         let d_edges: Vec<blood.link.LayoutId> = []
         match nom {
-            blood.link.NominalLayout.Struct { fields, field_ranges, types, defs: ds, repr, align, linear, interior_mut, copy, .. } => {
+            blood.link.NominalLayout.Struct { id: _, fields, field_ranges, types, defs: ds, repr, align, linear, interior_mut, copy } => {
                 bytes.push(0u8)
                 bind.Pack.pack(fields, mut bytes.items)
                 bind.Pack.pack(field_ranges, mut bytes.items)
@@ -55,7 +55,7 @@ priv fn stage_nominals_index(all: Map<blood.link.LayoutId, blood.link.NominalLay
                 bind.Pack.pack(copy, mut bytes.items)
                 for d in ds { d_edges.push(d) }
             }
-            blood.link.NominalLayout.Enum { variants, group: gs, types, defs: ds, repr, align, linear, copy, .. } => {
+            blood.link.NominalLayout.Enum { id: _, variants, group: gs, types, defs: ds, repr, align, linear, copy } => {
                 bytes.push(1u8)
                 bind.Pack.pack(variants, mut bytes.items)
                 bind.Pack.pack(types, mut bytes.items)
@@ -172,28 +172,52 @@ priv fn lint_batch_key(sym: compiler.SymbolName, code: blood.Hash) -> Option<str
 /// rule body, constant or layout edited in place moves the digest.
 priv fn lint_batch_digest(prog: blood.query.ClosedBundle, graph: StageGraph, noms: StageNominals) -> (blood.Hash, u64) {
     let keys: Vec<str> = []
+    let sym_hashes: Vec<blood.Hash> = []
     let roots: Vec<Vec<blood.link.LayoutId>> = []
     for i in 0..prog.units.len() {
         if prog.units[i].unit.symbol is .Some(sym) && lint_batch_name(sym) is .Some(_) {
             let (code, unit_noms) = stage_unit_digest(prog, graph, i, blood.STAGE_LINT_BATCH_DOMAIN)
-            if lint_batch_key(sym, code) is .Some(key) { keys.push(key); roots.push(unit_noms) }
+            if lint_batch_key(sym, code) is .Some(key) {
+                let sh = compiler.symbol_hash(sym)
+                keys.push(key)
+                sym_hashes.push(blood.Hash { a: sh.a, b: sh.b, c: sh.c, d: sh.d })
+                roots.push(unit_noms)
+            }
         }
     }
     for i in 0..prog.consts.len() {
         let fc = prog.consts[i]
         if fc.baked.symbol is .Some(sym) && lint_batch_name(sym) is .Some(_) {
             let code = stage_const_digest(fc, blood.STAGE_LINT_BATCH_DOMAIN)
-            if lint_batch_key(sym, code) is .Some(key) { keys.push(key); roots.push(fc.slice.defs.clone()) }
+            if lint_batch_key(sym, code) is .Some(key) {
+                let sh = compiler.symbol_hash(sym)
+                keys.push(key)
+                sym_hashes.push(blood.Hash { a: sh.a, b: sh.b, c: sh.c, d: sh.d })
+                roots.push(fc.slice.defs.clone())
+            }
         }
     }
     let order: Vec<u64> = [i for i in 0..keys.len()]
-    order.sort_by(|a: u64, b: u64| -> Ordering { keys[a].cmp(keys[b]) })
+    // cache-key: order-independent: lint batch items are a set keyed by symbol name and canonical symbol hash
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let cmp = keys[a].cmp(keys[b])
+        if !(cmp is .Equal) { return cmp }
+        if blood.hash_before(sym_hashes[a], sym_hashes[b]) { .Less }
+        else if blood.hash_before(sym_hashes[b], sym_hashes[a]) { .Greater }
+        else { .Equal }
+    })
     let out: Vec<u8> = []
     bind.put_le(mut out.items, order.len(), 8)
+    let ord_of = Map.new<blood.link.LayoutId, u64>()
     let nom_roots: Vec<blood.link.LayoutId> = []
     for k in order {
         bind.Pack.pack(keys[k], mut out.items)
-        for lh in roots[k] { nom_roots.push(lh) }
+        // Map each item's local nominal ordinals onto the deduplicated batch-wide closure.
+        bind.Pack.pack(roots[k].len(), mut out.items)
+        for lh in roots[k] {
+            let ord = stage_intern_nominal_in(mut ord_of, mut nom_roots, lh)
+            bind.Pack.pack(ord, mut out.items)
+        }
     }
     stage_pack_nominals_for(noms, nom_roots, mut out)
     (blood.digest(blood.STAGE_LINT_BATCH_DOMAIN, out.view_of()), order.len())
@@ -244,7 +268,14 @@ priv fn compute_program_stage_ids(prog: blood.query.ClosedBundle, cc: CcIdentity
     let roots = match stage_roots(stage_public_index(prog)) {
         .NotACompiler => return .None
         .Missing(name) => fail .BodyGap { item: "stage_ids", reason: "stage root `${name}` is unbound" }
-        .Compiler { sig, check, access, body, emit, query } => StageCompilerRoots { sig, check, access, body, emit, query }
+        .Compiler { sig, check, access, body, emit, query } => StageCompilerRoots {
+            sig: stage_sort_roots(prog, sig),
+            check: stage_sort_roots(prog, check),
+            access: stage_sort_roots(prog, access),
+            body: stage_sort_roots(prog, body),
+            emit: stage_sort_roots(prog, emit),
+            query: stage_sort_roots(prog, query),
+        }
     }
     let graph = stage_graph(prog)
     let noms = stage_nominals_index(prog.nominals)

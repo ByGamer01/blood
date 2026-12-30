@@ -40,7 +40,7 @@ struct UnitBody {
     layouts: Vec<blood.link.CanonInstKey>
     plan: Option<TestCasePlan>
     /// The `CHECKED_UNIT_DOMAIN` digest of the Release `CheckedUnit` bytes `prepare_unit` read
-    /// `memo`, `constants`, `process`, `c_symbols` and `release_verify` from (after checking
+    /// `memo`, `constants`, `process`, `c_symbols`, `release_verify` and `has_quoted_def` from (after checking
     /// `refs.len() == unit.refs.len()`). `unit_project` trusts them only for the same bytes.
     /// Zero on a direct image.
     checked_digest: blood.Hash
@@ -50,6 +50,8 @@ struct UnitBody {
     c_calls: Vec<str> = []
     /// Whether a Release body's `release_verifies` holds.
     release_verify: bool
+    /// Whether a Release body embeds a `BirOp.QuoteDef` instruction.
+    priv has_quoted_def: bool = false
     /// Source-owning definition name when the unit's CFG belongs to a different definition than
     /// the dispatch `key.id` (e.g. a derived impl inheriting a trait's default body).
     priv source_name: Option<blood_core.DefName> = .None
@@ -353,6 +355,7 @@ priv fn prepare_unit(
     let has_state_get = false
     let has_ccall = false
     let has_target_os = false
+    let has_quoted_def = false
     let c_calls: Vec<str> = []
     for block in f.blocks {
         // Interrupt exits and InterruptTake read/write host TLS interrupt state even when deterministic.
@@ -372,6 +375,7 @@ priv fn prepare_unit(
                 if inst.op is .TargetOs | .TargetLinux { has_target_os = true }
             }
             if inst.op is .RtStateGet { has_state_get = true }
+            if inst.op is .QuoteDef { .. } { has_quoted_def = true }
             if inst.op is .CCall { sig, .. } {
                 if blood.link.rt_marker_of(sig) is .Some { process = .Used } else {
                     has_ccall = true
@@ -435,7 +439,7 @@ priv fn prepare_unit(
     let body = UnitBody {
         memo: lu.id, spec: raw.spec, name: name.clone(), process, constants, needs_bits,
         flags: UnitFlags { bits: flags }, layouts: move raw.nominals, plan, checked_digest, c_symbols, c_calls: close_sort_strs_owned(move c_calls), release_verify,
-        source_name,
+        has_quoted_def: !target.dev_image && has_quoted_def, source_name,
     }
     out.reserve(3u64)
     out.push(blood_core.Output { facet: .Abi, answer: .Ready(blood_core.packed(interface)) })
@@ -916,7 +920,7 @@ priv fn unit_project_with<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             id, checked_digest, calls.view_of(), body.constants.view_of(),
             process, target, counted, scope,
         )?
-        (st, st, false, sig)
+        (st, st, body.has_quoted_def, sig)
     } else {
         let (dec, own_cbs) = unit_decoded(checked_bytes.view_of(), calls, body.memo, process, target)?
         for cb in own_cbs {

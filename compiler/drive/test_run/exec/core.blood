@@ -42,11 +42,8 @@ struct K2Choice {
     /// The verdict cache keyed this cone: a pass here may be remembered and replayed.
     recallable: bool = false
     priv def_name: str = ""
-    priv old_key: str = ""
     priv portable_key: str = ""
-    priv emitter_key: str = ""
     priv eligible: bool = false
-    priv old_eligible: bool = false
     priv allow_ffi: bool = false
     priv key_reason: str = ""
 }
@@ -328,7 +325,7 @@ struct K2TestHost {
     frozen: bool = false
     offline: bool = false
     verdicts: K2Verdicts = .Off
-    priv portable_keys: Option<PortableKeyCtx> = .None
+    priv portable_keys: Option<PortableKeyContext> = .None
     /// `(id, name)` pairs of cacheable tests whose batched failures plus `SkipAll`
     /// non-passing outcomes (any `!k2_default_pass` without a `replay_key` on `ReadWrite`/`WriteOnly`,
     /// and `.Failed`/`.Crash`/`.Timeout` on `RevokeOnly`) need revocation, flushed on `RevokeOnly`
@@ -418,10 +415,6 @@ fn k2_native_inputs(mut disk: blood.drive_core.Disk, root: str, target: str, ent
     blood.emit.native_link_from_spec(move l)
 }
 
-/// Match `pkg_home_of` (`compiler/drive_core/manifest.blood:778-791`) over the checkout's own
-/// packages (excluding any prepended `QueryStd.packages` sysroot rows): longest matching
-/// `pkg_src(f.dir, f.manifest.src)` (`p.root`), or `"<none>"` when `path` lies outside every
-/// package's `src` root.
 priv fn pkg_home_index(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> Option<u64> {
     if path.starts_with("/") || path.contains("\\") || blood.drive_core.path_is_drive_prefix(path) { return .None }
     for seg in path.split("/") { if seg == ".." { return .None } }
@@ -447,6 +440,10 @@ priv fn host_pkg_skip(h: K2TestHost, prog: blood.drive_core.PkgProgram) -> u64 {
     } else { 0u64 }
 }
 
+/// Match `pkg_home_of` (`compiler/drive_core/manifest.blood:778-791`) over the checkout's own
+/// packages (excluding any prepended `QueryStd.packages` sysroot rows): longest matching
+/// `pkg_src(f.dir, f.manifest.src)` (`p.root`), or `"<none>"` when `path` lies outside every
+/// package's `src` root.
 fn k2_pkg_home_key(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> str {
     let start = if skip <= pkgs.len() { skip } else { 0u64 }
     match pkg_home_index(pkgs, skip, path) {

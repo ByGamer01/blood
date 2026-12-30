@@ -256,7 +256,7 @@ priv fn closing_slot_cmp(sigs: blood.Sigs, a: u16, b: u16) -> std.Ordering {
     std.Ord.cmp(a, b)
 }
 
-/// Order closing slots canonically by `(sig.hash, def_hash_or_zero, old_slot)` so closing-slot
+/// Order closing slots canonically by `(sig.hash, name, def_hash_or_zero, old_slot)` so closing-slot
 /// numbering and `cfg.header.hash` do not depend on emission order (e.g. deferred update fields).
 priv fn sort_closing_used(sigs: blood.Sigs, mut used: Vec<u16>) fails { blood.Unsupported } {
     if used.len() <= 1 { return }

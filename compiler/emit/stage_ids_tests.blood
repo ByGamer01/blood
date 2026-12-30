@@ -425,34 +425,11 @@ test "stage_ids: the lint digest moves with a lint unit's solved body under the 
     assert d2.eq(d0)
 }
 
-/// The nominal closure `hash_stage_closure` packed before layouts were packed once per program:
-/// breadth-first from `roots`, each reached layout cloned once, in first-reached order.
-priv fn sid_nominals_closure_oracle(roots: Vec<blood.link.LayoutId>, all: Map<blood.link.LayoutId, blood.link.NominalLayout>) -> Vec<blood.link.NominalLayout> {
-    let seen = Set.new<blood.link.LayoutId>()
-    let pending: Vec<blood.link.LayoutId> = []
-    for r in roots { if seen.insert(r) { pending.push(r) } }
-    let out: Vec<blood.link.NominalLayout> = []
-    loop (at: u64 = 0) {
-        if at == pending.len() { break () }
-        if all.lookup(pending[at]) is .Some(nom) {
-            out.push(nom.clone())
-            match nom {
-                blood.link.NominalLayout.Struct { defs } => for d in defs { if seen.insert(d) { pending.push(d) } }
-                blood.link.NominalLayout.Enum { group, defs } => {
-                    for g in group { if seen.insert(g) { pending.push(g) } }
-                    for d in defs { if seen.insert(d) { pending.push(d) } }
-                }
-            }
-        }
-        continue(at + 1)
-    }
-    out
-}
-
-/// Pre-packing every nominal layout once (`stage_nominals_index`) and appending the reached bytes
-/// writes exactly the bytes packing the cloned `Vec<NominalLayout>` closure wrote, through a cycle,
-/// an enum's group, a shared child, a missing layout and a repeated root, after the walk's bytes.
-test "stage_ids: a once-packed nominal closure is byte-identical to packing the cloned closure" {
+/// Pre-packing every nominal layout once (`stage_nominals_index`) and emitting BFS-local ordinals
+/// produces byte-identical output for isomorphic graphs with shifted store-local `LayoutId`s and
+/// reversed map insertion order, through a cycle, an enum's group, a shared child, a missing
+/// layout and a repeated root, after the walk's bytes.
+test "stage_ids: nominal closure is invariant to shifted LayoutIds and map insertion order" {
     let lh: Vec<blood.link.LayoutId> = [blood.link.layout_id_content(sid_test_hash(900u64 + i)) for i in 0u64..7u64]
     let all: Map<blood.link.LayoutId, blood.link.NominalLayout> = Map.new()
     all.insert(lh[0], blood.link.NominalLayout.Struct {
@@ -1124,4 +1101,36 @@ test "stage_ids: closures and lint_batch_digest ignore store-local def/layout ha
     let (la, _) = sid_lint_digest(pa)
     let (lb, _) = sid_lint_digest(pb)
     assert la.eq(lb)
+}
+
+test "stage_ids: lint_batch_digest binds each item's local nominal ordinals to the batch closure" {
+    let hx = sid_test_hash(9101u64)
+    let hy = sid_test_hash(9102u64)
+    let lx = blood.link.layout_id_content(hx)
+    let ly = blood.link.layout_id_content(hy)
+    let ref_0: Vec<blood.UnitRef> = [blood.UnitRef.Slot { slot: blood.SlotPath { slots: [0u16] }, type_args: [], evidence: [] }]
+    let const_digests: Vec<blood.Hash> = []
+    for def_id in [lx, ly] {
+        let p = sid_empty_bundle()
+        p.nominals.insert(lx, sid_enum_layout(lx, "A", "B", [], []))
+        p.nominals.insert(ly, sid_enum_layout(ly, "Z", "A", [], []))
+        p.units.push(sid_lint_unit(9110u64, "blood:blood.lint.A", [.Some(hx), .Some(hy)]))
+        let sym_b = Option<compiler.SymbolName>.Some(compiler.public_symbol("blood:blood.lint.B"))
+        p.consts.push(sid_test_const(9111u64, [.Enum { def: 0u32, variant: "A", fields: [] }], 0u32, ref_0, [def_id], [], sym_b))
+        let (d, _) = sid_lint_digest(p)
+        const_digests.push(d)
+    }
+    assert !const_digests[0].eq(const_digests[1])
+
+    let unit_digests: Vec<blood.Hash> = []
+    for (first, second) in [(hx, hy), (hy, hx)] {
+        let p = sid_empty_bundle()
+        p.nominals.insert(lx, sid_enum_layout(lx, "A", "B", [], []))
+        p.nominals.insert(ly, sid_enum_layout(ly, "Z", "A", [], []))
+        p.units.push(sid_lint_unit(9110u64, "blood:blood.lint.A", [.Some(hx), .Some(hy)]))
+        p.units.push(sid_lint_unit(9112u64, "blood:blood.lint.B", [.Some(first), .Some(second)]))
+        let (d, _) = sid_lint_digest(p)
+        unit_digests.push(d)
+    }
+    assert !unit_digests[0].eq(unit_digests[1])
 }

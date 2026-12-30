@@ -1490,6 +1490,8 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         }
         if flag == "--trace" { return ["test", "--trace", "app.t"] }
         if flag == "--guard" { return ["test", "--guard", "app.t"] }
+        if flag == "--portable-keys" { return ["test", "--list", "--portable-keys", "--json"] }
+        if flag == "--format" { return ["test", "--format=json", "app.t"] }
         if flag == "--last" || flag == "--failed" || flag == "--list" { return ["test", flag.clone()] }
         return ["test", flag.clone(), "app.t"]
     }

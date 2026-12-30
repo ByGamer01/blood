@@ -102,7 +102,7 @@ pub fn TestConeSpec.with_runtime(cone: TestConeSpec, runtime: blood.Hash, plan: 
     bind.Pack.pack(cone.cone_obj_digest, mut buf.items)
     bind.Pack.pack(runtime, mut buf.items)
     bind.Pack.pack(plan, mut buf.items)
-    TestConeSpec { cone_obj_digest: blood.digest("blood.test.cone.rt.v5", buf.view_of()), ..cone }
+    TestConeSpec { cone_obj_digest: blood.digest("blood.test.cone.rt.v6", buf.view_of()), ..cone }
 }
 
 /// Default ring size for seeded tests (`0..TEST_SEED_RING_LEN`).
