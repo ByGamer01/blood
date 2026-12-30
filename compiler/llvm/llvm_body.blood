@@ -67,13 +67,27 @@ pub fn rt_cell_row(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> EmitRow 
 /// Target-aware runtime singleton definitions for `rt.ll`: COFF emits a single strong
 /// `dso_local [thread_local] global` definition per singleton; Wasm emits plain
 /// `${link}thread_local global`; Unix and Mach-O keep the initial-exec word per mode.
+/// On Linux and Android (`target_os_tag == 0`), `RtMode.Library` pre-latches
+/// `std.rt.ROOT_GLIBC_ONCE` to `1` so an embedded `cdylib` or `staticlib` never mutates
+/// the host process's global `mallopt` thresholds, without adding a constructor.
 pub fn rt_singletons_defined_for(mode: RtMode, link: str, target: LlvmTarget) -> str {
     let vis: str = if target_is_coff(target) { "dso_local " } else { link }
     let out: str = ""
     for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
         let row = rt_singleton(s)
         let tl: str = rt_singleton_tls_word(mode, target, row.tls)
-        out.push("${row.sym} = ${vis}${tl}global [${row.bytes} x i8] zeroinitializer, align ${row.align}\n")
+        let init = if s is RtSingleton.Root && mode is RtMode.Library && target_os_tag(target) == 0u8 {
+            let off = std.rt.ROOT_GLIBC_ONCE
+            let tail = row.bytes - off - 4u64
+            if off == 0u64 {
+                "<{ i32, [$tail x i8] }> <{ i32 1, [$tail x i8] zeroinitializer }>"
+            } else {
+                "<{ [$off x i8], i32, [$tail x i8] }> <{ [$off x i8] zeroinitializer, i32 1, [$tail x i8] zeroinitializer }>"
+            }
+        } else {
+            "[${row.bytes} x i8] zeroinitializer"
+        }
+        out.push("${row.sym} = ${vis}${tl}global ${init}, align ${row.align}\n")
     }
     out
 }

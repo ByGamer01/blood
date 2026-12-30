@@ -133,6 +133,17 @@ test "the runtime unit defines the root, TLS and thread-id singletons at the mod
     assert prog.contains("@__blood_rt_root = hidden global [1024 x i8] zeroinitializer, align 64\n") && prog.contains("@__blood_tls_tid = hidden thread_local(initialexec) global [1 x i8]")
     let mac = unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false })?
     assert mac.contains("@__blood_rt_root = hidden global [1024 x i8] zeroinitializer, align 64\n")
+    let latched = "@__blood_rt_root = hidden global <{ i32, [1020 x i8] }> <{ i32 1, [1020 x i8] zeroinitializer }>, align 64\n"
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-android28"] {
+        let lib = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+        assert lib.contains(latched)
+        assert !lib.contains("@__blood_rt_root = hidden global [1024 x i8] zeroinitializer")
+    }
+    let res = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Resident })?
+    assert res.contains("@__blood_rt_root = hidden global [1024 x i8] zeroinitializer, align 64\n")
+    assert rt_singletons_defined_for(RtMode.Library, "hidden ", LlvmTarget.Aarch64MacOs).contains("@__blood_rt_root = hidden global [1024 x i8] zeroinitializer, align 64\n")
+    assert rt_singletons_defined_for(RtMode.Library, "hidden ", LlvmTarget.X86_64Windows).contains("@__blood_rt_root = dso_local global [1024 x i8] zeroinitializer, align 64\n")
+    assert rt_singletons_defined_for(RtMode.Library, "hidden ", LlvmTarget.Wasm32Unknown).contains("@__blood_rt_root = hidden global [1024 x i8] zeroinitializer, align 64\n")
     let w = rtp_wire("x86_64-unknown-linux-gnu", 14u8, false)
     let u = ir_probe_unit(w, [])?
     u.rt_mode = RtMode.Shared

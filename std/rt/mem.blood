@@ -110,7 +110,8 @@ pub const std.rt.STATE_ACTIVE_SCOPE: u8 = 17;
 /// The number of state slot ids, so a `std.rt` reader bounds a slot id before passing it on.
 pub const std.rt.STATE_SLOTS: u8 = 18;
 
-/// The process's runtime root: one zeroed linker-placed block (`@__blood_rt_root`, `.bss` on ELF),
+/// The process's runtime root: one linker-placed block (`@__blood_rt_root`, zeroed `.bss` on ELF
+/// except Linux/Android `RtMode.Library`, which pre-latches [[ROOT_GLIBC_ONCE]] to `1` in `.data`),
 /// shared by every thread, every unit and, under `--export-rt`, every `--dylib`. Its words are
 /// addressed by the `ROOT_*` offsets below ([[root_at]]), one 64-byte line per subsystem so a word
 /// that takes hot compare-and-set traffic never shares a line with a read-mostly latch. It is never a
@@ -122,6 +123,8 @@ pub struct RtRoot { priv words: [u64; 128] }
 
 /// Line 0: once-init latches, read on hot paths and written once.
 /// glibc's `mallopt` tuning (`u32`): `0` untried, `1` settled (`std/rt/buf.blood`).
+/// Pre-initialized to `1` for Linux/Android `RtMode.Library` images so embedded libraries do not
+/// mutate the host process's global allocator thresholds.
 /// Its unused high `u32` (`+4`) holds [[ROOT_LOCKDEP_STATE]] so `RtRoot` stays 1024 B.
 pub const ROOT_GLIBC_ONCE: u64 = 0u64;
 /// Opt-in lockdep once-init latch (`u32`, high half of [[ROOT_GLIBC_ONCE]]): low 3 bits hold
