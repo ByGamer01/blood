@@ -526,8 +526,31 @@ priv fn stage_share_lookup_env(base_env: [str], key: str, casing: EnvCase) -> Op
     found
 }
 
-/// Builds the full child environment for `git`, stripping [[GIT_REPO_ENV_VARS]] and unrelated token
-/// vars, disabling replace objects and prompts, and passing host-scoped credentials when requested.
+/// Marker file placed in a `--fetch-prev` `--out` directory so subsequent runs only clear
+/// `sigs`/`src`/`none`/`exclude` inside a directory owned by `--fetch-prev` (or initially empty).
+priv const STAGE_SHARE_OUT_MARKER: str = ".blood-stage-share-prev"
+priv const STAGE_SHARE_OUT_MARKER_BODY: str = "blood-dev stage-compiler-share --fetch-prev\n"
+
+priv fn stage_share_env_key_has_prefix(entry: str, prefix: str, casing: EnvCase) -> bool {
+    let eb: [u8] = entry
+    let pb: [u8] = prefix
+    if eb.len <= pb.len { return false }
+    let ci: bool = casing is EnvCase.Insensitive
+    for i in 0u64..pb.len {
+        let a: u8 = if ci { std.text.ascii_lower(eb[i]) } else { eb[i] }
+        let b: u8 = if ci { std.text.ascii_lower(pb[i]) } else { pb[i] }
+        if a != b { return false }
+    }
+    for i in pb.len..eb.len {
+        if eb[i] == '=' { return true }
+    }
+    false
+}
+
+/// Builds the full child environment for `git` on top of [[git_isolated_env_from_case]], stripping
+/// inherited `GIT_CONFIG*`, `GIT_TRACE*`, `GIT_SSL_NO_VERIFY`, `GIT_CURL_VERBOSE`, askpass, and
+/// unrelated token vars (while keeping proxy and CA variables such as `https_proxy` and
+/// `GIT_SSL_CAINFO`), and passing host-scoped credentials when requested.
 priv fn stage_share_git_env_from(
     base_env: [str],
     gh_host: str,
@@ -535,25 +558,25 @@ priv fn stage_share_git_env_from(
     token: Option<str>,
     casing: EnvCase,
 ) -> Vec<str> fails { ToolError } {
-    let unsets: Vec<str> = Vec.with_capacity(GIT_REPO_ENV_VARS.len() + 7u64)
-    for name in GIT_REPO_ENV_VARS { unsets.push(name.clone()) }
-    unsets.push("GIT_ASKPASS")
-    unsets.push("STAGE_GIT_TOKEN")
-    unsets.push("STAGE_GIT_HOST")
+    let filtered: Vec<str> = Vec.with_capacity(base_env.len)
+    for entry in base_env {
+        if stage_share_env_key_has_prefix(entry, "GIT_CONFIG", casing)
+            || stage_share_env_key_has_prefix(entry, "GIT_TRACE", casing)
+        {
+            continue
+        }
+        filtered.push(entry.clone())
+    }
+    let isolated: Vec<str> = git_isolated_env_from_case(filtered.view_of(), .Allow, casing)
+    let unsets: Vec<str> = [
+        "GIT_ASKPASS",
+        "STAGE_GIT_TOKEN",
+        "STAGE_GIT_HOST",
+        "GIT_SSL_NO_VERIFY",
+        "GIT_CURL_VERBOSE",
+    ]
     if auth is .Authenticated && token is .Some(tok) && !tok.is_empty() {
         stage_share_validate_token(tok)?
-        let count: u64 = match stage_share_lookup_env(base_env, "GIT_CONFIG_COUNT", casing) {
-            .None => 0u64,
-            .Some(raw_count) => {
-                let .Ok(n) = ci_parse_u64(raw_count) else {
-                    fail .Runtime { message: "invalid GIT_CONFIG_COUNT: ${bdev_escape_path(raw_count)}" }
-                }
-                if n > std.u64.MAX - 2u64 {
-                    fail .Runtime { message: "invalid GIT_CONFIG_COUNT: ${bdev_escape_path(raw_count)}" }
-                }
-                n
-            },
-        }
         let tok_bytes: [u8] = tok
         let cred: Vec<u8> = Vec.with_capacity(15u64 + tok_bytes.len())
         cred.push_bytes(b"x-access-token:")
@@ -561,23 +584,16 @@ priv fn stage_share_git_env_from(
         let encoded: str = std.enc.base64_str(cred.view_of(), .Standard)
         // Reset any prior multi-valued extraHeader for this host before adding the token header
         // so Git does not send duplicate Authorization headers alongside persisted repo config.
-        let reset_key_var: str = "GIT_CONFIG_KEY_${count}"
-        let reset_val_var: str = "GIT_CONFIG_VALUE_${count}"
-        let key_var: str = "GIT_CONFIG_KEY_${count + 1u64}"
-        let val_var: str = "GIT_CONFIG_VALUE_${count + 1u64}"
         let header_key: str = "http.https://${gh_host}/.extraHeader"
         let header_val: str = "Authorization: Basic ${encoded}"
-        let next_count: str = "${count + 2u64}"
-        let set_keys: [str; 7] = [
-            "GIT_TERMINAL_PROMPT",
-            "GIT_NO_REPLACE_OBJECTS",
+        let set_keys: [str; 5] = [
             "GIT_CONFIG_COUNT",
-            reset_key_var,
-            reset_val_var,
-            key_var,
-            val_var,
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
         ]
-        let set_vals: [str; 7] = ["0", "1", next_count, header_key.clone(), "", header_key, header_val]
+        let set_vals: [str; 5] = ["2", header_key.clone(), "", header_key, header_val]
         if gh_host == STAGE_SHARE_DEFAULT_GH_HOST {
             unsets.push("GH_ENTERPRISE_TOKEN")
             unsets.push("GITHUB_ENTERPRISE_TOKEN")
@@ -585,19 +601,13 @@ priv fn stage_share_git_env_from(
             unsets.push("GH_TOKEN")
             unsets.push("GITHUB_TOKEN")
         }
-        return merge_env_overrides(base_env, unsets.view_of(), set_keys, set_vals, casing)
+        return merge_env_overrides(isolated.view_of(), unsets.view_of(), set_keys, set_vals, casing)
     }
     unsets.push("GH_TOKEN")
     unsets.push("GITHUB_TOKEN")
     unsets.push("GH_ENTERPRISE_TOKEN")
     unsets.push("GITHUB_ENTERPRISE_TOKEN")
-    merge_env_overrides(
-        base_env,
-        unsets.view_of(),
-        ["GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS"],
-        ["0", "1"],
-        casing,
-    )
+    merge_env_overrides(isolated.view_of(), unsets.view_of(), [], [], casing)
 }
 
 priv fn stage_share_run_gh(gh_bin: str, gh_host: str, args: [str]) -> CiRun
@@ -681,6 +691,30 @@ priv fn stage_share_prepare_out_dir(
         std.sys.IoError { .. } => fail .Runtime { message: "cannot resolve out directory" },
     }
     stage_share_refuse_root_dir(out_abs)?
+    let marker_path: str = std.path.join_in(flavor, out_abs, STAGE_SHARE_OUT_MARKER)
+    let marker_os: std.path.OsPath = std.path.OsPath.from_str(marker_path)
+    let has_marker: bool = match stage_share_lstat_optional(marker_os)? {
+        .Some(st) => {
+            if !(st.kind is .File) {
+                fail .Runtime { message: "refusing non-regular out marker: ${bdev_escape_path(marker_path)}" }
+            }
+            true
+        },
+        .None => false,
+    }
+    if !has_marker {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(out_abs) catch {
+            std.sys.IoError { kind, .. } => fail .Runtime {
+                message: "cannot list out directory: ${bdev_escape_path(out_abs)}: $kind",
+            },
+        }
+        if !entries.is_empty() {
+            fail .Runtime {
+                message: "refusing non-empty out directory without ${STAGE_SHARE_OUT_MARKER} marker: ${bdev_escape_path(out_abs)}",
+            }
+        }
+        stage_share_write_atomic(marker_os, STAGE_SHARE_OUT_MARKER_BODY)?
+    }
     for name in ["sigs", "src", "none", "exclude"] {
         let child: str = std.path.join_in(flavor, out_abs, name)
         let child_os: std.path.OsPath = std.path.OsPath.from_str(child)

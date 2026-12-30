@@ -595,6 +595,11 @@ priv enum GitLazyFetch { Disable, Allow }
 /// (`GIT_TERMINAL_PROMPT=0`), and sets `GIT_NO_REPLACE_OBJECTS=1`. Sets `GIT_NO_LAZY_FETCH=1`
 /// when `lazy_fetch` is `.Disable`, and unsets it when `.Allow`.
 priv fn git_isolated_env_from(base: [str], lazy_fetch: GitLazyFetch) -> Vec<str> {
+    git_isolated_env_from_case(base, lazy_fetch, host_env_case())
+}
+
+/// Like [[git_isolated_env_from]], using an explicit key-casing policy.
+priv fn git_isolated_env_from_case(base: [str], lazy_fetch: GitLazyFetch, casing: EnvCase) -> Vec<str> {
     let unsets: Vec<str> = Vec.with_capacity(GIT_REPO_ENV_VARS.len() + 5u64)
     for name in GIT_REPO_ENV_VARS { unsets.push(name.clone()) }
     unsets.push("GIT_CONFIG")
@@ -611,7 +616,7 @@ priv fn git_isolated_env_from(base: [str], lazy_fetch: GitLazyFetch) -> Vec<str>
         },
         .Allow => unsets.push("GIT_NO_LAZY_FETCH"),
     }
-    merge_env_overrides(base, unsets.view_of(), keys.view_of(), vals.view_of(), host_env_case())
+    merge_env_overrides(base, unsets.view_of(), keys.view_of(), vals.view_of(), casing)
 }
 
 /// Returns [[git_isolated_env_from]] with lazy fetching disabled.
