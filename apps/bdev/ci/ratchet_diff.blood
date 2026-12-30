@@ -1,5 +1,6 @@
 /// Git merge-base diff ratchet replacing static shrinking `.tsv` baselines
-/// (supports `std-silent-clone`, `folder-shape`, `lint`, and `symbol` over `.blood` files).
+/// (supports `std-silent-clone`, `folder-shape`, `namespace-path`, `lint`, and `symbol` over
+/// `.blood` files).
 ///
 /// Findings are compared as multisets keyed by `(rule, bucket_file, definition)` with deterministic
 /// 1-based `occurrence` ordinals:
@@ -38,7 +39,7 @@ or I/O errors.
   --base REF         Base ref to compute the merge base against (required)
   --head REF         Compare against commit REF instead of the live working tree
   --root DIR         Repository root (default: git top-level of current directory)
-  --ratchet NAME     Ratchet to evaluate: std-silent-clone (default), folder-shape, lint, or symbol
+  --ratchet NAME     Ratchet to evaluate: std-silent-clone (default), folder-shape, namespace-path, lint, or symbol
   --shadow           Report regressions without failing (exit 0 on added findings)
   --json             Emit a machine-readable JSON report
   -h, --help         Show this help
@@ -363,6 +364,7 @@ priv struct LintOptions {
 priv enum RatchetSpec {
     StdSilentClone,
     FolderShape,
+    NamespacePath,
     Lint { options: LintOptions },
     Symbol { symbols: Vec<str>, scopes: Vec<str> },
 }
@@ -370,6 +372,7 @@ priv enum RatchetSpec {
 priv enum DiffScope {
     StdSilentClone,
     FolderShape,
+    NamespacePath,
     Lint { scopes: Vec<str> },
     Symbol { scopes: Vec<str> },
 }
@@ -431,9 +434,13 @@ priv fn HeadItem.msg_key(bucket_key: str, message: str) -> str {
     "${bucket_key.len()}:${bucket_key}|${message}"
 }
 
-priv fn HeadItem.inc_count(mut counts: std.BTreeMap<str, u64>, key: str) {
+priv fn ratchet_inc_count(mut counts: std.BTreeMap<str, u64>, key: str) {
     let prev: u64 = counts.get_cloned(key) ?? 0u64
     counts.insert(key.clone(), prev + 1u64)
+}
+
+priv fn HeadItem.inc_count(mut counts: std.BTreeMap<str, u64>, key: str) {
+    ratchet_inc_count(mut counts, key)
 }
 
 priv fn HeadItem.cmp(a: HeadItem, b: HeadItem) -> std.Ordering {
@@ -820,6 +827,13 @@ priv fn DiffScope.matches(scope: DiffScope, path: str) -> Result<bool, str> {
     match scope {
         .StdSilentClone => .Ok(cl_is_std_path(path)),
         .FolderShape => .Ok(sh_is_counted_blood(path)),
+        .NamespacePath => {
+            if !ci_pkg_path_no_traversal(path) {
+                .Err("invalid path in diff: ${std.text.fmt_quoted(path)}")
+            } else {
+                .Ok(namespace_path_is_counted(path))
+            }
+        },
         .Lint { scopes } => DiffScope.is_lint_path(path, scopes.view_of()),
         .Symbol { scopes } => DiffScope.is_symbol_path(path, scopes.view_of()),
     }
@@ -831,7 +845,7 @@ priv fn DiffScope.push_pathspecs(scope: DiffScope, mut args: Vec<str>) {
             args.push("--")
             args.push("std/")
         },
-        .FolderShape => {
+        .FolderShape | .NamespacePath => {
             args.push("--")
             for r in SH_COUNTED_ROOTS { args.push(r.clone()) }
         },
@@ -1121,7 +1135,7 @@ priv fn ResolvedDiff.prepare(
         .Ok(p) => p,
         .Err(e) => return .Err(e),
     }
-    let splits: Vec<PathRewrite> = if scope is .FolderShape || scope is .Symbol {
+    let splits: Vec<PathRewrite> = if scope is .FolderShape || scope is .NamespacePath || scope is .Symbol {
         []
     } else {
         match plan.splits(req.root, base_sha, head) {
@@ -1437,6 +1451,118 @@ priv fn ratchet_diff_folder_shape(
     report.head_label = resolved.head_label
     report.changed_files = changed_files
     .Ok(report)
+}
+
+/// Evaluates `namespace-path` (`multi-ns` and `mixed-dir`) regressions on touched production files
+/// and their parent directories between the merge base of `req.base_ref` and `req.head`, reusing
+/// unchanged sibling scans once across both sides and preserving pure directory renames.
+priv fn ratchet_diff_namespace_path(
+    req: RatchetDiffRequest,
+) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let resolved: ResolvedDiff = match ResolvedDiff.prepare(req, .NamespacePath) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let changed_files: u64 = resolved.changed_file_count()
+    if changed_files == 0u64 {
+        return .Ok(RatchetDiffReport {
+            rule: NAMESPACE_PATH_RATCHET_RULE,
+            base_sha: resolved.base_sha,
+            head_label: resolved.head_label,
+            changed_files: 0u64,
+            base_total: 0u64,
+            head_total: 0u64,
+            added: 0u64,
+            resolved: 0u64,
+            regressions: [],
+        })
+    }
+    let touched_dirs: Set<str> = Set.new<str>()
+    let changed_set: Set<str> = Set.new<str>()
+    for f in resolved.plan.head_files {
+        let _ = touched_dirs.insert(namespace_path_dir(f))
+        let _ = changed_set.insert(f.clone())
+    }
+    for f in resolved.plan.base_files {
+        let _ = touched_dirs.insert(namespace_path_dir(f))
+        let _ = changed_set.insert(f.clone())
+    }
+    let all_base: Vec<str> = match folder_shape_list_commit(req.root, resolved.base_sha) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let all_head: Vec<str> = match resolved.head {
+        .Worktree => match folder_shape_list_worktree(req.root) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        },
+        .Commit { rev } => match folder_shape_list_commit(req.root, rev) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        },
+    }
+    let base_in_dirs: Vec<str> = []
+    for f in all_base {
+        if namespace_path_is_counted(f) && touched_dirs.contains(namespace_path_dir(f)) {
+            base_in_dirs.push(f.clone())
+        }
+    }
+    let head_in_dirs: Vec<str> = []
+    for f in all_head {
+        if namespace_path_is_counted(f) && touched_dirs.contains(namespace_path_dir(f)) {
+            head_in_dirs.push(f.clone())
+        }
+    }
+    let shared_cache: std.BTreeMap<str, FileNamespaces> = std.BTreeMap.new()
+    let head_scanned: Vec<FileNamespaces> = []
+    let head_findings: Vec<RatchetFinding> = []
+    for f in head_in_dirs {
+        let text: str = match ResolvedDiff.read_head_file(req.root, resolved.head, f) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let scanned: FileNamespaces = match namespace_path_scan_file(f, text) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if changed_set.contains(f) {
+            namespace_path_push_file_findings(scanned, mut head_findings)
+        } else {
+            shared_cache.insert(f.clone(), scanned.clone())
+        }
+        head_scanned.push(scanned)
+    }
+    let base_scanned: Vec<FileNamespaces> = []
+    let base_findings: Vec<RatchetFinding> = []
+    for f in base_in_dirs {
+        let is_changed: bool = changed_set.contains(f)
+        if !is_changed {
+            if shared_cache.get_cloned(f) is .Some(cached) {
+                base_scanned.push(cached)
+                continue
+            }
+        }
+        let text: str = match RatchetHead.read_regular_blob(req.root, resolved.base_sha, f) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(e),
+        }
+        let scanned: FileNamespaces = match namespace_path_scan_file(f, text) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if is_changed { namespace_path_push_file_findings(scanned, mut base_findings) }
+        base_scanned.push(scanned)
+    }
+    namespace_path_push_dir_findings(head_scanned.view_of(), mut head_findings)
+    namespace_path_push_dir_findings(base_scanned.view_of(), mut base_findings)
+    let dir_renames: Vec<PathRewrite> = namespace_path_dir_renames(
+        base_in_dirs.view_of(),
+        head_in_dirs.view_of(),
+        resolved.plan.renames.view_of(),
+    )
+    for dr in dir_renames { resolved.plan.renames.push(dr.clone()) }
+    .Ok(resolved.finish(NAMESPACE_PATH_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
 }
 
 
@@ -2399,14 +2525,14 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
             return .Err { msg: "--scope requires --ratchet ${LINT_RATCHET_RULE} or ${SYMBOL_RATCHET_RULE}" }
         }
         .StdSilentClone
-    } else if ratchet == FOLDER_SHAPE_RATCHET_RULE {
+    } else if ratchet == FOLDER_SHAPE_RATCHET_RULE || ratchet == NAMESPACE_PATH_RATCHET_RULE {
         if has_lint_only_flag {
             return .Err { msg: "lint options require --ratchet ${LINT_RATCHET_RULE}" }
         }
         if scopes.len() > 0u64 {
             return .Err { msg: "--scope requires --ratchet ${LINT_RATCHET_RULE} or ${SYMBOL_RATCHET_RULE}" }
         }
-        .FolderShape
+        if ratchet == FOLDER_SHAPE_RATCHET_RULE { .FolderShape } else { .NamespacePath }
     } else if ratchet == LINT_RATCHET_RULE {
         let source: LintSource = match head_json {
             .Some(head_path) => {
@@ -2439,7 +2565,7 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
         .Symbol { symbols, scopes }
     } else {
         return .Err {
-            msg: "unknown ratchet '${ratchet}' (supported: ${STD_SILENT_CLONE_RULE}, ${FOLDER_SHAPE_RATCHET_RULE}, ${LINT_RATCHET_RULE}, ${SYMBOL_RATCHET_RULE})",
+            msg: "unknown ratchet '${ratchet}' (supported: ${STD_SILENT_CLONE_RULE}, ${FOLDER_SHAPE_RATCHET_RULE}, ${NAMESPACE_PATH_RATCHET_RULE}, ${LINT_RATCHET_RULE}, ${SYMBOL_RATCHET_RULE})",
         }
     }
     .Run { options: CliOptions { base_ref, head_rev, root_dir, spec, mode, format } }
@@ -2482,6 +2608,7 @@ pub fn run_ci_ratchet_diff(
     let res: Result<RatchetDiffReport, str> = match options.spec {
         .StdSilentClone => ratchet_diff_std_silent_clone(req),
         .FolderShape => ratchet_diff_folder_shape(req),
+        .NamespacePath => ratchet_diff_namespace_path(req),
         .Lint { options: lint_options } => lint_options.run(req),
         .Symbol { symbols, scopes } => ratchet_diff_symbol(req, symbols.view_of(), scopes.view_of()),
     }

@@ -1,0 +1,441 @@
+/// Pure-Blood scanner and finding builder for `blood-dev ci ratchet-diff --ratchet namespace-path`.
+///
+/// Freezes new multi-namespace production files (`namespace-path/multi-ns`) and new mixed-namespace
+/// production directories (`namespace-path/mixed-dir`) across `std/`, `pkg/`, `compiler/`, and
+/// `apps/` without adding a static `.tsv` baseline or a folder-breadth cap. Reuses
+/// `kz_lex_scan_bytes` (`KzLexMode.Segs`) for comment, string, raw-string, char, and `${...}`
+/// lexing, and fails closed on malformed headers, names exceeding `NAMESPACE_MAX_BYTES` (matching
+/// `compiler/syntax/parse.blood`), unbalanced delimiters, or unterminated literals/comments.
+namespace bdev
+
+priv const NAMESPACE_PATH_RATCHET_RULE: str = "namespace-path"
+priv const NAMESPACE_MULTI_RULE: str = "namespace-path/multi-ns"
+priv const NAMESPACE_MIXED_DIR_RULE: str = "namespace-path/mixed-dir"
+priv const NAMESPACE_DEFAULT_NAME: str = "<default>"
+/// Matches `MAX_NAMESPACE_BYTES` in `compiler/syntax/parse.blood`.
+priv const NAMESPACE_MAX_BYTES: u64 = 1024u64
+priv const NAMESPACE_SUMMARY_MAX_NAMES: u64 = 8u64
+priv const NAMESPACE_SUMMARY_NAME_MAX_BYTES: u64 = 64u64
+priv const NAMESPACE_SUMMARY_MAX_BYTES: u64 = 240u64
+
+/// One distinct namespace observed in a production `.blood` file and its first 1-based line.
+@derive(std.Eq)
+priv struct NamespaceEntry {
+    priv name: str,
+    priv line: u64,
+}
+
+/// Distinct namespaces (sorted by `name`) of one scanned production `.blood` file.
+@derive(std.Eq)
+priv struct FileNamespaces {
+    priv path: str,
+    priv entries: Vec<NamespaceEntry>,
+}
+
+@derive(std.Eq, Copy)
+priv enum NamespaceHeaderPhase {
+    Idle,
+    NeedSegment,
+    AfterSegment,
+}
+
+priv struct NamespaceScanState {
+    priv phase: NamespaceHeaderPhase,
+    priv current: str,
+    priv header_line: u64,
+    priv saw_newline: bool,
+    priv after_dot: bool,
+    priv saw_ns: bool,
+    priv saw_default: bool,
+    priv hole_depth: u64,
+    priv brace: u64,
+    priv paren: u64,
+    priv bracket: u64,
+    priv first_line: std.BTreeMap<str, u64>,
+}
+
+/// Whether repo-relative slash path `path` is a counted production `.blood` file for
+/// `--ratchet namespace-path`.
+priv fn namespace_path_is_counted(path: str) -> bool {
+    sh_is_counted_blood(path) && !path.ends_with("_spec.blood")
+}
+
+/// Parent directory of a counted repo-relative slash path (always contains `/` under
+/// `SH_COUNTED_ROOTS`).
+priv fn namespace_path_dir(path: str) -> str {
+    std.path.parent(path) ?? ""
+}
+
+/// Formats a bounded, UTF-8-safe comma-separated preview of sorted namespace names (capped by both
+/// entry count and total byte length so large directories or long names cannot bloat diagnostics).
+priv fn namespace_path_format_summary(names: [str]) -> str {
+    let total: u64 = names.len()
+    let out: str = ""
+    let shown: u64 = 0u64
+    for name in names {
+        if shown >= NAMESPACE_SUMMARY_MAX_NAMES || out.len() >= NAMESPACE_SUMMARY_MAX_BYTES {
+            break
+        }
+        let piece: str = clip_utf8_line(name, NAMESPACE_SUMMARY_NAME_MAX_BYTES)
+        let sep_len: u64 = if shown > 0u64 { 2u64 } else { 0u64 }
+        if shown > 0u64 && out.len() + sep_len + piece.len() > NAMESPACE_SUMMARY_MAX_BYTES {
+            break
+        }
+        if shown > 0u64 { out.push(", ") }
+        out.push(piece)
+        shown += 1u64
+    }
+    if shown < total {
+        out.push(", ... (+${total - shown} more)")
+    }
+    clip_utf8_line(out, NAMESPACE_SUMMARY_MAX_BYTES + 32u64)
+}
+
+priv fn NamespaceScanState.record(mut st: NamespaceScanState, name: str, line: u64) {
+    if st.first_line.get_cloned(name) is .None {
+        st.first_line.insert(name.clone(), line)
+    }
+}
+
+priv fn NamespaceScanState.commit_header(mut st: NamespaceScanState) {
+    let name: str = std.mem.take(mut st.current)
+    let line: u64 = st.header_line
+    st.record(name, line)
+    st.saw_ns = true
+    st.phase = .Idle
+    st.saw_newline = false
+}
+
+priv fn NamespaceScanState.push_segment(
+    mut st: NamespaceScanState,
+    file: str,
+    lineno: u64,
+    code: [u8],
+    lo: u64,
+    hi: u64,
+) -> Result<(), str> {
+    let seg_len: u64 = hi - lo
+    let cur_len: u64 = st.current.len()
+    let too_long: bool = if cur_len == 0u64 {
+        seg_len > NAMESPACE_MAX_BYTES
+    } else {
+        cur_len >= NAMESPACE_MAX_BYTES || seg_len >= NAMESPACE_MAX_BYTES - cur_len
+    }
+    if too_long {
+        return .Err("${file}:${lineno}: namespace name exceeds ${NAMESPACE_MAX_BYTES} bytes")
+    }
+    if cur_len > 0u64 { st.current.push(".") }
+    let seg: str = std.text.from_utf8_lossy(code[lo..hi])
+    st.current.push(seg)
+    st.phase = .AfterSegment
+    st.saw_newline = false
+    .Ok(())
+}
+
+priv fn NamespaceScanState.step_delim(
+    mut st: NamespaceScanState,
+    file: str,
+    lineno: u64,
+    ch: u8,
+) -> Result<bool, str> {
+    if ch == '{' { st.brace += 1u64; return .Ok(true) }
+    if ch == '(' { st.paren += 1u64; return .Ok(true) }
+    if ch == '[' { st.bracket += 1u64; return .Ok(true) }
+    if ch == '}' {
+        if st.brace == 0u64 { return .Err("${file}:${lineno}: unexpected '}'") }
+        st.brace -= 1u64
+        return .Ok(true)
+    }
+    if ch == ')' {
+        if st.paren == 0u64 { return .Err("${file}:${lineno}: unexpected ')'") }
+        st.paren -= 1u64
+        return .Ok(true)
+    }
+    if ch == ']' {
+        if st.bracket == 0u64 { return .Err("${file}:${lineno}: unexpected ']'") }
+        st.bracket -= 1u64
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn NamespaceScanState.feed_line(
+    mut st: NamespaceScanState,
+    file: str,
+    lineno: u64,
+    code: [u8],
+) -> Result<(), str> {
+    let n: u64 = code.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = code[i]
+        if ch == KZ_SEG_HOLE_OPEN {
+            st.hole_depth += 1u64
+            i += 1u64
+            continue
+        }
+        if ch == KZ_SEG_HOLE_CLOSE {
+            if st.hole_depth > 0u64 { st.hole_depth -= 1u64 }
+            i += 1u64
+            continue
+        }
+        if st.hole_depth > 0u64 || kz_is_ws(ch) {
+            i += 1u64
+            continue
+        }
+        if st.phase == .AfterSegment {
+            if ch == '.' && (i + 1u64 >= n || code[i + 1u64] != '.') {
+                st.phase = .NeedSegment
+                st.saw_newline = false
+                i += 1u64
+                continue
+            }
+            if ch == ';' {
+                st.commit_header()
+                st.after_dot = false
+                i += 1u64
+                continue
+            }
+            if !st.saw_newline {
+                return .Err("${file}:${lineno}: expected '.', ';', or newline after namespace name")
+            }
+            st.commit_header()
+            st.after_dot = false
+        }
+        let is_raw_ident: bool = ch == 'r' && i + 2u64 < n && code[i + 1u64] == '#'
+            && kz_is_ident_start(code[i + 2u64])
+        if st.phase == .NeedSegment {
+            if !is_raw_ident && !kz_is_ident_start(ch) {
+                return .Err("${file}:${lineno}: expected namespace identifier")
+            }
+            let lo: u64 = if is_raw_ident { i + 2u64 } else { i }
+            let hi: u64 = lo + 1u64
+            while hi < n && kz_isword(code[hi]) { hi += 1u64 }
+            if st.push_segment(file, lineno, code, lo, hi) is .Err(e) { return .Err(e) }
+            i = hi
+            continue
+        }
+        let at_top: bool = st.brace == 0u64 && st.paren == 0u64 && st.bracket == 0u64
+        if !at_top {
+            match st.step_delim(file, lineno, ch) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            st.after_dot = false
+            i += 1u64
+            continue
+        }
+        if is_raw_ident || kz_is_ident_start(ch) {
+            let lo: u64 = if is_raw_ident { i + 2u64 } else { i }
+            let hi: u64 = lo + 1u64
+            while hi < n && kz_isword(code[hi]) { hi += 1u64 }
+            if !is_raw_ident && !st.after_dot && hi - lo == 9u64 && kz_has_at(code, lo, "namespace") {
+                st.phase = .NeedSegment
+                st.current = ""
+                st.header_line = lineno
+                st.saw_newline = false
+                st.after_dot = false
+                i = hi
+                continue
+            }
+            if !st.saw_ns && !st.saw_default {
+                st.record(NAMESPACE_DEFAULT_NAME, lineno)
+                st.saw_default = true
+            }
+            st.after_dot = false
+            i = hi
+            continue
+        }
+        if !st.saw_ns && !st.saw_default {
+            st.record(NAMESPACE_DEFAULT_NAME, lineno)
+            st.saw_default = true
+        }
+        if ch == '.' {
+            let j: u64 = i + 1u64
+            while j < n && code[j] == '.' { j += 1u64 }
+            st.after_dot = j - i == 1u64
+            i = j
+            continue
+        }
+        match st.step_delim(file, lineno, ch) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        st.after_dot = false
+        i += 1u64
+    }
+    if st.phase == .AfterSegment { st.saw_newline = true }
+    .Ok(())
+}
+
+/// Scans `text` for all distinct top-level `namespace` declarations (plus `<default>` if any
+/// top-level token precedes the first `namespace` declaration). Splits on `\n`, `\r\n`, and bare
+/// `\r` so bare-CR `//` comments end at `\r`, and skips an optional leading UTF-8 BOM and `#!`
+/// shebang line.
+priv fn namespace_path_scan_file(file: str, text: str) -> Result<FileNamespaces, str> {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let start: u64 = if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let lex: KzLexState = kz_lex_state()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let st: NamespaceScanState = NamespaceScanState {
+        phase: .Idle,
+        current: "",
+        header_line: 0u64,
+        saw_newline: false,
+        after_dot: false,
+        saw_ns: false,
+        saw_default: false,
+        hole_depth: 0u64,
+        brace: 0u64,
+        paren: 0u64,
+        bracket: 0u64,
+        first_line: std.BTreeMap.new(),
+    }
+    let lineno: u64 = 0u64
+    while start < n {
+        let end: u64 = start
+        while end < n && bytes[end] != '\n' && bytes[end] != '\r' { end += 1u64 }
+        let next: u64 = if end < n && bytes[end] == '\r' && end + 1u64 < n && bytes[end + 1u64] == '\n' {
+            end + 2u64
+        } else if end < n {
+            end + 1u64
+        } else {
+            n
+        }
+        lineno += 1u64
+        let is_shebang: bool = lineno == 1u64 && end - start >= 2u64
+            && bytes[start] == '#' && bytes[start + 1u64] == '!'
+        if !is_shebang && end > start {
+            buf.clear()
+            kz_lex_scan_bytes(mut lex, bytes[start..end], KzLexMode.Segs, mut buf)
+            if st.feed_line(file, lineno, buf.view_of()) is .Err(e) { return .Err(e) }
+        } else if st.phase == .AfterSegment {
+            st.saw_newline = true
+        }
+        start = next
+    }
+    if kz_lex_unterminated(lex) {
+        return .Err("${file}: unterminated string literal or comment")
+    }
+    if st.brace > 0u64 || st.paren > 0u64 || st.bracket > 0u64 {
+        return .Err("${file}: unclosed delimiter")
+    }
+    match st.phase {
+        .Idle => {},
+        .AfterSegment => st.commit_header(),
+        .NeedSegment => return .Err("${file}:${st.header_line}: incomplete namespace declaration"),
+    }
+    let entries: Vec<NamespaceEntry> = []
+    for (name, line) in st.first_line.entries_cloned() {
+        entries.push(NamespaceEntry { name: name.clone(), line })
+    }
+    .Ok(FileNamespaces { path: file.clone(), entries })
+}
+
+/// Emits `namespace-path/multi-ns` findings for `scanned` when it declares 2 or more distinct
+/// namespaces.
+priv fn namespace_path_push_file_findings(scanned: FileNamespaces, mut out: Vec<RatchetFinding>) {
+    let k: u64 = scanned.entries.len()
+    if k < 2u64 { return }
+    let names: Vec<str> = Vec.with_capacity(k)
+    for e in scanned.entries { names.push(e.name.clone()) }
+    let msg: str = "file declares ${k} namespaces (${namespace_path_format_summary(names.view_of())})"
+    for e in scanned.entries {
+        out.push(RatchetFinding {
+            rule: NAMESPACE_MULTI_RULE,
+            file: scanned.path.clone(),
+            definition: e.name.clone(),
+            line: e.line,
+            message: msg.clone(),
+        })
+    }
+}
+
+@derive(std.Eq, std.Ord)
+priv struct DirNamespace {
+    priv dir: str,
+    priv name: str,
+}
+
+priv fn namespace_path_emit_dir(dir: str, names: [str], mut out: Vec<RatchetFinding>) {
+    let k: u64 = names.len()
+    if k < 2u64 { return }
+    let msg: str = "directory mixes ${k} namespaces (${namespace_path_format_summary(names)})"
+    for ns in names {
+        out.push(RatchetFinding {
+            rule: NAMESPACE_MIXED_DIR_RULE,
+            file: dir.clone(),
+            definition: ns.clone(),
+            line: 0u64,
+            message: msg.clone(),
+        })
+    }
+}
+
+/// Emits `namespace-path/mixed-dir` findings for every directory in `files` whose direct-child
+/// production files declare 2 or more distinct namespaces.
+priv fn namespace_path_push_dir_findings(files: [FileNamespaces], mut out: Vec<RatchetFinding>) {
+    let pairs: std.BTreeMap<DirNamespace, u8> = std.BTreeMap.new()
+    for f in files {
+        if f.entries.len() == 0u64 { continue }
+        let dir: str = namespace_path_dir(f.path)
+        for e in f.entries {
+            pairs.insert(DirNamespace { dir: dir.clone(), name: e.name.clone() }, 1u8)
+        }
+    }
+    let cur_dir: str = ""
+    let cur_names: Vec<str> = []
+    for (pair, _) in pairs.entries_cloned() {
+        if cur_names.len() > 0u64 && pair.dir != cur_dir {
+            namespace_path_emit_dir(cur_dir, cur_names.view_of(), mut out)
+            cur_names.clear()
+        }
+        if cur_names.len() == 0u64 { cur_dir = pair.dir.clone() }
+        cur_names.push(pair.name.clone())
+    }
+    if cur_names.len() > 0u64 {
+        namespace_path_emit_dir(cur_dir, cur_names.view_of(), mut out)
+    }
+}
+
+/// Returns injective pure-directory renames where every counted base file in `old_dir` was renamed
+/// into `new_dir` and every counted head file in `new_dir` came from `old_dir` (with `old_dir`
+/// absent from head and `new_dir` absent from base).
+priv fn namespace_path_dir_renames(
+    base_files: [str],
+    head_files: [str],
+    file_renames: [PathRewrite],
+) -> Vec<PathRewrite> {
+    if file_renames.len() == 0u64 { return [] }
+    let base_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for f in base_files { ratchet_inc_count(mut base_counts, namespace_path_dir(f)) }
+    let head_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for f in head_files { ratchet_inc_count(mut head_counts, namespace_path_dir(f)) }
+    let pair_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let pairs: Vec<(str, str)> = []
+    for r in file_renames {
+        let od: str = namespace_path_dir(r.from)
+        let nd: str = namespace_path_dir(r.to)
+        if od == nd { continue }
+        let key: str = sh_pair_key(od, nd)
+        if pair_counts.get_cloned(key) is .None { pairs.push((od.clone(), nd.clone())) }
+        ratchet_inc_count(mut pair_counts, key)
+    }
+    let out: Vec<PathRewrite> = []
+    for (od, nd) in pairs {
+        let moved: u64 = pair_counts.get_cloned(sh_pair_key(od, nd)) ?? 0u64
+        let bc: u64 = base_counts.get_cloned(od) ?? 0u64
+        let hc: u64 = head_counts.get_cloned(nd) ?? 0u64
+        let od_left: u64 = head_counts.get_cloned(od) ?? 0u64
+        let nd_prior: u64 = base_counts.get_cloned(nd) ?? 0u64
+        if moved > 0u64 && moved == bc && moved == hc && od_left == 0u64 && nd_prior == 0u64 {
+            out.push(PathRewrite { from: od.clone(), to: nd.clone() })
+        }
+    }
+    out
+}
