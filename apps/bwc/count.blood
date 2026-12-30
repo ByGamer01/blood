@@ -262,9 +262,9 @@ pub fn step(mut c: Counts, b: u8, w: Wants) {
     }
     if c.enc is Encoding.Single {
         if w.chars { c.chars = sat_add(c.chars, 1u64) }
-        // White space is the ASCII set above plus VT; everything else, high bytes (including
-        // 0xA0) and controls included, words. Only printable ASCII has width.
-        if b == ' ' || b == 11u8 {
+        // White space is the ASCII set above plus VT and the non-breaking U+00A0 byte; everything
+        // else, high bytes and controls included, words. Only printable ASCII has width.
+        if b == ' ' || b == 11u8 || b == 160u8 {
             if w.max_line && b == ' ' { c.linepos = sat_add(c.linepos, 1u64) }
             if w.words { c.in_word = false }
             return
@@ -720,7 +720,7 @@ priv fn segment_scan_new(enc: Encoding, kind: SegmentKind, w: Wants) -> SegmentS
 priv fn segment_scan_feed(mut s: SegmentScan, data: [u8], w: Wants) {
     if data.len() == 0u64 { return }
     if !s.probe_done {
-        // Step the first token via `step` so Unicode spaces and aborted leads match.
+        // Step the first token via `step` so Unicode spaces, `0xA0`, and aborted leads match.
         let ww: Wants = Wants {
             lines: false, words: true, bytes: false, chars: false, max_line: false,
         }

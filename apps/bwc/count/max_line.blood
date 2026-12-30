@@ -495,8 +495,8 @@ priv fn scan_max_line_single(mut c: Counts, d: [u8], w: Wants) {
                 if want_words {
                     let prev: u64 = if in_word { 1u64 } else { 0u64 }
                     let white: u64 = mask64_of(
-                        (v0 == v_32) | ((v0 - 9u8) < 5u8),
-                        (v1 == v_32) | ((v1 - 9u8) < 5u8),
+                        (v0 == v_32) | ((v0 - 9u8) < 5u8) | (v0 == 160u8),
+                        (v1 == v_32) | ((v1 - 9u8) < 5u8) | (v1 == 160u8),
                     )
                     let word: u64 = ~white
                     let (dw, next_word): (u64, u64) = count_word_starts(word, 64u64, prev)

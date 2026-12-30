@@ -185,12 +185,12 @@
       "expect": {
         "exitCode": 0,
         "signal": null,
-        "stdoutTrimmed": "2",
+        "stdoutTrimmed": "3",
         "stderrSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
       "counterpart": "wc",
       "normalizeStdout": "trim",
-      "note": "Count value compared after trimming field padding; raw stdout and stderr digests remain in the report",
+      "note": "Matches GNU wc 9.12 default LC_ALL=C behavior (without POSIXLY_CORRECT, raw 0xA0 splits words); count compared after trimming field padding",
       "observe": [
         "exitCode",
         "signal",
