@@ -176,7 +176,7 @@ priv fn stage_share_mode_stage(args: [std.bytes.Bytes]) -> u8
     stage_share_reject_source_collisions(
         StageShareCollisionBase {
             flavor,
-            base_ns: stage_share_strip_trailing_slash(share_cmp),
+            base_ns: ci_trim_trailing_slashes(share_cmp),
             cwd: cwd_phys.clone(),
             share_raw: share_trimmed.clone(),
         },
@@ -196,7 +196,7 @@ priv fn stage_share_mode_stage(args: [std.bytes.Bytes]) -> u8
     stage_share_reject_source_collisions(
         StageShareCollisionBase {
             flavor,
-            base_ns: stage_share_strip_trailing_slash(share_phys),
+            base_ns: ci_trim_trailing_slashes(share_phys),
             cwd: cwd_phys.clone(),
             share_raw: share_abs.clone(),
         },
@@ -215,7 +215,7 @@ priv fn stage_share_mode_stage(args: [std.bytes.Bytes]) -> u8
     stage_share_ensure_real_dir(std.path.OsPath.from_str(skill_dst), "cannot create share-out directories")?
     stage_share_ensure_real_dir(std.path.OsPath.from_str(mig_dst), "cannot create share-out directories")?
 
-    let skill_src: str = stage_share_join_rel(flavor, root_abs, "skills/blood")
+    let skill_src: str = join_rel_in(flavor, root_abs, "skills/blood")
     stage_share_copy_skill_tree(flavor, skill_src, skill_dst)?
 
     let skill_md: str = std.path.join_in(flavor, skill_dst, "SKILL.md")
@@ -371,16 +371,6 @@ priv fn stage_share_parse_stage(args: [std.bytes.Bytes]) -> StageShareStageActio
     })
 }
 
-priv fn stage_share_join_rel(flavor: std.path.PathFlavor, base: str, rel: str) -> str {
-    let cur: str = base.clone()
-    for part in rel.split("/") {
-        if !part.is_empty() {
-            cur = std.path.join_in(flavor, cur, part)
-        }
-    }
-    cur
-}
-
 priv fn stage_share_check_file_target(
     flavor: std.path.PathFlavor,
     raw: str,
@@ -523,13 +513,14 @@ priv fn stage_share_validate_prev_dir(
     let .Some(raw_prev) = prev_opt else {
         return (.None, .Initial)
     }
-    let prev_os: std.path.OsPath = std.path.OsPath.from_str(raw_prev)
+    let prev_trimmed: str = std.path.trim_dir_in(flavor, raw_prev)
+    let prev_os: std.path.OsPath = std.path.OsPath.from_str(prev_trimmed)
     let .Some(parents) = stage_share_parent_steps_in(flavor, prev_os.view_of()) else {
         fail .Runtime { message: "invalid prev-dir path: ${bdev_escape_path(raw_prev)}" }
     }
     stage_share_assert_no_link_dir(prev_os, parents.view_of())?
-    stage_share_require_real_dir(raw_prev, "cannot resolve prev-dir: ${bdev_escape_path(raw_prev)}")?
-    let prev_root: str = std.sys.Fs.resolve(raw_prev) catch {
+    stage_share_require_real_dir(prev_trimmed, "cannot resolve prev-dir: ${bdev_escape_path(raw_prev)}")?
+    let prev_root: str = std.sys.Fs.resolve(prev_trimmed) catch {
         std.sys.IoError { .. } => fail .Runtime {
             message: "cannot resolve prev-dir: ${bdev_escape_path(raw_prev)}",
         },
@@ -592,26 +583,6 @@ priv fn stage_share_validate_prev_dir(
     (.Some(prev_root), chosen)
 }
 
-priv fn stage_share_strip_trailing_slash(text: str) -> str {
-    let end: u64 = text.len()
-    while end > 0u64 && text.byte(end - 1u64) == '/' {
-        end -= 1u64
-    }
-    text[0u64..end].clone()
-}
-
-priv fn stage_share_win_slashes_to_forward(text: str) -> str {
-    let raw: [u8] = text
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
-    for b in raw {
-        out.push(if b == '\\' { '/' } else { b })
-    }
-    match try std.bytes.to_str(out.view_of()) {
-        .Ok(s) => s,
-        .Err(_) => text.clone(),
-    }
-}
-
 /// Produces a canonical lexical comparison key for `raw` anchored against `cwd` under `flavor`.
 /// POSIX keeps backslashes literal; Windows maps backslashes to `/` and rejects drive-relative
 /// paths and incomplete prefixes via `std.path`.
@@ -635,13 +606,9 @@ priv fn stage_share_cmp_path_in(
             let wp: std.path.WinPrefix = std.path.parse_win_prefix(raw)
             if !std.path.win_prefix_is_complete(raw, wp) { return .None }
             if wp.kind is .DriveRel { return .None }
-            let anchored: str = if wp.kind is .Relative {
-                std.path.join_in(.Windows, cwd, raw)
-            } else {
-                raw.clone()
-            }
+            let anchored: str = std.path.join_in(.Windows, cwd, raw)
             let folded: str = std.path.normalize_in(.Windows, anchored)
-            stage_share_win_slashes_to_forward(folded)
+            normalize_slash_path(folded)
         },
     }
     if casing is .FoldAscii {
@@ -676,7 +643,7 @@ priv fn stage_share_cmp_path(
             {
                 let .Ok(real) = (try std.sys.Fs.resolve(top)) else { return .None }
                 if real.is_empty() { return .None }
-                let real_ns: str = stage_share_strip_trailing_slash(real)
+                let real_ns: str = ci_trim_trailing_slashes(real)
                 let rest: str = norm[top.len()..norm.len()].clone()
                 norm = "${real_ns}${rest}"
             }
@@ -695,10 +662,10 @@ priv fn stage_share_check_output_keys(
     base_cmp: str,
     entries: [(str, str)],
 ) fails { ToolError } {
-    let base_ns: str = stage_share_strip_trailing_slash(base_cmp)
+    let base_ns: str = ci_trim_trailing_slashes(base_cmp)
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
     for (raw, cmp) in entries {
-        let cmp_ns: str = stage_share_strip_trailing_slash(cmp)
+        let cmp_ns: str = ci_trim_trailing_slashes(cmp)
         if cmp == base_cmp {
             fail .Runtime { message: "refusing directory target: ${bdev_escape_path(raw)}" }
         }
@@ -779,22 +746,16 @@ priv fn stage_share_dir_id_follow(path: str) -> Option<std.sys.FileId>
     .None
 }
 
-priv fn stage_share_ancestor_dir_ids(
+priv fn stage_share_add_ancestors(
     flavor: std.path.PathFlavor,
     path: str,
-) -> std.BTreeSet<std.sys.FileId> needs { std.sys.Fs } fails { ToolError } {
-    let ids: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
-    let cur: str = std.path.trim_dir_in(flavor, path)
-    while !cur.is_empty() {
-        if stage_share_dir_id_follow(cur)? is .Some(id) {
-            let _ = ids.insert(id)
-        }
-        if std.path.is_root_in(flavor, cur) { break }
-        let next: str = (try std.path.parent_in(flavor, cur)).ok() ?? ""
-        if next.is_empty() || next == cur { break }
-        cur = next
+    mut dst: std.BTreeSet<std.sys.FileId>,
+) needs { std.sys.Fs } fails { ToolError } {
+    let ids: Vec<std.sys.FileId> = match bootstrap_ancestor_ids(path, flavor) {
+        .Ok(found) => found,
+        .Err(msg) => fail .Runtime { message: bdev_escape_diag(msg) },
     }
-    ids
+    for id in ids { let _ = dst.insert(id) }
 }
 
 priv fn stage_share_tree_dir_ids(
@@ -874,7 +835,7 @@ priv fn stage_share_protect_source_dir(
     out_anc: std.BTreeSet<std.sys.FileId>,
     mut protected: std.BTreeSet<std.sys.FileId>,
 ) needs { std.sys.Fs } fails { ToolError } {
-    let src_ns: str = stage_share_strip_trailing_slash(src_cmp)
+    let src_ns: str = ci_trim_trailing_slashes(src_cmp)
     stage_share_check_managed_overlap(base, src_ns, label)?
     let .Some(st) = stage_share_lstat_optional(std.path.OsPath.from_str(src_path))? else {
         return
@@ -892,7 +853,7 @@ priv fn stage_share_protect_source_dir(
     let .Some(phys_cmp) = stage_share_cmp_path(base.flavor, real, base.cwd)? else {
         fail .Runtime { message: "cannot normalize source directory: ${bdev_escape_path(src_path)}" }
     }
-    stage_share_check_managed_overlap(base, stage_share_strip_trailing_slash(phys_cmp), label)?
+    stage_share_check_managed_overlap(base, ci_trim_trailing_slashes(phys_cmp), label)?
     let src_tree: std.BTreeSet<std.sys.FileId> = stage_share_tree_dir_ids(base.flavor, real, .AllDevices)?
     if stage_share_ids_intersect(out_anc, src_tree) {
         fail .Runtime {
@@ -900,8 +861,7 @@ priv fn stage_share_protect_source_dir(
         }
     }
     for id in src_tree.to_vec_cloned() { let _ = protected.insert(id) }
-    let src_anc: std.BTreeSet<std.sys.FileId> = stage_share_ancestor_dir_ids(base.flavor, real)?
-    for id in src_anc.to_vec_cloned() { let _ = protected.insert(id) }
+    stage_share_add_ancestors(base.flavor, real, mut protected)?
 }
 
 priv fn stage_share_reject_source_collisions(
@@ -923,7 +883,7 @@ priv fn stage_share_reject_source_collisions(
     let .Some(root_cmp) = stage_share_cmp_path(flavor, root_abs, cwd)? else {
         fail .Runtime { message: "cannot normalize root path" }
     }
-    let root_ns: str = stage_share_strip_trailing_slash(root_cmp)
+    let root_ns: str = ci_trim_trailing_slashes(root_cmp)
     for sub in STAGE_SHARE_MANAGED_DIRS {
         let out: str = "${base_ns}/${sub}"
         if out == root_ns || root_ns.starts_with("${out}/") {
@@ -933,15 +893,17 @@ priv fn stage_share_reject_source_collisions(
         }
     }
 
-    let out_anc: std.BTreeSet<std.sys.FileId> = stage_share_ancestor_dir_ids(flavor, share_dir)?
+    let out_anc: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
+    stage_share_add_ancestors(flavor, share_dir, mut out_anc)?
     let share_dev: Option<u64> = match stage_share_dir_id_follow(share_dir)? {
         .Some(id) => .Some(id.dev),
         .None => .None,
     }
-    let protected: std.BTreeSet<std.sys.FileId> = stage_share_ancestor_dir_ids(flavor, root_abs)?
+    let protected: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
+    stage_share_add_ancestors(flavor, root_abs, mut protected)?
 
     for rel in STAGE_SHARE_SOURCE_DIRS {
-        let src_path: str = stage_share_join_rel(flavor, root_abs, rel)
+        let src_path: str = join_rel_in(flavor, root_abs, rel)
         let src_cmp: str = "${root_ns}/${rel}"
         stage_share_protect_source_dir(base, src_path, src_cmp, rel, out_anc, mut protected)?
     }
@@ -959,9 +921,7 @@ priv fn stage_share_reject_source_collisions(
         }
         let parent: str = (try std.path.parent_in(flavor, out_abs)).ok() ?? ""
         if !parent.is_empty() {
-            for id in stage_share_ancestor_dir_ids(flavor, parent)?.to_vec_cloned() {
-                let _ = protected.insert(id)
-            }
+            stage_share_add_ancestors(flavor, parent, mut protected)?
         }
     }
 
@@ -1097,7 +1057,7 @@ priv fn stage_share_copy_skill_tree(
                 .Other => fail .Runtime { message: "refusing non-regular entry under skills/blood: ${bdev_escape_path(rel)}" },
                 .Dir => {
                     if !stage_share_path_skipped(rel) {
-                        let dst_dir: str = stage_share_join_rel(flavor, skill_dst, rel)
+                        let dst_dir: str = join_rel_in(flavor, skill_dst, rel)
                         stage_share_ensure_real_dir(
                             std.path.OsPath.from_str(dst_dir), "cannot create skill directory",
                         )?
@@ -1107,7 +1067,7 @@ priv fn stage_share_copy_skill_tree(
                 .File => {
                     if !stage_share_path_skipped(rel) {
                         let data: std.bytes.Bytes = stage_share_read_regular(src_os)?
-                        let dst_file: str = stage_share_join_rel(flavor, skill_dst, rel)
+                        let dst_file: str = join_rel_in(flavor, skill_dst, rel)
                         stage_share_write_atomic(std.path.OsPath.from_str(dst_file), data.view_of())?
                     }
                 },
@@ -1204,7 +1164,7 @@ priv fn stage_share_install_pending_docs(
     policy: StageShareUpgradePolicy,
     upgrade_dst: str,
 ) -> StageSharePendingUpgrade needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
-    let pending_dir: str = stage_share_join_rel(flavor, root_abs, "releases/pending")
+    let pending_dir: str = join_rel_in(flavor, root_abs, "releases/pending")
     let pending_upgrade: str = std.path.join_in(flavor, pending_dir, "v${version}.upgrade.md")
     let pending_up_os: std.path.OsPath = std.path.OsPath.from_str(pending_upgrade)
     let upgrade_dst_os: std.path.OsPath = std.path.OsPath.from_str(upgrade_dst)
@@ -1294,7 +1254,7 @@ priv fn stage_share_install_migrations(
     root_abs: str,
     mig_dst: str,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
-    let mig_src: str = stage_share_join_rel(flavor, root_abs, "releases/migrations")
+    let mig_src: str = join_rel_in(flavor, root_abs, "releases/migrations")
     let .Some(st) = stage_share_lstat_optional(std.path.OsPath.from_str(mig_src))? else {
         return
     }
