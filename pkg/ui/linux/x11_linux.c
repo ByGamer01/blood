@@ -1479,6 +1479,27 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     return s->gpu != NULL;
 }
 
+static void x11_refresh_display_scale(LinuxShell *s) {
+    if (!s || !s->xcb || s->xroot0 == XCB_WINDOW_NONE || xcb_connection_has_error(s->xcb)) return;
+    float next = x11_read_display_scale(s->xcb, s->xroot0, s->x11_env_scale);
+    if (xcb_connection_has_error(s->xcb) || fabsf(next - s->scale) < 0.0005f) return;
+    s->scale = next;
+    sync_x11_min_size(s);
+    bool resized = false;
+    if (s->x11_acked_full || s->fullscreen) {
+        uint32_t nw = 0u, nh = 0u;
+        if (x11_configure_size_pt(s->x11_w_px, s->x11_h_px, effective_scale(s), &nw, &nh)) {
+            uint32_t old_w = s->w_pt, old_h = s->h_pt;
+            set_size(s, nw, nh);
+            resized = (s->w_pt != old_w || s->h_pt != old_h);
+        }
+    } else {
+        configure_x11_window_size(s);
+    }
+    if (!resized) resize_gpu_for_shell(s);
+    ui_linux_request_repaint(s);
+}
+
 // Keys and pointers carry the same core state. Only the low byte holds modifiers.
 static uint8_t x11_state_mods(const LinuxShell *s, uint16_t state) {
     uint8_t mods = (uint8_t)(state & 0xFFu);
@@ -1512,27 +1533,6 @@ static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
         case 2u: *out = UI_BUTTON_MIDDLE; return true;
         default: return false;
     }
-}
-
-static void x11_refresh_display_scale(LinuxShell *s) {
-    if (!s || !s->xcb || s->xroot0 == XCB_WINDOW_NONE || xcb_connection_has_error(s->xcb)) return;
-    float next = x11_read_display_scale(s->xcb, s->xroot0, s->x11_env_scale);
-    if (xcb_connection_has_error(s->xcb) || fabsf(next - s->scale) < 0.0005f) return;
-    s->scale = next;
-    sync_x11_min_size(s);
-    bool resized = false;
-    if (s->x11_acked_full || s->fullscreen) {
-        uint32_t nw = 0u, nh = 0u;
-        if (x11_configure_size_pt(s->x11_w_px, s->x11_h_px, effective_scale(s), &nw, &nh)) {
-            uint32_t old_w = s->w_pt, old_h = s->h_pt;
-            set_size(s, nw, nh);
-            resized = (s->w_pt != old_w || s->h_pt != old_h);
-        }
-    } else {
-        configure_x11_window_size(s);
-    }
-    if (!resized) resize_gpu_for_shell(s);
-    ui_linux_request_repaint(s);
 }
 
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {

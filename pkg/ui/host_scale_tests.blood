@@ -1,63 +1,18 @@
 /// Cross-host UI scale bounds, bounded Wayland swapchain sizing, and X11 DPI fallback / live
 /// RESOURCE_MANAGER refresh checks. Headerless probes run wherever clang is present; the full
 /// `shell_linux.c` probe runs on Linux when pkg-config provides wayland-client, xkbcommon, and xcb.
-namespace ui.host_scale_tests
+namespace ui.linux_shell_tests
 
-priv fn run_cmd(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(argv[0u64])
-    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
-    std.sys.Process.run_status(cmd)?
-}
-
-priv fn cc_bin() -> str {
-    if std.os.target_os() == 0u8 { "clang-23" } else { "clang" }
-}
-
-priv fn bin_name(stem: str) -> str {
-    let out: str = stem.clone()
-    if std.os.target_os() == 2u8 { out.push(".exe") } else { out.push(".bin") }
-    out
-}
-
-priv fn shell_pkg_flags(what: str) -> Option<Vec<str>>
-    needs { std.sys.Process } fails { std.sys.IoError }
-{
-    let out = run_cmd(["pkg-config", what.clone(), "wayland-client", "xkbcommon", "xcb"])?
-    if !(out.status is std.sys.Exit.Code { code: 0 }) {
-        return Option<Vec<str>>.None
-    }
-    let flags = std.text.split_whitespace(out.stdout)
-    let xr = run_cmd(["pkg-config", what.clone(), "xcb-randr"])?
-    if xr.status is std.sys.Exit.Code { code: 0 } {
-        for f in std.text.split_whitespace(xr.stdout) { flags.push(f.clone()) }
-    }
-    Option<Vec<str>>.Some { value: flags }
-}
-
-priv fn compile_and_run(source: str) -> bool
+priv fn run_scale_c(source: str) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
-    let td = std.r#test.TempDir.with_prefix("ui_host_scale")?
-    defer std.r#test.TempDir.close_quiet(move td)
-    let cpath: str = td.join("probe.c")?
-    let bpath: str = td.join(bin_name("probe"))?
-    std.sys.write_text(cpath, source)?
-    let argv: Vec<str> = [
-        cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
-        "-I.", "-Ipkg/ui", cpath, "-o", bpath.clone(),
-    ]
-    if std.os.target_os() == 0u8 { argv.push("-lm") }
-    let built = run_cmd(argv)?
-    if !(built.status is std.sys.Exit.Code { code: 0 }) {
-        dbg(built.stderr)
-        return false
-    }
-    let ran = run_cmd([bpath])?
-    if !(ran.status is std.sys.Exit.Code { code: 0 }) {
-        dbg(ran.stderr)
-        return false
-    }
-    true
+    let lf: Vec<str> = if std.os.target_os() == 0u8 { ["-lm"] } else { [] }
+    cc_probe(
+        source,
+        ["-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui"],
+        lf,
+        .Some(bin_name("probe")),
+    )?
 }
 
 test "UI scale constants match ui_host_abi.h and clamp document windows to 2000 and panels to 1600" {
@@ -133,16 +88,23 @@ int main(void) {
     return 0;
 }
 "##)
-        assert compile_and_run(src)?
+        assert run_scale_c(src)?
     }
 }
 
 test "Wayland bounded swapchain sizing stays within configured caps and X11 DPI parses env fallbacks" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let sh_c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
-        let s_lo = sh_c.find("static uint32_t gpu_px_for_pt(") ?? 0
+        let s_lo = sh_c.find("static uint32_t wayland_axis_px(") ?? 0
         let s_hi = sh_c.find("static void wayland_gpu_dims(") ?? 0
         assert s_lo > 0 && s_hi > s_lo
+
+        let wg_c: str = std.sys.Fs.read_text("pkg/ui/linux/wgpu_linux.c")?
+        let r_lo = wg_c.find("static uint32_t resolve_target_px(") ?? 0
+        let r_hi = wg_c.find("static bool configure_targets(") ?? 0
+        let u_lo = wg_c.find("void ui_gpu_resize_px(") ?? 0
+        let u_hi = wg_c.find("void ui_gpu_retire_swapchain(") ?? 0
+        assert r_lo > 0 && r_hi > r_lo && u_lo > r_hi && u_hi > u_lo
 
         let x11_c: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
         let x_lo = x11_c.find("static inline bool x11_parse_dpi_value(") ?? 0
@@ -162,34 +124,61 @@ test "Wayland bounded swapchain sizing stays within configured caps and X11 DPI 
         let src: str = "#include <assert.h>\n#include <limits.h>\n#include <math.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n"
         src.push(sh_c[s_lo..s_hi])
         src.push("\n")
+        src.push(wg_c[r_lo..r_hi])
+        src.push(r##"
+typedef struct {
+    uint32_t width_pt, height_pt, target_px_w, target_px_h, max_dim;
+    float scale;
+    bool headless, surface_ok;
+    void *target_view, *text;
+} UiGpu;
+static int g_cfg_n = 0, g_txt_n = 0;
+static void ui_text_set_scale(void *t, float sc) { (void)t; (void)sc; g_txt_n++; }
+static bool configure_targets(UiGpu *g) { (void)g; g_cfg_n++; return true; }
+"##)
+        src.push(wg_c[u_lo..u_hi])
+        src.push("\n")
         src.push(x11_c[x_lo..x_hi])
         src.push(r##"
 static bool near_f(float a, float b) { return fabsf(a - b) < 0.0001f; }
 
 static void check_cap(uint32_t w_pt, uint32_t h_pt, float ui, uint32_t bs, uint32_t comp_ver,
-                      uint32_t max_dim, uint32_t cap_w, uint32_t cap_h) {
-    uint32_t gw = 0u, gh = 0u;
-    float oes = 0.0f;
+                      uint32_t max_dim, uint32_t cap_w, uint32_t cap_h, bool exact) {
+    uint32_t pw = 0u, ph = 0u;
     int32_t obs = 0;
-    float es = (float)(comp_ver >= 3u ? bs : 1u) * ui;
-    compute_wayland_gpu_dims(w_pt, h_pt, es, comp_ver, (float)bs, max_dim,
-                             cap_w, cap_h, &gw, &gh, &oes, &obs);
+    compute_wayland_gpu_dims(w_pt, h_pt, ui, comp_ver, (float)bs, max_dim,
+                             cap_w, cap_h, exact, exact, &pw, &ph, &obs);
     uint32_t ubs = (uint32_t)obs;
     assert(obs == (int32_t)(comp_ver >= 3u ? bs : 1u));
-    assert(gw >= 1u && gw <= 16384u && gh >= 1u && gh <= 16384u);
-    float ps = (isfinite(oes) && oes >= 0.25f) ? oes : 1.0f;
-    uint32_t pw = gpu_px_for_pt(gw, ps, max_dim);
-    uint32_t ph = gpu_px_for_pt(gh, ps, max_dim);
+    assert(pw > 0u && ph > 0u && pw <= max_dim && ph <= max_dim);
     assert(pw % ubs == 0u && ph % ubs == 0u);
-    if (cap_w > 0u) assert((uint64_t)pw <= (uint64_t)cap_w * (uint64_t)ubs && pw <= max_dim);
-    if (cap_h > 0u) assert((uint64_t)ph <= (uint64_t)cap_h * (uint64_t)ubs && ph <= max_dim);
+    uint32_t max_surf = max_dim / ubs;
+    if (cap_w > 0u) {
+        uint32_t want = (cap_w < max_surf ? cap_w : max_surf) * ubs;
+        assert(exact ? (pw == want) : (pw <= want));
+    }
+    if (cap_h > 0u) {
+        uint32_t want = (cap_h < max_surf ? cap_h : max_surf) * ubs;
+        assert(exact ? (ph == want) : (ph <= want));
+    }
+    // Viewport and pointer coordinates share the exact requested scale (never dropped).
+    float es = (float)ubs * ui;
+    assert(resolve_target_px(w_pt, es, pw, max_dim) == pw);
+    float vp_w = resolve_viewport_pt(w_pt, es, pw, (float)pw);
+    float surf_x = (float)(pw / ubs) * 0.5f;
+    float ptr_pt = surf_x / ui;
+    float rendered_surf_x = (ptr_pt / vp_w) * (float)pw / (float)ubs;
+    assert(fabsf(rendered_surf_x - surf_x) < 0.01f);
 }
 
 int main(void) {
-    const float uis[] = { 0.75f, 1.0f, 1.015f, 1.1f, 1.15f, 1.25f, 1.5f, 1.6f, 1.75f, 2.0f };
+    const float uis[] = {
+        0.75f, 0.95f, 1.0f, 1.015f, 1.05f, 1.1f, 1.15f, 1.25f,
+        1.49f, 1.5f, 1.6f, 1.75f, 1.95f, 1.999f, 2.0f,
+    };
     const uint32_t dims[] = { 4096u, 8192u, 16384u };
     const uint32_t caps[] = {
-        1u, 2u, 3u, 7u, 100u, 300u, 960u, 961u, 1080u, 1920u,
+        1u, 2u, 3u, 7u, 100u, 300u, 768u, 960u, 961u, 1080u, 1366u, 1920u,
         4095u, 4096u, 5461u, 5462u, 16384u, 20000u, (uint32_t)INT32_MAX,
     };
     for (uint32_t bs = 1u; bs <= 4u; bs++) {
@@ -200,31 +189,48 @@ int main(void) {
                     uint32_t ch = caps[(ci + 3u) % (sizeof(caps) / sizeof(caps[0]))];
                     long long rw = llround((double)cw / (double)uis[ui]);
                     uint32_t wp = rw < 1LL ? 1u : (rw > 16384LL ? 16384u : (uint32_t)rw);
-                    check_cap(wp, 16384u, uis[ui], bs, 4u, dims[di], cw, ch);
-                    check_cap(16384u, wp, uis[ui], bs, 4u, dims[di], cw, 0u);
-                    check_cap(wp, 16384u, uis[ui], bs, 4u, dims[di], 0u, ch);
-                    check_cap(wp, 500u, uis[ui], bs, 2u, dims[di], cw, 400u);
+                    check_cap(wp, 16384u, uis[ui], bs, 4u, dims[di], cw, ch, true);
+                    check_cap(wp, 16384u, uis[ui], bs, 4u, dims[di], cw, ch, false);
+                    check_cap(16384u, wp, uis[ui], bs, 4u, dims[di], cw, 0u, false);
+                    check_cap(wp, 16384u, uis[ui], bs, 4u, dims[di], 0u, ch, false);
+                    check_cap(wp, 500u, uis[ui], bs, 2u, dims[di], cw, 400u, true);
                 }
             }
         }
     }
 
-    // Exact-fit and degenerate tile assertions.
-    uint32_t gw = 0u, gh = 0u; float oes = 0.0f; int32_t obs = 0;
-    compute_wayland_gpu_dims(640u, 720u, 3.0f, 4u, 2.0f, 16384u, 960u, 1080u, &gw, &gh, &oes, &obs);
-    assert(gw == 640u && gh == 720u && near_f(oes, 3.0f) && obs == 2);
-    compute_wayland_gpu_dims(641u, 721u, 3.0f, 4u, 2.0f, 16384u, 961u, 1081u, &gw, &gh, &oes, &obs);
-    assert(gw == 640u && gh == 720u && near_f(oes, 3.0f) && gpu_px_for_pt(gw, oes, 16384u) == 1920u);
-    compute_wayland_gpu_dims(641u, 721u, 1.5f, 4u, 1.0f, 16384u, 961u, 1081u, &gw, &gh, &oes, &obs);
-    assert(gw == 640u && gh == 720u && near_f(oes, 1.5f) && gpu_px_for_pt(gw, oes, 16384u) == 960u);
-    compute_wayland_gpu_dims(480u, 540u, 4.0f, 4u, 2.0f, 16384u, 960u, 1080u, &gw, &gh, &oes, &obs);
-    assert(gw == 480u && gh == 540u && near_f(oes, 4.0f));
-    compute_wayland_gpu_dims(261u, 261u, 1.15f, 4u, 1.0f, 16384u, 300u, 300u, &gw, &gh, &oes, &obs);
-    assert(gw == 261u && gpu_px_for_pt(gw, oes, 16384u) == 300u);
-    compute_wayland_gpu_dims(100u, 100u, 2.0f, 4u, 1.0f, 16384u, 1u, 100u, &gw, &gh, &oes, &obs);
-    assert(gw == 1u && near_f(oes, 1.0f) && gpu_px_for_pt(gw, oes, 16384u) == 1u);
-    compute_wayland_gpu_dims(100u, 100u, 3.0f, 4u, 2.0f, 16384u, 1u, 1u, &gw, &gh, &oes, &obs);
-    assert(gw == 1u && gh == 1u && near_f(oes, 2.0f) && gpu_px_for_pt(gw, oes, 16384u) == 2u);
+    // Exact-fit, non-divisible maximized, near-integer zoom, and degenerate tile assertions.
+    uint32_t pw = 0u, ph = 0u; int32_t obs = 0;
+    compute_wayland_gpu_dims(780u, 438u, 1.75f, 4u, 1.0f, 16384u, 1366u, 768u, true, true, &pw, &ph, &obs);
+    assert(pw == 1366u && ph == 768u && obs == 1);
+    compute_wayland_gpu_dims(914u, 1028u, 1.05f, 4u, 2.0f, 16384u, 960u, 1080u, true, true, &pw, &ph, &obs);
+    assert(pw == 1920u && ph == 2160u && obs == 2);
+    compute_wayland_gpu_dims(480u, 540u, 1.999f, 4u, 2.0f, 16384u, 960u, 1080u, true, true, &pw, &ph, &obs);
+    assert(pw == 1920u && ph == 2160u && obs == 2);
+    compute_wayland_gpu_dims(500u, 400u, 1.05f, 4u, 2.0f, 16384u, 960u, 1080u, false, false, &pw, &ph, &obs);
+    assert(pw == 1050u && ph == 840u);
+    compute_wayland_gpu_dims(100u, 100u, 2.0f, 4u, 1.0f, 16384u, 1u, 100u, false, false, &pw, &ph, &obs);
+    assert(pw == 1u && ph == 100u);
+    compute_wayland_gpu_dims(100u, 100u, 1.5f, 4u, 2.0f, 16384u, 1u, 1u, true, true, &pw, &ph, &obs);
+    assert(pw == 2u && ph == 2u);
+
+    // ui_gpu_resize_px invalidates on explicit px-only changes, skips no-ops, and clears via ui_gpu_resize.
+    UiGpu g = { .width_pt = 780u, .height_pt = 438u, .max_dim = 4096u, .scale = 1.75f, .surface_ok = true };
+    assert(resolve_target_px(780u, 1.75f, 0u, 4096u) == 1365u);
+    assert(near_f(resolve_viewport_pt(780u, 1.75f, 0u, 1365.0f), 780.0f));
+    ui_gpu_resize_px(&g, 780u, 438u, 1365u, 768u, 1.75f);
+    assert(!g.surface_ok && g.target_px_w == 1365u && g.target_px_h == 768u && g_cfg_n == 0 && g_txt_n == 0);
+    g.surface_ok = true;
+    ui_gpu_resize_px(&g, 780u, 438u, 1365u, 768u, 1.75f);
+    assert(g.surface_ok);
+    ui_gpu_resize_px(&g, 780u, 438u, 1366u, 768u, 1.75f);
+    assert(!g.surface_ok && g.target_px_w == 1366u && near_f(resolve_viewport_pt(780u, 1.75f, 1366u, 1366.0f), 1366.0f / 1.75f));
+    g.surface_ok = true;
+    ui_gpu_resize(&g, 780u, 438u, 1.75f);
+    assert(!g.surface_ok && g.target_px_w == 0u && g.target_px_h == 0u);
+    g.headless = true;
+    ui_gpu_resize_px(&g, 100u, 100u, 9999u, 200u, 2.0f);
+    assert(g.target_px_w == 4096u && g.target_px_h == 200u && g_cfg_n == 1 && g_txt_n == 1);
 
     // X11 env fallback precedence and clamping.
     assert(near_f(x11_env_display_scale(NULL, NULL), 1.0f));
@@ -255,33 +261,29 @@ int main(void) {
     return 0;
 }
 "##)
-        assert compile_and_run(src)?
+        assert run_scale_c(src)?
     }
 }
 
 test "Linux shell zooms bounded Wayland surfaces in place, caps panels at 1600, and refreshes X11 DPI live" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let cflags = match shell_pkg_flags("--cflags")? {
-            Option.Some { value } => value,
-            Option.None => return,
-        }
-        let libs = match shell_pkg_flags("--libs")? {
-            Option.Some { value } => value,
-            Option.None => return,
-        }
         let probe = r##"#include "pkg/ui/linux/shell_linux.c"
 #include <assert.h>
 
 static int g_gpu_calls = 0;
-static uint32_t g_gpu_w = 0u, g_gpu_h = 0u;
+static uint32_t g_gpu_w = 0u, g_gpu_h = 0u, g_gpu_pw = 0u, g_gpu_ph = 0u;
 static float g_gpu_es = 0.0f;
-uint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }
-void ui_gpu_resize(UiGpu *, uint32_t w, uint32_t h, float es) {
+void ui_gpu_resize_px(UiGpu *, uint32_t w, uint32_t h, uint32_t pw, uint32_t ph, float es) {
     g_gpu_calls++;
     g_gpu_w = w;
     g_gpu_h = h;
+    g_gpu_pw = pw;
+    g_gpu_ph = ph;
     g_gpu_es = es;
+}
+void ui_gpu_resize(UiGpu *g, uint32_t w, uint32_t h, float es) {
+    ui_gpu_resize_px(g, w, h, 0u, 0u, es);
 }
 void ui_gpu_retire_swapchain(UiGpu *) {}
 
@@ -426,27 +428,67 @@ int main(void) {
     assert(s.tail == 1u && s.inbox[0].kind == EV_RESIZE && s.inbox[0].a == 640 * 16 && s.inbox[0].b == 720 * 16);
 
     assert(blood_ui_set_ui_scale(h, 2000uLL) == 1uLL);
-    assert(s.w_pt == 480u && s.h_pt == 540u && g_gpu_w == 480u && g_gpu_h == 540u && near_f(g_gpu_es, 4.0f));
-    assert(blood_ui_set_ui_scale(h, 1000uLL) == 1uLL);
-    assert(s.w_pt == 960u && s.h_pt == 1080u);
+    assert(s.w_pt == 480u && s.h_pt == 540u && g_gpu_pw == 1920u && g_gpu_ph == 2160u && near_f(g_gpu_es, 4.0f));
+    // Near-integer zooms (950/1050/1950/1999) preserve requested scale, exact tile px, and pointer hits.
+    const uint64_t zooms[] = { 950uLL, 1050uLL, 1950uLL, 1999uLL };
+    for (size_t zi = 0u; zi < sizeof(zooms) / sizeof(zooms[0]); zi++) {
+        float want_ui = (float)zooms[zi] / 1000.0f;
+        assert(blood_ui_set_ui_scale(h, zooms[zi]) == 1uLL);
+        assert(g_gpu_pw == 1920u && g_gpu_ph == 2160u && near_f(g_gpu_es, 2.0f * want_ui));
+        ptr_motion(&s, NULL, 0u, wl_fixed_from_int(400), wl_fixed_from_int(500));
+        double vp_w = (double)g_gpu_pw / (double)g_gpu_es;
+        double vp_h = (double)g_gpu_ph / (double)g_gpu_es;
+        assert((double)s.w_pt <= vp_w + 1e-3 && (double)s.h_pt <= vp_h + 1e-3);
+        assert(fabs((s.ptr_x / vp_w) * (double)g_gpu_pw / 2.0 - 400.0) < 0.01);
+        assert(fabs((s.ptr_y / vp_h) * (double)g_gpu_ph / 2.0 - 500.0) < 0.01);
+    }
+    assert(blood_ui_set_ui_scale(h, 1200uLL) == 1uLL && s.w_pt == 800u && s.h_pt == 900u);
+    assert(blood_ui_set_ui_scale(h, 1000uLL) == 1uLL && s.w_pt == 960u && s.h_pt == 1080u);
 
-    // 4. Odd tile size never attaches a buffer wider or taller than the configured tile.
+    // 3b. set_logical_size and set_min_size clamp against a bounded tile and stamp synthetic resize.
+    s.head = 0u; s.tail = 1u;
+    s.inbox[0] = (HostEvent){ .kind = EV_RESIZE, .a = 16, .b = 16 };
+    s.repaint_pending = true;
+    blood_ui_set_logical_size(h, 1200u, 600u);
+    assert(s.w_pt == 960u && s.h_pt == 600u && g_gpu_w == 960u && g_gpu_h == 600u);
+    assert(g_gpu_pw == 1920u && g_gpu_ph == 1200u && s.inbox[0].a == 960 * 16 && s.inbox[0].b == 600 * 16);
+    assert(blood_ui_set_min_size(h, 1200.0f, 700.0f) == 1uLL);
+    assert(s.w_pt == 960u && s.h_pt == 700u && g_gpu_pw == 1920u && g_gpu_ph == 1400u);
+    assert(s.inbox[0].a == 960 * 16 && s.inbox[0].b == 700 * 16);
+    assert(blood_ui_set_min_size(h, 0.0f, 0.0f) == 1uLL);
+    s.repaint_pending = false;
+
+    // 4. Odd tile size matches configured surface without overflowing or dropping scale.
     const uint32_t tiled_l[] = { XDG_TOPLEVEL_STATE_TILED_LEFT };
     send_top_cfg(&s, 961, 1081, tiled_l, 1u);
     surf_l.configure(&s, s.xdg_surf, 2u);
     assert(blood_ui_set_ui_scale(h, 1500uLL) == 1uLL);
-    assert(s.w_pt == 640u && s.h_pt == 720u);
-    assert(gpu_px_for_pt(g_gpu_w, g_gpu_es, UI_MAX_IMAGE_DIM) <= 961u * 2u);
-    assert(gpu_px_for_pt(g_gpu_h, g_gpu_es, UI_MAX_IMAGE_DIM) <= 1081u * 2u);
+    assert(s.w_pt == 640u && s.h_pt == 720u && g_gpu_pw == 961u * 2u && g_gpu_ph == 1081u * 2u);
+    assert(near_f(g_gpu_es, 3.0f));
 
-    // 5. Tiny scale delta keeping integer w_pt/h_pt still calls ui_gpu_resize once.
+    // 5. MAXIMIZED obeys exact non-divisible geometry (1366x768 @ 1.75x), pins setters, and wakes on
+    //    cap-only 1365 -> 1366; tiny scale delta keeping integer w_pt/h_pt still resizes once.
     const uint32_t max_st[] = { XDG_TOPLEVEL_STATE_MAXIMIZED };
-    assert(blood_ui_set_ui_scale(h, 1000uLL) == 1uLL);
-    send_top_cfg(&s, 100, 100, max_st, 1u);
+    s.scale = 1.0f; s.wl_buffer_scale = 1;
+    assert(blood_ui_set_ui_scale(h, 1750uLL) == 1uLL);
+    send_top_cfg(&s, 1365, 768, max_st, 1u);
     surf_l.configure(&s, s.xdg_surf, 3u);
-    g_gpu_calls = 0;
+    assert(s.acked_exact && s.w_pt == 780u && s.h_pt == 438u && g_gpu_pw == 1365u && g_gpu_ph == 768u);
+    g_gpu_calls = 0; s.repaint_pending = false;
+    send_top_cfg(&s, 1366, 768, max_st, 1u);
+    surf_l.configure(&s, s.xdg_surf, 31u);
+    assert(s.w_pt == 780u && s.h_pt == 438u && g_gpu_calls == 1 && s.repaint_pending);
+    assert(g_gpu_pw == 1366u && g_gpu_ph == 768u && near_f(g_gpu_es, 1.75f));
+    blood_ui_set_logical_size(h, 400u, 300u);
+    assert(s.w_pt == 780u && s.h_pt == 438u && g_gpu_pw == 1366u && g_gpu_ph == 768u);
+    s.scale = 2.0f; s.wl_buffer_scale = 2;
     assert(blood_ui_set_ui_scale(h, 1001uLL) == 1uLL);
-    assert(s.w_pt == 100u && s.h_pt == 100u && g_gpu_calls == 1 && near_f(g_gpu_es, 2.002f));
+    send_top_cfg(&s, 100, 100, max_st, 1u);
+    surf_l.configure(&s, s.xdg_surf, 32u);
+    assert(s.w_pt == 99u && s.h_pt == 99u && g_gpu_pw == 200u && g_gpu_ph == 200u);
+    g_gpu_calls = 0;
+    assert(blood_ui_set_ui_scale(h, 1002uLL) == 1uLL);
+    assert(s.w_pt == 99u && s.h_pt == 99u && g_gpu_calls == 1 && g_gpu_pw == 200u && near_f(g_gpu_es, 2.004f));
 
     // 6. FULLSCREEN, RESIZING, and single-axis bounded configure (height 0 stays client-chosen).
     const uint32_t rsz_st[] = { XDG_TOPLEVEL_STATE_RESIZING };
@@ -466,19 +508,19 @@ int main(void) {
     assert(!s.acked_fixed && s.w_pt == 800u && s.h_pt == 600u);
     assert(blood_ui_set_ui_scale(h, 1500uLL) == 1uLL && s.w_pt == 800u && s.h_pt == 600u);
 
-    // 8. Transitioning false -> true at identical (w_pt, h_pt) re-runs resize_gpu_for_shell.
+    // 8. Transitioning false -> true at identical (w_pt, h_pt) resizes GPU and requests repaint.
     assert(blood_ui_set_ui_scale(h, 1000uLL) == 1uLL);
     const uint32_t full_st[] = { XDG_TOPLEVEL_STATE_FULLSCREEN };
-    g_gpu_calls = 0;
+    g_gpu_calls = 0; s.repaint_pending = false;
     send_top_cfg(&s, 800, 600, full_st, 1u);
     surf_l.configure(&s, s.xdg_surf, 6u);
-    assert(s.acked_fixed && s.acked_full && g_gpu_calls == 1);
+    assert(s.acked_fixed && !s.acked_exact && s.acked_full && g_gpu_calls == 1 && s.repaint_pending);
 
     // 9. destroy_toplevel resets bounded configure state.
     destroy_toplevel(&s);
-    assert(s.acked_w == 0 && s.acked_h == 0 && !s.pending_fixed && !s.acked_fixed);
+    assert(s.acked_w == 0 && s.acked_h == 0 && !s.pending_fixed && !s.acked_fixed && !s.pending_exact && !s.acked_exact);
 
-    // 10. Layer-shell opposite-anchored axis is bounded; unanchored axis grows with ui_scale.
+    // 10. Layer-shell opposite-anchored axis is exact; cap-only change resizes GPU and repaints.
     WaylandRegistry reg = {
         .shell = &s,
         .surface = (struct zwlr_layer_surface_v1 *)&dummy_ls,
@@ -488,11 +530,16 @@ int main(void) {
     s.wl_reg = (struct wl_registry *)&dummy_reg;
     s.is_panel = true;
     layer_l.configure(&s, reg.surface, 7u, 1920u, 32u);
-    assert(s.acked_fixed && s.acked_w == 1920 && s.acked_h == 0 && s.w_pt == 1920u && s.h_pt == 32u);
+    assert(s.acked_fixed && s.acked_exact && s.acked_w == 1920 && s.acked_h == 0 && s.w_pt == 1920u && s.h_pt == 32u);
     assert(blood_ui_set_ui_scale(h, 1500uLL) == 1uLL);
-    assert(s.w_pt == 1280u && s.h_pt == 32u);
+    assert(s.w_pt == 1280u && s.h_pt == 32u && g_gpu_pw == 3840u && g_gpu_ph == 96u);
+    g_gpu_calls = 0; s.repaint_pending = false;
+    layer_l.configure(&s, reg.surface, 71u, 1921u, 0u);
+    assert(s.w_pt == 1280u && s.h_pt == 32u && g_gpu_calls == 1 && g_gpu_pw == 3842u && s.repaint_pending);
+    blood_ui_set_logical_size(h, 600u, 40u);
+    assert(s.w_pt == 1280u && s.h_pt == 40u && g_gpu_pw == 3842u && g_gpu_ph == 120u);
     layer_l.closed(&s, reg.surface);
-    assert(!s.acked_fixed && s.acked_w == 0 && s.acked_h == 0 && !s.configured);
+    assert(!s.acked_fixed && !s.acked_exact && s.acked_w == 0 && s.acked_h == 0 && !s.configured);
     reg.surface = (struct zwlr_layer_surface_v1 *)&dummy_ls;
     reg.request.anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
     layer_l.configure(&s, reg.surface, 8u, 300u, 48u);
@@ -571,31 +618,6 @@ int main(void) {
     return 0;
 }
 "##
-        let td = std.r#test.TempDir.with_prefix("ui_linux_scale")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let cpath: str = td.join("scale.c")?
-        let bpath: str = td.join("scale.bin")?
-        std.sys.write_text(cpath, probe)?
-        let argv: Vec<str> = [
-            "clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
-            "-pthread", "-I.",
-        ]
-        for f in cflags { argv.push(f.clone()) }
-        for a in [
-            cpath, "pkg/ui/linux/protocols_linux.c",
-            "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-        ] { argv.push(a.clone()) }
-        for f in libs { argv.push(f.clone()) }
-        for a in ["-lm", "-o", bpath.clone()] { argv.push(a.clone()) }
-        let built = run_cmd(argv)?
-        if !(built.status is std.sys.Exit.Code { code: 0 }) {
-            dbg(built.stderr)
-            assert false
-        }
-        let ran = run_cmd([bpath])?
-        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
-            dbg(ran.stderr)
-            assert false
-        }
+        assert run_wayland_probe(probe)?
     }
 }
