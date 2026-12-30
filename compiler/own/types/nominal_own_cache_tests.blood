@@ -1,0 +1,136 @@
+/// Unit tests for snapshot-scoped `NominalOwnCache` in `compiler/own/types/memo.blood` and
+/// `solve_one_cached` in `compiler/own/sig/scc.blood`.
+namespace blood.own;
+
+test "NominalOwnCache stays inactive by default, clears, and resets at entry limit" {
+    let off = NominalOwnCache {}
+    let k1 = NominalOwnKey { hi: 1u64, lo: 2u64 }
+    let raw = ans_pack(0u32, 3u32, 1u8)
+    tm_shared_put(mut off, k1, TypeQ.Kind, raw)
+    assert off.entries.len() == 0u64
+
+    let c = NominalOwnCache.new()
+    tm_shared_put(mut c, k1, TypeQ.Kind, raw)
+    assert c.entries.len() == 1u64
+    // Smaller height replaces larger height; larger height does not overwrite smaller.
+    let raw_tall = ans_pack(0u32, 5u32, 1u8)
+    let raw_short = ans_pack(0u32, 2u32, 1u8)
+    tm_shared_put(mut c, k1, TypeQ.Kind, raw_tall)
+    let Option.Some(f1) = c.entries.get_cloned(k1) else { assert false; return }
+    assert ans_height(f1.kind_raw) == 3u32
+    tm_shared_put(mut c, k1, TypeQ.Kind, raw_short)
+    let Option.Some(f2) = c.entries.get_cloned(k1) else { assert false; return }
+    assert ans_height(f2.kind_raw) == 2u32
+    // Separate slots for HasClosure and HasStr keep kind_raw intact.
+    tm_shared_put(mut c, k1, TypeQ.HasClosure, ans_pack(0u32, 1u32, 0u8))
+    tm_shared_put(mut c, k1, TypeQ.HasStr, ans_pack(0u32, 4u32, 1u8))
+    let Option.Some(f3) = c.entries.get_cloned(k1) else { assert false; return }
+    assert f3.kind_raw == raw_short && f3.has_closure_raw != 0u32 && f3.has_str_raw != 0u32
+    c.clear()
+    assert c.entries.len() == 0u64
+
+    // Clear-on-overflow resets the whole table before inserting the new key.
+    for i in 0..NOMINAL_OWN_CACHE_LIMIT {
+        tm_shared_put(mut c, NominalOwnKey { hi: 9u64, lo: i + 1u64 }, TypeQ.Kind, raw)
+    }
+    assert c.entries.len() == NOMINAL_OWN_CACHE_LIMIT
+    tm_shared_put(mut c, NominalOwnKey { hi: 10u64, lo: 1u64 }, TypeQ.Kind, raw)
+    assert c.entries.len() == 1u64
+}
+
+test "solve_one_cached matches cold solve_scc_sigs and respects shells and generic_rows guards" {
+    let src = "struct Leaf { x: u64, name: str }\n"
+    src = "${src}enum Tree { Empty, Branch { head: Leaf, kids: std.Vec<Tree> } }\n"
+    src = "${src}struct Wrap { n: u64, label: view str, t: Tree }\n"
+    src = "${src}fn touch(w: Wrap) -> u64 { w.n }\n"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${src}", ".touch")?
+    assert p.cfg.blocks.rows.len() > 0u64
+    let env = p.env.clone()
+    let n = env.sig_count()
+    let lins: Vec<blood.DefSubject> = Vec.with_capacity(n)
+    for r in 0..n {
+        lins.push(blood.DefSubject.Definition { hi: 0x100u64, lo: r + 1u64 })
+    }
+    env.lineages = move lins
+    let inp = SccMemberInput {
+        cfg: p.cfg.clone(), env: env.clone(), base_callees: p.callees.clone(),
+        slot_to_member: [], self_row: Option<u32>.None,
+    }
+    let cold = solve_scc_sigs([inp.clone()])?
+    assert cold.len() == 1u64
+
+    // Shell-bearing and generic_rows-bearing envs bypass the cache completely.
+    let cache = NominalOwnCache.new()
+    let shell_in = inp.clone()
+    shell_in.env.shells.push(Option.None)
+    let _ = solve_one_cached([shell_in], mut cache)?
+    assert cache.entries.len() == 0u64
+    let gen_in = inp.clone()
+    let _ = gen_in.env.generic_rows.insert(0u32)
+    let _ = solve_one_cached([gen_in], mut cache)?
+    assert cache.entries.len() == 0u64
+
+    // First call populates the cache; second call hits with rewritten env.defs (keyed by lineage).
+    let warm1 = solve_one_cached([inp.clone()], mut cache)?
+    assert cache.entries.len() > 0u64
+    assert blood_core.packed(warm1[0].facts) == blood_core.packed(cold[0].facts)
+    let inp2 = inp.clone()
+    for r in 0..inp2.env.defs.len() { inp2.env.defs[r] = blood.zero_hash() }
+    let warm2 = solve_one_cached([inp2], mut cache)?
+    assert blood_core.packed(warm2[0].facts) == blood_core.packed(cold[0].facts)
+}
+
+test "NominalOwnCache enforces depth headroom and skips zero or non-Definition subjects" {
+    let src = "struct Inner { n: u64, s: str }\nstruct Outer { inner: Inner }\n"
+    src = "${src}fn use_outer(o: Outer) -> u64 { o.inner.n }\n"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${src}", ".use_outer")?
+    assert p.cfg.blocks.rows.len() > 0u64
+    let env = p.env.clone()
+    let n = env.sig_count()
+    env.lineages = [blood.DefSubject.Definition { hi: 0x200u64, lo: r + 1u64 } for r in 0..n]
+    let grants = type_grants(p.cfg.header.hash, p.cfg.types, env, [], [])
+    let outer_ty = p.cfg.locals.rows[0].ty
+    let m1 = type_memo_new()
+    m1.shared = NominalOwnCache.new()
+    let st: Vec<StackFrame> = [StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }]
+    let w0 = tm_walk_basic(
+        grants, p.cfg.types, env, 0u32, TypeQ.Kind, mut m1, mut st, 0u32, outer_ty, 0u32, 0u32,
+    )?
+    assert w0.high >= 2u32
+    assert m1.shared.entries.len() > 0u64
+
+    // At depth = MAX_TYPE_DEPTH - w0.high, the cached entry must miss and fail with Budget.
+    let m2 = type_memo_new()
+    std.mem.swap(mut m1.shared, mut m2.shared)
+    let too_deep = MAX_TYPE_DEPTH - w0.high
+    let st2: Vec<StackFrame> = [StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }]
+    let res = try tm_walk_basic(
+        grants, p.cfg.types, env, 0u32, TypeQ.Kind, mut m2, mut st2, 0u32, outer_ty, 0u32, too_deep,
+    )
+    assert res is Result.Err(blood.Unsupported { feature: blood.Feature.Budget, .. })
+
+    // Zero Definition and Lifted subjects are never keyed.
+    let env_zero = env.clone()
+    env_zero.lineages = [blood.DefSubject.Definition { hi: 0u64, lo: 0u64 } for _ in 0..n]
+    let m3 = type_memo_new()
+    m3.shared = NominalOwnCache.new()
+    let st3: Vec<StackFrame> = [StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }]
+    let _ = tm_walk_basic(
+        grants, p.cfg.types, env_zero, 0u32, TypeQ.Kind,
+        mut m3, mut st3, 0u32, outer_ty, 0u32, 0u32,
+    )?
+    assert m3.shared.entries.len() == 0u64
+
+    let env_lift = env.clone()
+    env_lift.lineages = [
+        blood.DefSubject.Lifted { parent: blood.zero_hash(), ordinal: r.to_u32() } for r in 0..n
+    ]
+    let m4 = type_memo_new()
+    m4.shared = NominalOwnCache.new()
+    let st4: Vec<StackFrame> = [StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }]
+    let _ = tm_walk_basic(
+        grants, p.cfg.types, env_lift, 0u32, TypeQ.Kind,
+        mut m4, mut st4, 0u32, outer_ty, 0u32, 0u32,
+    )?
+    assert m4.shared.entries.len() == 0u64
+}

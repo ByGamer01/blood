@@ -1046,6 +1046,36 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
             if fv <= 1u8 { return Walked { value: fv, low: std.u64.MAX, high: depth + ans_height(fraw) } }
         }
     }
+    let shared_key = tm_shared_key(m, ctx.env, id, r, scope)
+    if shared_key is Option.Some(sk) && m.shared.entries.get_cloned(sk) is Option.Some(sf) {
+        let kraw = sf.kind_raw
+        if tm_raw_fits(kraw, depth) {
+            let span = ans_span_id(kraw)
+            let khit = Walked {
+                value: ans_value(kraw), low: std.u64.MAX, high: depth + ans_height(kraw),
+            }
+            if is_kind {
+                tm_keep_frame_kind(mut m, id, depth, 0u64, khit, span)
+                open.cur_facts = open.cur_facts | span
+                return khit
+            }
+            let fv = tm_fused_value(span, q)
+            if fv <= 1u8 {
+                tm_keep_frame_kind(mut m, id, depth, 0u64, khit, span)
+                return Walked { value: fv, low: std.u64.MAX, high: khit.high }
+            }
+        }
+        let qraw = match q {
+            TypeQ.HasClosure => sf.has_closure_raw
+            TypeQ.HasStr => sf.has_str_raw
+            _ => 0u32
+        }
+        if tm_raw_fits(qraw, depth) {
+            return Walked {
+                value: ans_value(qraw), low: std.u64.MAX, high: depth + ans_height(qraw),
+            }
+        }
+    }
     if ctx.tracked {
         if open_kind_get(mut open, OpenKindKey.Frame { id }, guards, depth) is Option.Some(hit) { return hit }
     }
@@ -1106,6 +1136,16 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
     stack.truncate(saved)
     let nom_facts = if is_kind { open.cur_facts } else { 0u32 }
     if is_kind { tm_keep_frame_kind(mut m, id, depth, saved, out, nom_facts) }
+    if shared_key is Option.Some(sk) && out.low >= saved && out.high >= depth {
+        let height = out.high - depth
+        if height < TM_HEIGHT_MASK {
+            if is_kind && (nom_facts & BF_HAS_PARAM) == 0u32 {
+                tm_shared_put(mut m.shared, sk, q, ans_pack(nom_facts, height, out.value))
+            } else if q is TypeQ.HasClosure | TypeQ.HasStr {
+                tm_shared_put(mut m.shared, sk, q, ans_pack(0u32, height, out.value))
+            }
+        }
+    }
     if ctx.tracked {
         let nom_anc = anc_clear(open.cur_anc, saved)
         open.cur_anc = anc_or(prev_anc, nom_anc)
@@ -1182,4 +1222,95 @@ priv fn closed_memo_finish_nodes<K: Eq + std.Hash + Copy>(mut nodes: Map<K, Clos
         }
     }
     local_nodes.truncate(0u64)
+}
+
+/// Per-lane entry cap for `NominalOwnCache` (~1 MiB at 28 B key+value; cleared whole on overflow
+/// to release backing capacity and avoid fragmentation, matching `Lane.trim`).
+priv const NOMINAL_OWN_CACHE_LIMIT: u64 = 32_768u64
+
+/// Identity of a settled, non-generic, non-shell nominal definition within one immutable query
+/// snapshot (`DefSubject.Definition { hi, lo }`, never `env.defs[row]`, which `body_slot_hashes`
+/// can rewrite). Never serialized or reused across snapshots.
+@derive(Copy, Eq, std.Hash)
+priv struct NominalOwnKey {
+    priv hi: u64
+    priv lo: u64
+}
+
+/// Packed closed-nominal `TypeMemo` words (`ans_pack`, `0` = absent) for a `VariantScope.Any`,
+/// zero-arg, grant-independent nominal. `HasClosure` and `HasStr` stay on separate slots to match
+/// `tm_fused_value` (pointee traversal for `HasStr`, separate slot for `HasClosure`).
+@derive(Copy)
+priv struct NominalOwnFacts {
+    priv kind_raw: u32 = 0u32
+    priv has_closure_raw: u32 = 0u32
+    priv has_str_raw: u32 = 0u32
+}
+
+/// Strictly snapshot-scoped, in-memory, single-lane cache of closed non-generic nominal ownership
+/// facts. Default-constructed (`NominalOwnCache {}`) is inactive and allocates nothing; callers
+/// owning a lane construct with `NominalOwnCache.new()` and must call `clear()` on every snapshot
+/// change and facet retirement (`Lane.expire`). Never persisted.
+pub struct NominalOwnCache {
+    priv active: bool = false
+    priv entries: Map<NominalOwnKey, NominalOwnFacts> = Map.new()
+}
+
+pub fn NominalOwnCache.new() -> NominalOwnCache {
+    NominalOwnCache { active: true, entries: Map.new() }
+}
+
+pub fn NominalOwnCache.clear(mut c: NominalOwnCache) {
+    if c.entries.len() != 0u64 { c.entries = Map.new() }
+}
+
+@inline
+priv fn tm_shared_put(mut c: NominalOwnCache, key: NominalOwnKey, q: TypeQ, raw: u32) {
+    if !c.active || raw == 0u32 { return }
+    let facts = match c.entries.get_cloned(key) {
+        Option.Some(v) => v
+        Option.None => {
+            if c.entries.len() >= NOMINAL_OWN_CACHE_LIMIT { c.entries = Map.new() }
+            NominalOwnFacts {}
+        }
+    }
+    match q {
+        TypeQ.Kind => {
+            if facts.kind_raw == 0u32 || ans_height(raw) < ans_height(facts.kind_raw) {
+                facts.kind_raw = raw
+            } else { return }
+        }
+        TypeQ.HasClosure => {
+            if facts.has_closure_raw == 0u32
+                || ans_height(raw) < ans_height(facts.has_closure_raw)
+            {
+                facts.has_closure_raw = raw
+            } else { return }
+        }
+        TypeQ.HasStr => {
+            if facts.has_str_raw == 0u32 || ans_height(raw) < ans_height(facts.has_str_raw) {
+                facts.has_str_raw = raw
+            } else { return }
+        }
+        _ => return
+    }
+    c.entries.insert(key, facts)
+}
+
+@inline
+priv fn tm_shared_key(
+    m: TypeMemo, env: blood.Sigs, id: u32, r: u64, scope: VariantScope,
+) -> Option<NominalOwnKey> {
+    if !m.shared.active || !(scope is VariantScope.Any) { return Option.None }
+    if m.keys[id.to_u64()].args.len() != 0u64 || r >= env.lineages.len() { return Option.None }
+    match env.lineages[r] {
+        blood.DefSubject.Definition { hi, lo } => {
+            if hi == 0u64 && lo == 0u64 {
+                Option.None
+            } else {
+                Option.Some(NominalOwnKey { hi, lo })
+            }
+        }
+        _ => Option.None
+    }
 }
