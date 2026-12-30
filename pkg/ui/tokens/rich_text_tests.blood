@@ -1222,6 +1222,53 @@ test "hit_test and tag_rects_into guard empty, zero-sized, mismatched, and extre
     assert rects[0u64].width == std.i64.MAX
     assert rects[1u64].x == -1i64 && rects[1u64].width == 100i64
     assert rects[2u64].x == std.i64.MAX - 5i64
+
+    // Wrapped baseline atom whose absolute baseline saturates stays inside its own line box.
+    let m = unit_measurer()
+    let sat_doc = ui.tokens.RichDoc.new()
+    let sat_s = must_style(mut sat_doc, ui.tokens.TextStyle {
+        wrap: ui.tokens.TextWrap.Anywhere,
+        ..ui.tokens.TextStyle.default()
+    })
+    must_atom(mut sat_doc, ui.tokens.InlineAtom {
+        width: 1i64, height: 10i64, id: 10u32, style_ix: sat_s, align: ui.tokens.AtomAlign.Top,
+    })
+    must_atom(mut sat_doc, ui.tokens.InlineAtom {
+        width: 2i64, height: std.i64.MAX, baseline: std.i64.MAX,
+        id: 20u32, style_ix: sat_s, align: ui.tokens.AtomAlign.Baseline,
+    })
+    let sat_out = ui.tokens.RichLayout.new()
+    must_layout(sat_doc, 2i64, m, mut sat_out)
+    assert sat_out.lines.len() == 2u64 && sat_out.lines[1u64].y == 10i64
+    assert sat_out.runs[1u64].y == 10i64
+    assert sat_out.hit_test(sat_doc, 1i64, 5i64) is .None
+    let .Some(h_sat_top) = sat_out.hit_test(sat_doc, 1i64, 10i64) else { assert false; return }
+    assert h_sat_top.line == 1u32 && h_sat_top.is_atom && h_sat_top.atom_id == 20u32
+    let .Some(h_sat_max) = sat_out.hit_test(sat_doc, 1i64, std.i64.MAX) else {
+        assert false; return
+    }
+    assert h_sat_max.line == 1u32 && h_sat_max.atom_id == 20u32
+
+    // Baseline atom on a line whose ascent + descent saturates stays within [line.y, line.y + h).
+    let ov_doc = ui.tokens.RichDoc.new()
+    let ov_s = must_style(mut ov_doc, ui.tokens.TextStyle.default())
+    must_atom(mut ov_doc, ui.tokens.InlineAtom {
+        width: 1i64, height: std.i64.MAX, baseline: std.i64.MAX,
+        id: 30u32, style_ix: ov_s, align: ui.tokens.AtomAlign.Baseline,
+    })
+    must_atom(mut ov_doc, ui.tokens.InlineAtom {
+        width: 1i64, height: 10i64, baseline: 0i64,
+        id: 40u32, style_ix: ov_s, align: ui.tokens.AtomAlign.Baseline,
+    })
+    let ov_out = ui.tokens.RichLayout.new()
+    must_layout(ov_doc, 2i64, m, mut ov_out)
+    assert ov_out.lines.len() == 1u64 && ov_out.lines[0u64].height == std.i64.MAX
+    assert ov_out.runs[1u64].y == std.i64.MAX - 10i64
+    let .Some(h_ov) = ov_out.hit_test(ov_doc, 1i64, std.i64.MAX - 1i64) else {
+        assert false; return
+    }
+    assert h_ov.atom_id == 40u32
+    assert ov_out.hit_test(ov_doc, 1i64, std.i64.MAX) is .None
 }
 
 @budget(max_heap_allocs: 0)
