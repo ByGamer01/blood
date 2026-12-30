@@ -646,6 +646,106 @@ test "UploadIdle poisons and unwatches on error or stalled non-writable hangup w
     }
 }
 
+test "early TLS 413 discards backpressured upload tx and reads split body without flushing" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.sim.SimRandom, CtFakeTls, OrcSpyMem,
+    } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcSpyNet } {
+                std.sim.TapeCtrl.seed(313u64)
+                let (ln, port) = outbound_listen_local()?
+                defer orc_close_fd(move ln)
+                let core: ClientReactorCore = ClientReactorCore.open(er_cfg_local())?
+                defer core.shutdown()
+
+                let (c_fd, s_fd) = connect_nonblocking_pair(ln, port)?
+                defer orc_close_fd(move s_fd)
+                let ts = ct_stream(move c_fd)?
+                OrcSpyCtrl.set_block_sends(true)
+                let (ts_pending, _) = ts.write(b"pending-upload")
+                assert ts_pending.wants_write() && ts_pending.is_alive()
+
+                // Record 1: early 413 head only, delivered before any send failure.
+                OrcSpyCtrl.set_block_sends(false)
+                ct_send(s_fd, ct_rec(0x17u8, b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\n\r\n").view_of())
+                OrcSpyCtrl.set_block_sends(true)
+                OrcSpyCtrl.reset_calls()
+
+                let .Some(slot) = alloc_slot(mut core.inner) else {
+                    OrcSpyCtrl.set_block_sends(false)
+                    ts_pending.close()
+                    assert false
+                    return
+                }
+                core.inner.active_count += 1u64
+                core.inner.slots[slot].method = Method.Post
+                core.inner.slots[slot].url_text = "https://example.test/up"
+                core.inner.slots[slot].secure = true
+                core.inner.slots[slot].keep_alive_req = true
+                core.inner.slots[slot].upload = UploadMode.Sized { len: 100u64 }
+                let gen: u32 = core.inner.gens[slot]
+                let tok = slot_token(slot, gen)
+                let tr = LiveTransport.Tls { stream: move ts_pending }
+                let rw = std.sys.Interest.of(.Readable).with(.Writable)
+                assert watch_transport(mut core.inner, mut core.poll, slot, tr, rw)
+                let chunk = std.bytes.Bytes.new()
+                chunk.push_bytes(b"more-upload")
+                put_slot_phase_tls(mut core.inner, slot, ClientSlotPhase.UploadWriting {
+                    transport: move tr, chunk: move chunk, sent: 0u64,
+                })
+
+                // Readable-first probe must discard pending tx without flushing it.
+                let rd_ev = std.sys.PollEvent { token: tok, readable: true, writable: false, hangup: false, error: false }
+                on_slot_event(mut core.inner, mut core.poll, slot, rd_ev, std.sys.Clock.now())
+                assert OrcSpyCtrl.send_calls() == 0u64
+                assert core.inner.watched[slot].is_empty()
+                assert match core.inner.slots[slot].phase {
+                    ClientSlotPhase.UploadEarlyHead { transport, .. } => !transport_wants_write(transport),
+                    _ => false,
+                }
+
+                // finish_body opens 413 in BodyIdle without arming Writable.
+                OrcSpyCtrl.set_block_sends(false)
+                client_state_submit_upload_finish_tls(mut core.inner, mut core.poll, slot.to_u32(), gen, std.sys.Clock.now())?
+                let (status, _, body) = outbound_expect_open(mut core)?
+                assert status == 413u16
+                assert core.inner.slots[slot].phase is ClientSlotPhase.BodyIdle { .. }
+                assert core.inner.watched[slot].is_empty()
+
+                // With sends failing (BrokenPipe), BodyIdle writable+error and submit_read must not flush or abort.
+                provide { FailSendFromNet } {
+                    let idle_ev = std.sys.PollEvent { token: tok, readable: false, writable: true, hangup: false, error: true }
+                    on_slot_event(mut core.inner, mut core.poll, slot, idle_ev, std.sys.Clock.now())
+                    assert core.inner.slots[slot].phase is ClientSlotPhase.BodyIdle { .. }
+                    assert (try core.submit_read(body, 64u64, std.sys.Clock.now())).is_ok()
+                }
+                assert core.inner.watched[slot].contains(.Readable) && !core.inner.watched[slot].contains(.Writable)
+
+                // Record 2: body + close_notify, delivered with readable+writable+hangup while sends fail.
+                let tail = std.bytes.Bytes.new()
+                tail.push_bytes(ct_rec(0x17u8, b"big").view_of())
+                tail.push_bytes(ct_rec(0x15u8, [0x01u8, 0x00u8]).view_of())
+                ct_send(s_fd, tail.view_of())
+                OrcSpyCtrl.reset_calls()
+
+                let close_res = provide { FailSendFromNet } {
+                    let rwh_ev = std.sys.PollEvent { token: tok, readable: true, writable: true, hangup: true, error: false }
+                    on_slot_event(mut core.inner, mut core.poll, slot, rwh_ev, std.sys.Clock.now())
+                    assert match orc_take_single_read(mut core) {
+                        .Ok(ch) => ch.done && er_bytes_eq_str(ch.data, "big"),
+                        .Err(_) => false,
+                    }
+                    try core.submit_close(move body, .Graceful, std.sys.Clock.now())
+                }
+                assert close_res is .Ok(.Closed)
+                assert OrcSpyCtrl.send_calls() == 0u64
+                assert core.idle_count() == 0u64 && core.active_count() == 0u64 && core.closing_count() == 0u64
+            }
+        }
+    }
+}
+
 test "ClientFetch cancelled write_body poisons slot and BufferedUploadSlot releases buf capacity" {
     // 1. BufferedUploadSlot releases backing capacity on abort, Content-Length overflow, and max_bytes overflow.
     let table: BufferedUploadTable = buffered_upload_table_new(.Some(8u64))

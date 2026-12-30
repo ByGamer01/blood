@@ -880,6 +880,18 @@ priv fn transport_wants_write(t: LiveTransport) -> bool {
     }
 }
 
+/// Drops unsent TLS ciphertext once the request body is withheld, leaving `rx` readable via
+/// `ReactorTxDrain.Skip`. Leaves an empty `tx` untouched so clean `close_notify` is preserved.
+priv fn transport_discard_pending_tls_tx(move t: LiveTransport) -> LiveTransport {
+    match move t {
+        LiveTransport.Clear { fd } => LiveTransport.Clear { fd },
+        LiveTransport.Tls { stream } => {
+            if stream.wants_write() { reactor_tls_fail_tx(mut stream) }
+            LiveTransport.Tls { stream }
+        },
+    }
+}
+
 priv fn transport_pending_write(t: LiveTransport) -> u64 {
     match t {
         LiveTransport.Clear { .. } => 0u64,
@@ -1665,6 +1677,7 @@ priv fn enter_upload_early_head(
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     c.slots[slot].reused = false
     c.slots[slot].body_withheld = true
+    t = transport_discard_pending_tls_tx(move t)
     wipe_slot_request_data(mut c, slot)
     unwatch_transport(mut c, mut poll, slot, t)
     arm_slot_deadline(mut c, slot, reactor_earliest(Option.None, c.slots[slot].total_ns))
@@ -3296,6 +3309,7 @@ priv fn on_final_head(
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if !c.slots[slot].body_fully_sent { c.slots[slot].body_withheld = true }
+    if c.slots[slot].body_withheld { t = transport_discard_pending_tls_tx(move t) }
     let method: Method = c.slots[slot].method
     let parsed_hdrs: Result<ClientHeaders, ClientError> = try {
         let lines = c.slots[slot].rx.view_of()[head_start..head.body_start - 2]
@@ -3550,7 +3564,7 @@ priv fn drive_reading_body(
         ensure_rx_buf(mut c, slot)
         let tx_drain: ReactorTxDrain = if c.slots[slot].body_withheld { ReactorTxDrain.Skip } else { ReactorTxDrain.Drain }
         let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, can_recv_sock, tx_drain)
-        cur = move next_t
+        cur = if c.slots[slot].body_withheld { transport_discard_pending_tls_tx(move next_t) } else { move next_t }
         can_recv_sock = false
         match step {
             RecvStep.Got { n } => {
