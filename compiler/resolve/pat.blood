@@ -234,6 +234,31 @@ pub fn pat_build_inner(mut c: Ctx, mut scope: Scope, pctx: PatCtx, p: blood.Surf
             c.d.pats[id.id] = std.meta.PatNode.Tuple { items: out }
             id
         }
+        blood.SurfacePatKind.Typed { name, path, ty_span } => {
+            let owned_name = name.clone()
+            let owned_path = path.clone()
+            let (head, is_self) = pat_self_head(c, PatHead { path: move owned_path, fields: [], at: ty_span })?
+            if !is_self && builtin_type(c, head.path) is .Some(node) {
+                let kind = if node is .Param { "type parameter" } else { "primitive type" }
+                let msg = "`${head.path}` is a $kind, not an error struct or enum type"
+                fail word_reject(.UnsupportedPattern, ty_span, msg)
+            }
+            let m = lookup_dotted_mode(mut c, head.path, ty_span, true)?
+            if m is Meaning.Member { .. } {
+                let msg = "`${head.path}` names a variant, not an error type: match the variant directly, or write `e: <Type> =>`"
+                fail word_reject(.UnsupportedPattern, ty_span, msg)
+            }
+            let ty = if !is_self && recording(c) {
+                meaning_ref_with(mut c, m, ty_span, ty_span, path_seg_count(head.path, false), Option.None, .Some(pctx.role))?
+            } else {
+                meaning_ref_synth(mut c, m, ty_span)?
+            }
+            let bound: Option<str> = match owned_name {
+                .Some(n) => .Some(pat_name(mut c, mut scope, pctx, n, span)?)
+                .None => .None
+            }
+            push_pat(mut c, std.meta.PatNode.Typed { ty, name: bound })
+        }
         blood.SurfacePatKind.Splice { .. } | blood.SurfacePatKind.QuoteVariant { .. } => fail gap(span, blood.Feature.Construct { what: blood.Construct.Quote })
         blood.SurfacePatKind.Or { alts } => {
             let flat = pat_flatten_or_alts(c.s, alts, span)?
