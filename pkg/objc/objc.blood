@@ -9,6 +9,35 @@ namespace objc;
 @derive(Copy)
 pub struct AnyObj {}
 
+/// C-ABI `struct objc_super` (`{ id receiver; Class super_class; }`) passed by pointer to
+/// `objc_msgSendSuper2`. For `objc_msgSendSuper2`, `super_class` is the defining subclass whose
+/// superclass starts the method search, not the superclass itself.
+@derive(Copy)
+@repr(C)
+pub struct ObjcSuper {
+    priv receiver: std.ffi.Ptr<u8>,
+    priv super_class: ObjcClass,
+}
+
+/// Build an `ObjcSuper` for `objc_msgSendSuper2` from a borrowed `receiver` and `super_class`.
+/// Returns `None` if either handle is null or off Darwin.
+///
+/// Unsafe: the caller must not use the returned value after `receiver` is released, and
+/// `super_class` must be a class in `receiver`'s hierarchy.
+pub fn ObjcSuper.new<T>(
+    receiver: Id<T>,
+    super_class: ObjcClass,
+) -> Option<ObjcSuper> needs { std.Unsafe } {
+    if receiver.raw == 0u64 || super_class.raw == 0u64 {
+        return .None
+    }
+    if std.os.target_os() == 1u8 {
+        .Some(ObjcSuper { receiver: std.ffi.Ptr.from_raw<u8>(receiver.raw), super_class })
+    } else {
+        .None
+    }
+}
+
 /// Package-private seal token preventing external namespaces from spoofing `AutoreleasePool`.
 @derive(Copy)
 priv struct AutoreleasePoolSeal {}

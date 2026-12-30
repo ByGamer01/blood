@@ -480,52 +480,67 @@ pub extern service LiveObjcTestOps {
     @c_symbol("blood_objc_test_throw_raw")
     fn throw_raw_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     fn throw_obj(obj: Id<NsString>) = "objc_exception_throw";
-    @objc_class("NSString")
-    fn nsstring_cls() -> ObjcClass;
-    @objc_class("NSException")
-    fn nsexception_cls() -> ObjcClass;
-    @objc("stringWithUTF8String:")
-    fn nsstring_utf8(cls: ObjcClass, s: std.ffi.CStr) -> Id<NsString>;
-    @objc("raise:format:")
-    fn raise_exception(cls: ObjcClass, name: Id<NsString>, fmt: Id<NsString>);
-    @objc("alloc")
-    fn alloc_any(cls: ObjcClass) -> Retained<AnyObj>;
-    @objc("init")
-    fn init_any_raw(obj: Id<AnyObj>) -> Retained<AnyObj>;
+    fn nsstring_utf8(
+        cls: ObjcClass,
+        sel: ObjcSel,
+        s: std.ffi.CStr,
+    ) -> Id<NsString> = "objc_msgSend"
+    fn raise_exception(
+        cls: ObjcClass,
+        sel: ObjcSel,
+        name: Id<NsString>,
+        fmt: Id<NsString>,
+    ) = "objc_msgSend"
+    fn alloc_any(cls: ObjcClass, sel: ObjcSel) -> Retained<AnyObj> = "objc_msgSend"
+    fn init_any_raw(obj: Id<AnyObj>, sel: ObjcSel) -> Retained<AnyObj> = "objc_msgSend"
 }
 
-priv fn init_any(move obj: Retained<AnyObj>) -> Retained<AnyObj> needs { LiveObjcTestOps } {
-    let Retained { raw } = obj
+priv fn live_require_class(name: std.ffi.CStr) -> ObjcClass needs { Runtime } {
+    let cls = Runtime.get_class(name) ?? ObjcClass { raw: 0u64 }
+    objc_check(cls.raw != 0u64)
+    cls
+}
+
+priv fn live_alloc_init(cls: ObjcClass) -> Retained<AnyObj> needs { Runtime, LiveObjcTestOps } {
+    let alloc_sel = Runtime.sel_register(std.ffi.cstr_static("alloc"))
+    let init_sel = Runtime.sel_register(std.ffi.cstr_static("init"))
+    let Retained { raw } = LiveObjcTestOps.alloc_any(cls, alloc_sel)
     let id = Id<AnyObj> { raw }
     defer end_id<AnyObj>(move id)
-    LiveObjcTestOps.init_any_raw(id)
+    LiveObjcTestOps.init_any_raw(id, init_sel)
+}
+
+priv fn live_nsstring(s: std.ffi.CStr) -> Id<NsString> needs { Runtime, LiveObjcTestOps } {
+    let ns_cls = live_require_class(std.ffi.cstr_static("NSString"))
+    let utf8_sel = Runtime.sel_register(std.ffi.cstr_static("stringWithUTF8String:"))
+    LiveObjcTestOps.nsstring_utf8(ns_cls, utf8_sel, s)
 }
 
 @c_fn("blood_objc_test_raise")
-pub fn objc_try_raise_body(ctx: Option<std.ffi.Ptr<u8>>) needs { LiveObjcTestOps } {
+pub fn objc_try_raise_body(ctx: Option<std.ffi.Ptr<u8>>) needs { Runtime, LiveObjcTestOps } {
     // Nullable `Option<Ptr<u8>>` matches `blood_objc_try`'s `void *ctx`: `arg == 0` arrives as
     // `Option.None` without trapping, and non-null `arg == 1` arrives as `Some(Ptr(1))`.
     let .Some(p) = ctx else { return }
     if p.raw() != 1u64 { return }
-    let ns_cls = LiveObjcTestOps.nsstring_cls()
-    let exc_cls = LiveObjcTestOps.nsexception_cls()
-    let nm = LiveObjcTestOps.nsstring_utf8(ns_cls, std.ffi.cstr_static("BloodTestBoom"))
+    let exc_cls = live_require_class(std.ffi.cstr_static("NSException"))
+    let raise_sel = Runtime.sel_register(std.ffi.cstr_static("raise:format:"))
+    let nm = live_nsstring(std.ffi.cstr_static("BloodTestBoom"))
     defer end_id<NsString>(move nm)
-    let rs = LiveObjcTestOps.nsstring_utf8(ns_cls, std.ffi.cstr_static("deferred cleanup intact"))
+    let rs = live_nsstring(std.ffi.cstr_static("deferred cleanup intact"))
     defer end_id<NsString>(move rs)
-    LiveObjcTestOps.raise_exception(exc_cls, nm, rs)
+    LiveObjcTestOps.raise_exception(exc_cls, raise_sel, nm, rs)
 }
 
 @c_fn("blood_objc_test_throw_raw")
-pub fn objc_try_throw_raw_body(ctx: Option<std.ffi.Ptr<u8>>) needs { LiveObjcTestOps } {
+pub fn objc_try_throw_raw_body(ctx: Option<std.ffi.Ptr<u8>>) needs { Runtime, LiveObjcTestOps } {
     // `@throw` of a plain `NSString`, which is not an `NSException`.
-    let raw = LiveObjcTestOps.nsstring_utf8(LiveObjcTestOps.nsstring_cls(), std.ffi.cstr_static("raw-objc-throw"))
+    let raw = live_nsstring(std.ffi.cstr_static("raw-objc-throw"))
     defer end_id<NsString>(move raw)
     LiveObjcTestOps.throw_obj(raw)
 }
 
 priv fn raise_and_run_defer(mut defer_ran: bool) needs { TryRuntime, Runtime, ObjcArc, LiveObjcTestOps } fails { Exception } {
-    let held = init_any(move LiveObjcTestOps.alloc_any(Runtime.get_class(std.ffi.cstr_static("NSObject")) ?? LiveObjcTestOps.nsexception_cls()))
+    let held = live_alloc_init(live_require_class(std.ffi.cstr_static("NSObject")))
     defer {
         release<AnyObj>(move held)
         defer_ran = true
@@ -541,8 +556,9 @@ test "live Darwin objc_try catches NSException, copy_into_sendable snapshots NSM
             defer AutoreleasePool.pop(move pool)
 
             // Live -copy on NSString and NSMutableString via the guarded `copyWithZone:` probe.
-            let ns_cls = LiveObjcTestOps.nsstring_cls()
-            let borrowed_s = LiveObjcTestOps.nsstring_utf8(ns_cls, std.ffi.cstr_static("hello-sendable-objc-string-beyond-tagged-pointer"))
+            let borrowed_s = live_nsstring(
+                std.ffi.cstr_static("hello-sendable-objc-string-beyond-tagged-pointer"),
+            )
             let retained_s = retain<NsString>(borrowed_s)
             end_autoreleased<NsString>(move borrowed_s)
             match copy_into_sendable<NsString>(move retained_s) {
@@ -552,7 +568,7 @@ test "live Darwin objc_try catches NSException, copy_into_sendable snapshots NSM
 
             match Runtime.get_class(std.ffi.cstr_static("NSMutableString")) {
                 .Some(mut_cls) => {
-                    let mut_any = init_any(move LiveObjcTestOps.alloc_any(mut_cls))
+                    let mut_any = live_alloc_init(mut_cls)
                     let Retained { raw: mut_raw } = mut_any
                     let mut_str = Retained<NsString> { raw: mut_raw }
                     match copy_into_sendable<NsString>(move mut_str) {
@@ -568,7 +584,7 @@ test "live Darwin objc_try catches NSException, copy_into_sendable snapshots NSM
             }
 
             // A plain NSObject answers no `copyWithZone:`: no snapshot, and the input is still released.
-            let plain = init_any(move LiveObjcTestOps.alloc_any(Runtime.get_class(std.ffi.cstr_static("NSObject")) ?? ns_cls))
+            let plain = live_alloc_init(live_require_class(std.ffi.cstr_static("NSObject")))
             let Retained { raw: plain_raw } = plain
             match copy_into_sendable<NsString>(move Retained<NsString> { raw: plain_raw }) {
                 .Some(got) => {
@@ -869,7 +885,7 @@ test "live Darwin guarded sends swallow what a send throws and each read stands 
         provide { TryRuntime, Runtime, ArcRuntime, DarwinArc, LiveObjcTestOps } {
             let pool = push_pool_raw()
             defer pop_pool(move pool)
-            let plain = init_any(move LiveObjcTestOps.alloc_any(Runtime.get_class(std.ffi.cstr_static("NSObject")) ?? LiveObjcTestOps.nsstring_cls()))
+            let plain = live_alloc_init(live_require_class(std.ffi.cstr_static("NSObject")))
             let obj = ObjPtr { raw: plain.raw }
             // NSObject answers no `name`: the send throws NSInvalidArgumentException inside the
             // guard, which answers nil, and the very next read on the same object still succeeds.

@@ -29,9 +29,100 @@ pub const BLOCK_ONCE_DONE: i32 = 2
 @derive(Copy)
 priv struct BlockRuntimeSeal {}
 
+/// Opaque marker for Darwin's `_NSConcreteStackBlock` class symbol.
+@derive(Copy)
+@repr(C)
+priv struct BlockIsaRaw { priv _opaque: u8 }
+
+/// Non-null address of a `calloc`-backed block descriptor allocation.
+@derive(Copy)
+@repr(transparent)
+priv struct BlockMem { priv raw: u64 }
+
+/// 64-bit Apple `Block_descriptor_1` + copy/dispose + `Block_descriptor_3` (48 bytes).
+/// `_Block_layout` reads `layout` at +40 whenever `BLOCK_HAS_SIGNATURE` is set, even with
+/// `BLOCK_HAS_EXTENDED_LAYOUT` clear, so `layout` stays zero.
+@derive(Copy)
+@repr(C)
+priv struct BlockDescriptor {
+    priv reserved: u64,
+    priv size: u64,
+    priv copy: u64,
+    priv dispose: u64,
+    priv signature: u64,
+    priv layout: u64,
+}
+
+/// 64-bit Apple `Block_literal_1` (32-byte header) followed by inline `ctx` (offset 32) and
+/// optional `user_dispose` (offset 40).
+@derive(Copy)
+@repr(C)
+priv struct BlockLiteral {
+    priv isa: u64,
+    priv flags: u32,
+    priv reserved: u32,
+    priv invoke: u64,
+    priv descriptor: u64,
+    priv ctx: u64,
+    priv user_dispose: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>,
+}
+
 pub extern service BlockSys {
     fn copy_raw(blk: BlockRaw) -> Option<BlockRaw> = "_Block_copy";
     fn release_raw(blk: BlockRaw) = "_Block_release";
+    /// `os: "macos"` covers every Darwin target (`os_tag() == 1`).
+    @target(os: "macos")
+    @c_symbol("_NSConcreteStackBlock")
+    priv fn stack_block_isa() -> std.ffi.Ptr<BlockIsaRaw>
+    @target(os: "macos")
+    @c_symbol("blood_objc_block_copy")
+    priv fn copy_helper() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<u8>) -> ()>
+    @target(os: "macos")
+    @c_symbol("blood_objc_block_dispose")
+    priv fn dispose_helper() -> std.ffi.CFn<fn(BlockLiteral) -> ()>
+    @target(os: "macos")
+    priv fn alloc_desc(count: u64, size: u64) -> Option<BlockMem> = "calloc"
+    @target(os: "macos")
+    priv fn free_desc(mem: BlockMem) = "free"
+    @target(os: "macos")
+    priv fn copy_literal(blk: BlockLiteral) -> Option<BlockRaw> = "_Block_copy"
+}
+
+/// Shared no-op copy helper for `block_new`: `_Block_copy` already `memmove`s the literal from
+/// stack to heap once, and later copies of the heap block only increment its refcount.
+@target(os: "macos")
+@c_fn("blood_objc_block_copy")
+priv fn block_copy_helper(dst: std.ffi.Ptr<u8>, src: std.ffi.Ptr<u8>) needs { BlockSys } {
+    let _ = dst
+    let _ = src
+}
+
+/// Shared dispose helper for `block_new`: runs the optional `user_dispose` inside `blood_objc_try`
+/// so a throwing destructor cannot unwind across `_Block_release`, then frees the heap descriptor
+/// and its trailing NUL-terminated signature copy.
+@target(os: "macos")
+@c_fn("blood_objc_block_dispose")
+priv fn block_dispose_helper(src: BlockLiteral) needs { BlockSys, TryRuntime } {
+    if std.os.target_os() == 1u8 {
+        let desc_addr = src.descriptor
+        let user_dispose = src.user_dispose
+        let ctx = src.ctx
+        if !user_dispose.is_null() {
+            let raw_slot: Option<RawExceptionSlot> = .None
+            let arg: Option<TryArgPtr> = if ctx == 0u64 {
+                .None
+            } else {
+                .Some(TryArgPtr { raw: ctx })
+            }
+            let _ = TryRuntime.run_try_c_fn(user_dispose, arg, mut raw_slot)
+            if raw_slot is .Some(slot) && slot.raw != 0u64 {
+                TryRuntime.release(ObjPtr { raw: slot.raw })
+            }
+        }
+        if desc_addr != 0u64 {
+            BlockSys.free_desc(BlockMem { raw: desc_addr })
+        }
+    }
 }
 
 /// Sealed Objective-C block runtime service.
@@ -101,6 +192,102 @@ pub fn with_block_view<Sig, R: ?Discard>(b: ObjcBlock<Sig>, f: |BlockView<Sig>| 
 }
 
 pub fn BlockRef.same<Sig>(a: BlockRef<Sig>, b: BlockRef<Sig>) -> bool { a.raw == b.raw }
+
+/// Allocate a repeatable 64-bit Darwin heap block (`_NSConcreteMallocBlock`) from a C-ABI
+/// `invoke` callback, an inline `ctx` word (read via `block_ctx`), an optional `dispose` callback
+/// invoked once when the final `_Block_release` drops the refcount to zero, and an Objective-C
+/// block type-encoding `sig` (for example `std.ffi.cstr_static("v8@?0")`).
+///
+/// `_Block_copy` copies only the block literal, not its descriptor or signature string, so this
+/// allocates the descriptor and a NUL-terminated copy of `sig` with `calloc` and frees it in the
+/// shared dispose helper (or immediately if `_Block_copy` returns `NULL`). `dispose` runs inside
+/// `blood_objc_try`; `ctx == 0` arrives as `Option.None` and non-zero `ctx` as `Option.Some`.
+///
+/// Returns `None` if `invoke` is null, on `sig` size overflow, on allocation or `_Block_copy`
+/// failure, or off Darwin.
+///
+/// Unsafe: `invoke` must take the block pointer (`std.ffi.Ptr<u8>`) first followed by `Sig`'s
+/// C-ABI arguments and return type, `sig` must match that ABI (without requiring `BLOCK_USE_STRET`
+/// on x86_64), and `ctx` must stay valid until `dispose` finishes, including across threads.
+pub fn block_new<Sig, F>(
+    invoke: std.ffi.CFn<F>,
+    ctx: u64,
+    dispose: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>,
+    sig: std.ffi.CStr,
+) -> Option<ObjcBlock<Sig>> needs { BlockSys, TryRuntime, std.Unsafe } {
+    if invoke.is_null() { return .None }
+    if std.os.target_os() == 1u8 {
+        let sig_len: u64 = sig.len()
+        let sig_src_addr: u64 = sig.as_ptr()
+        let desc_bytes: u64 = std.mem.size_of<BlockDescriptor>()
+        let with_sig: u64 = desc_bytes.checked_add(sig_len) ?? 0u64
+        if with_sig == 0u64 { return .None }
+        let total: u64 = with_sig.checked_add(1u64) ?? 0u64
+        if total == 0u64 { return .None }
+        let .Some(mem) = BlockSys.alloc_desc(1u64, total) else { return .None }
+        if mem.raw == 0u64 { return .None }
+        let sig_dst_addr: u64 = mem.raw + desc_bytes
+        let sig_src = std.ffi.Ptr.from_raw<u8>(sig_src_addr)
+        let sig_dst = std.ffi.MutPtr.from_raw<u8>(sig_dst_addr)
+        for i in 0..sig_len {
+            sig_dst.write_at(i, sig_src.read_at(i))
+        }
+        // `calloc` zeroes the trailing byte at `sig_len`, keeping the copied signature terminated.
+        let desc = BlockDescriptor {
+            reserved: 0u64,
+            size: std.mem.size_of<BlockLiteral>(),
+            copy: BlockSys.copy_helper().raw(),
+            dispose: BlockSys.dispose_helper().raw(),
+            signature: sig_dst_addr,
+            layout: 0u64,
+        }
+        std.ffi.MutPtr.from_raw<BlockDescriptor>(mem.raw).write(move desc)
+        let user_dispose = dispose ?? std.ffi.CFn.null<fn(Option<std.ffi.Ptr<u8>>) -> ()>()
+        let lit = BlockLiteral {
+            isa: BlockSys.stack_block_isa().raw(),
+            flags: BLOCK_FLAGS_OWNING,
+            reserved: 0u32,
+            invoke: invoke.raw(),
+            descriptor: mem.raw,
+            ctx,
+            user_dispose,
+        }
+        // Keep both `@c_fn` helpers reachable for their `@c_symbol` address lookups.
+        if false {
+            block_copy_helper(std.ffi.Ptr.null<u8>(), std.ffi.Ptr.null<u8>())
+            block_dispose_helper(lit)
+        }
+        match BlockSys.copy_literal(lit) {
+            .Some(kept) => {
+                let BlockRaw { raw: out } = kept
+                if out == 0u64 {
+                    BlockSys.free_desc(mem)
+                    .None
+                } else {
+                    .Some(ObjcBlock<Sig> { raw: out })
+                }
+            }
+            .None => {
+                BlockSys.free_desc(mem)
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+}
+
+/// Read the inline `ctx` word at byte offset 32 (`BLOCK_HEADER_BYTES`) of a block created by
+/// `block_new`. Traps if `block` is null, misaligned for `u64`, or wraps the address space.
+///
+/// Unsafe: `block` must point to a live block literal created by `block_new`.
+pub fn block_ctx(block: std.ffi.Ptr<u8>) -> u64 needs { std.Unsafe } {
+    objc_check(!block.is_null())
+    let addr: u64 = block.raw().checked_add(BLOCK_HEADER_BYTES) ?? 0u64
+    objc_check(addr != 0u64)
+    objc_check(addr % std.mem.align_of<u64>() == 0u64)
+    std.ffi.Ptr.from_raw<u64>(addr).read()
+}
 
 pub fn block_clone<Sig>(b: ObjcBlock<Sig>) -> ObjcBlock<Sig> needs { BlockRuntime } {
     ObjcBlock<Sig> { raw: copy_block_checked(b.raw) }

@@ -4,22 +4,19 @@ namespace objc;
 
 @target(os: "macos")
 pub extern service WeakTestOps {
-    @objc_class("NSObject")
-    fn nsobject_cls() -> ObjcClass;
-    @objc("alloc")
-    fn alloc_obj(cls: ObjcClass) -> Retained<AnyObj>;
-    @objc("init")
-    fn init_obj_raw(obj: Id<AnyObj>) -> Retained<AnyObj>;
+    fn alloc_obj(cls: ObjcClass, sel: ObjcSel) -> Retained<AnyObj> = "objc_msgSend"
+    fn init_obj_raw(obj: Id<AnyObj>, sel: ObjcSel) -> Retained<AnyObj> = "objc_msgSend"
 }
 
-priv fn alloc_live_nsobject() -> Retained<AnyObj> needs { WeakTestOps } {
+priv fn alloc_live_nsobject() -> Retained<AnyObj> needs { Runtime, WeakTestOps } {
     if std.os.target_os() == 1u8 {
-        let cls = WeakTestOps.nsobject_cls()
-        let raw_obj = WeakTestOps.alloc_obj(cls)
+        let cls = Runtime.get_class(std.ffi.cstr_static("NSObject")) ?? ObjcClass { raw: 0u64 }
+        objc_check(cls.raw != 0u64)
+        let raw_obj = WeakTestOps.alloc_obj(cls, Runtime.sel_register(std.ffi.cstr_static("alloc")))
         let Retained { raw } = raw_obj
         let id = Id<AnyObj> { raw }
         defer end_id<AnyObj>(move id)
-        WeakTestOps.init_obj_raw(id)
+        WeakTestOps.init_obj_raw(id, Runtime.sel_register(std.ffi.cstr_static("init")))
     } else {
         objc_check(false)
         Retained<AnyObj> { raw: 0u64 }

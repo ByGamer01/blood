@@ -1,0 +1,359 @@
+/// Tests for pure-Blood heap block construction (`block_new`, `block_ctx`) and `ObjcSuper` layout.
+namespace objc
+
+@target(os: "macos")
+pub extern service BlockTestOps {
+    @c_symbol("blood_objc_test_block_inc")
+    fn inc_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+    @c_symbol("blood_objc_test_block_zero_inc")
+    fn zero_inc_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+    @c_symbol("blood_objc_test_block_dispose")
+    fn dispose_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>
+    @c_symbol("blood_objc_test_block_dispose_null")
+    fn dispose_null_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>
+    fn new_obj(cls: ObjcClass, sel: ObjcSel) -> Retained<AnyObj> = "objc_msgSend"
+    fn add_op_block(q: Id<AnyObj>, sel: ObjcSel, b: ObjcBlock<fn() -> ()>) = "objc_msgSend"
+    fn send_void(q: Id<AnyObj>, sel: ObjcSel) = "objc_msgSend"
+    priv fn block_signature(b: ObjcBlock<fn() -> ()>) -> Option<BlockMem> = "_Block_signature"
+    priv fn block_layout(b: ObjcBlock<fn() -> ()>) -> Option<BlockMem> = "_Block_layout"
+    priv fn set_assoc(
+        obj: ObjcClass,
+        key: BlockMem,
+        val: Option<BlockMem>,
+        policy: u64,
+    ) = "objc_setAssociatedObject"
+    priv fn get_assoc(
+        obj: ObjcClass,
+        key: BlockMem,
+    ) -> Option<BlockMem> = "objc_getAssociatedObject"
+}
+
+priv fn zero_ctx_bump(slot: u64) needs { Runtime, BlockTestOps, std.Unsafe } {
+    if std.os.target_os() == 1u8 {
+        let .Some(cls) = Runtime.get_class(std.ffi.cstr_static("NSObject")) else {
+            objc_check(false)
+            return
+        }
+        let key = BlockMem { raw: BlockTestOps.dispose_null_cb().raw() }
+        let .Some(mem) = BlockTestOps.get_assoc(cls, key) else {
+            objc_check(false)
+            return
+        }
+        let cell = std.ffi.MutPtr.from_raw<u64>(mem.raw)
+        let prev = cell.read_at(slot)
+        cell.write_at(slot, prev + 1u64)
+    }
+}
+
+@target(os: "macos")
+@c_fn("blood_objc_test_block_inc")
+pub fn block_test_inc(blk: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe } {
+        let cell = std.ffi.MutPtr.from_raw<u64>(block_ctx(blk))
+        let prev = cell.read_at(0u64)
+        cell.write_at(0u64, prev + 1u64)
+    }
+}
+
+@target(os: "macos")
+@c_fn("blood_objc_test_block_zero_inc")
+pub fn block_test_zero_inc(blk: std.ffi.Ptr<u8>) {
+    provide { Runtime, BlockTestOps, std.Unsafe } {
+        objc_check(block_ctx(blk) == 0u64)
+        zero_ctx_bump(0u64)
+    }
+}
+
+@target(os: "macos")
+@c_fn("blood_objc_test_block_dispose")
+pub fn block_test_dispose(ctx: Option<std.ffi.Ptr<u8>>) {
+    let .Some(p) = ctx else {
+        objc_check(false)
+        return
+    }
+    provide { std.Unsafe } {
+        let cell = std.ffi.MutPtr.from_raw<u64>(p.raw())
+        let prev = cell.read_at(1u64)
+        cell.write_at(1u64, prev + 1u64)
+    }
+}
+
+@target(os: "macos")
+@c_fn("blood_objc_test_block_dispose_null")
+pub fn block_test_dispose_null(ctx: Option<std.ffi.Ptr<u8>>) {
+    objc_check(ctx is .None)
+    provide { Runtime, BlockTestOps, std.Unsafe } {
+        zero_ctx_bump(1u64)
+    }
+}
+
+test "BlockDescriptor, BlockLiteral, and ObjcSuper match 64-bit Darwin ABI layout" {
+    assert std.mem.size_of<BlockDescriptor>() == 48u64
+    assert std.mem.align_of<BlockDescriptor>() == 8u64
+    assert std.mem.size_of<BlockLiteral>() == 48u64
+    assert std.mem.align_of<BlockLiteral>() == 8u64
+    assert std.mem.size_of<ObjcSuper>() == 16u64
+    assert std.mem.align_of<ObjcSuper>() == 8u64
+}
+
+test "block_new and ObjcSuper.new return None on null inputs" {
+    provide { TryRuntime, BlockSys, NoopBlockRuntime, std.Unsafe } {
+        let null_cb = std.ffi.CFn.null<fn(std.ffi.Ptr<u8>) -> ()>()
+        let maybe_blk: Option<ObjcBlock<fn() -> ()>> = block_new(
+            null_cb,
+            0u64,
+            .None,
+            std.ffi.cstr_static("v8@?0"),
+        )
+        match move maybe_blk {
+            .Some(b) => {
+                block_release(move b)
+                assert false
+            }
+            .None => {}
+        }
+
+        let null_id = Id<AnyObj> { raw: 0u64 }
+        let live_id = Id<AnyObj> { raw: 8u64 }
+        assert ObjcSuper.new<AnyObj>(null_id, ObjcClass { raw: 16u64 }) is .None
+        assert ObjcSuper.new<AnyObj>(live_id, ObjcClass { raw: 0u64 }) is .None
+        if std.os.target_os() == 1u8 {
+            assert ObjcSuper.new<AnyObj>(live_id, ObjcClass { raw: 16u64 }) is .Some(_)
+        } else {
+            assert ObjcSuper.new<AnyObj>(live_id, ObjcClass { raw: 16u64 }) is .None
+        }
+        let Id { raw: r0 } = null_id
+        let Id { raw: r1 } = live_id
+        let _ = r0 + r1
+    }
+}
+
+test "live Darwin block_new runs on NSOperationQueue and reads inline ctx" {
+    if std.os.target_os() == 1u8 {
+        if false { block_test_inc(std.ffi.Ptr.null<u8>()) }
+        provide {
+            Runtime,
+            TryRuntime,
+            ArcRuntime,
+            DarwinArc,
+            BlockSys,
+            DarwinBlockRuntime,
+            BlockTestOps,
+            std.Unsafe,
+        } {
+            let pool = push_pool_raw()
+            defer pop_pool(move pool)
+            let cell_mem = BlockSys.alloc_desc(2u64, 8u64) ?? BlockMem { raw: 0u64 }
+            assert cell_mem.raw != 0u64
+            defer BlockSys.free_desc(cell_mem)
+            let cell = std.ffi.Ptr.from_raw<u64>(cell_mem.raw)
+
+            let maybe_b: Option<ObjcBlock<fn() -> ()>> = block_new(
+                BlockTestOps.inc_cb(),
+                cell_mem.raw,
+                .None,
+                std.ffi.cstr_static("v8@?0"),
+            )
+            let b = match move maybe_b {
+                .Some(blk) => blk
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            defer block_release(move b)
+            assert block_ctx(std.ffi.Ptr.from_raw<u8>(b.raw)) == cell_mem.raw
+
+            let q_cls = Runtime.get_class(std.ffi.cstr_static("NSOperationQueue"))
+                ?? ObjcClass { raw: 0u64 }
+            assert q_cls.raw != 0u64
+            let new_sel = Runtime.sel_register(std.ffi.cstr_static("new"))
+            let add_sel = Runtime.sel_register(std.ffi.cstr_static("addOperationWithBlock:"))
+            let wait_sel = Runtime.sel_register(
+                std.ffi.cstr_static("waitUntilAllOperationsAreFinished"),
+            )
+            let q = BlockTestOps.new_obj(q_cls, new_sel)
+            defer release<AnyObj>(move q)
+
+            with_id<AnyObj, ()>(q) { id =>
+                BlockTestOps.add_op_block(id, add_sel, b)
+                BlockTestOps.send_void(id, wait_sel)
+            }
+            assert cell.read_at(0u64) == 1u64
+
+            with_id<AnyObj, ()>(q) { id =>
+                BlockTestOps.add_op_block(id, add_sel, b)
+                BlockTestOps.send_void(id, wait_sel)
+            }
+            assert cell.read_at(0u64) == 2u64
+        }
+    } else {
+        assert std.os.target_os() != 1u8
+    }
+}
+
+test "live Darwin block_clone shares heap block and runs dispose once on final release" {
+    if std.os.target_os() == 1u8 {
+        if false {
+            block_test_inc(std.ffi.Ptr.null<u8>())
+            block_test_zero_inc(std.ffi.Ptr.null<u8>())
+            block_test_dispose(.None)
+            block_test_dispose_null(.None)
+        }
+        provide {
+            Runtime,
+            TryRuntime,
+            ArcRuntime,
+            DarwinArc,
+            BlockSys,
+            DarwinBlockRuntime,
+            BlockTestOps,
+            std.Unsafe,
+        } {
+            let cell_mem = BlockSys.alloc_desc(2u64, 8u64) ?? BlockMem { raw: 0u64 }
+            assert cell_mem.raw != 0u64
+            defer BlockSys.free_desc(cell_mem)
+            let cell = std.ffi.Ptr.from_raw<u64>(cell_mem.raw)
+
+            let maybe_b1: Option<ObjcBlock<fn() -> ()>> = block_new(
+                BlockTestOps.inc_cb(),
+                cell_mem.raw,
+                .Some(BlockTestOps.dispose_cb()),
+                std.ffi.cstr_static("v8@?0"),
+            )
+            let b1 = match move maybe_b1 {
+                .Some(blk) => blk
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert cell.read_at(1u64) == 0u64
+
+            let b2 = block_clone(b1)
+            assert b2.raw == b1.raw
+
+            block_release(move b1)
+            assert cell.read_at(1u64) == 0u64
+
+            block_release(move b2)
+            assert cell.read_at(1u64) == 1u64
+
+            // Zero-ctx block: observe both synchronous invocation and dispose receiving None.
+            let zero_mem = BlockSys.alloc_desc(2u64, 8u64) ?? BlockMem { raw: 0u64 }
+            assert zero_mem.raw != 0u64
+            defer BlockSys.free_desc(zero_mem)
+            let zero_cell = std.ffi.Ptr.from_raw<u64>(zero_mem.raw)
+            let ns_cls = Runtime.get_class(std.ffi.cstr_static("NSObject"))
+                ?? ObjcClass { raw: 0u64 }
+            assert ns_cls.raw != 0u64
+            let assoc_key = BlockMem { raw: BlockTestOps.dispose_null_cb().raw() }
+            // OBJC_ASSOCIATION_ASSIGN (0): stores the raw pointer without retaining or releasing.
+            BlockTestOps.set_assoc(ns_cls, assoc_key, .Some(zero_mem), 0u64)
+            defer BlockTestOps.set_assoc(ns_cls, assoc_key, .None, 0u64)
+
+            let maybe_zero: Option<ObjcBlock<fn() -> ()>> = block_new(
+                BlockTestOps.zero_inc_cb(),
+                0u64,
+                .Some(BlockTestOps.dispose_null_cb()),
+                std.ffi.cstr_static("v8@?0"),
+            )
+            let zero_blk = match move maybe_zero {
+                .Some(blk) => blk
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert block_ctx(std.ffi.Ptr.from_raw<u8>(zero_blk.raw)) == 0u64
+            {
+                let pool = push_pool_raw()
+                defer pop_pool(move pool)
+                let op_cls = Runtime.get_class(std.ffi.cstr_static("NSBlockOperation"))
+                    ?? ObjcClass { raw: 0u64 }
+                assert op_cls.raw != 0u64
+                let op = BlockTestOps.new_obj(
+                    op_cls,
+                    Runtime.sel_register(std.ffi.cstr_static("new")),
+                )
+                defer release<AnyObj>(move op)
+                let add_sel = Runtime.sel_register(std.ffi.cstr_static("addExecutionBlock:"))
+                let start_sel = Runtime.sel_register(std.ffi.cstr_static("start"))
+                with_id<AnyObj, ()>(op) { id =>
+                    BlockTestOps.add_op_block(id, add_sel, zero_blk)
+                    BlockTestOps.send_void(id, start_sel)
+                }
+            }
+            assert zero_cell.read_at(0u64) == 1u64
+            assert zero_cell.read_at(1u64) == 0u64
+            block_release(move zero_blk)
+            assert zero_cell.read_at(1u64) == 1u64
+        }
+    } else {
+        assert std.os.target_os() != 1u8
+    }
+}
+
+test "live Darwin block_new copies non-static arena CStr signature and zeroes layout" {
+    if std.os.target_os() == 1u8 {
+        if false {
+            block_test_inc(std.ffi.Ptr.null<u8>())
+            block_test_dispose(.None)
+        }
+        provide {
+            TryRuntime,
+            BlockSys,
+            DarwinBlockRuntime,
+            BlockTestOps,
+            std.Unsafe,
+        } {
+            let cell_mem = BlockSys.alloc_desc(2u64, 8u64) ?? BlockMem { raw: 0u64 }
+            assert cell_mem.raw != 0u64
+            defer BlockSys.free_desc(cell_mem)
+            let cell = std.ffi.Ptr.from_raw<u64>(cell_mem.raw)
+
+            let maybe_b: Option<ObjcBlock<fn() -> ()>> = provide { std.mem.Arena } {
+                let sig = std.ffi.CStr.from_str("v8@?0")?
+                block_new(
+                    BlockTestOps.inc_cb(),
+                    cell_mem.raw,
+                    .Some(BlockTestOps.dispose_cb()),
+                    sig,
+                )
+            }
+            let b: ObjcBlock<fn() -> ()> = match move maybe_b {
+                .Some(blk) => blk
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            // The arena CStr is now retired; the block descriptor must hold its own copy.
+            let lit = std.ffi.Ptr.from_raw<BlockLiteral>(b.raw).read()
+            assert lit.descriptor != 0u64
+            let desc = std.ffi.Ptr.from_raw<BlockDescriptor>(lit.descriptor).read()
+            assert desc.size == 48u64
+            assert desc.signature == lit.descriptor + 48u64
+            assert desc.layout == 0u64
+            assert BlockTestOps.block_layout(b) is .None
+            let .Some(rt_sig) = BlockTestOps.block_signature(b) else {
+                block_release(move b)
+                assert false
+                return
+            }
+            assert rt_sig.raw == desc.signature
+            let sig_ptr = std.ffi.Ptr.from_raw<u8>(rt_sig.raw)
+            assert sig_ptr.read_at(0u64) == 'v'
+            assert sig_ptr.read_at(1u64) == '8'
+            assert sig_ptr.read_at(2u64) == '@'
+            assert sig_ptr.read_at(3u64) == '?'
+            assert sig_ptr.read_at(4u64) == '0'
+            assert sig_ptr.read_at(5u64) == 0u8
+
+            block_release(move b)
+            assert cell.read_at(1u64) == 1u64
+        }
+    } else {
+        assert std.os.target_os() != 1u8
+    }
+}

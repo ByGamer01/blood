@@ -24,19 +24,9 @@ Package {
             "object_getClass",
             "protocol_getName",
             "pthread_main_np",
+            "_NSConcreteStackBlock",
             "_dispatch_main_q",
             "dispatch_async_f",
-            "NSException",
-            "NSObject",
-            "NSString",
-            "alloc",
-            "init",
-            "magicNumber",
-            "new",
-            "raise:format:",
-            "setTag:",
-            "stringWithUTF8String:",
-            "tag",
         ]
         macos: Link {
             frameworks: ["Foundation"]

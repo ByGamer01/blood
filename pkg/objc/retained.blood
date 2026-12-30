@@ -74,7 +74,7 @@ priv fn retain_raw_checked<T>(raw: u64) -> Retained<T> needs { ObjcArc } {
 
 priv fn end_id<T>(move id: Id<T>) { let Id { raw } = id; let _ = raw }
 
-/// Discharge a linear autoreleased `Id<T>` returned directly from an `@objc` call.
+/// Discharge a linear autoreleased `Id<T>` returned directly from an Objective-C call.
 /// Cannot be called on a view-borrowed `Id<T>` inside `with_id` (requires `move`).
 pub fn end_autoreleased<T>(move id: Id<T>) needs { AutoreleasePool } { end_id<T>(move id) }
 
@@ -230,4 +230,6 @@ impl Sendable for MtlTexture { fn _sendable_seal(x: Self) -> SendableSeal { Send
 impl Sendable for NsUrl { fn _sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
 impl Sendable for DispatchQueue { fn _sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
 impl ImmutableCopySendable for NsString { fn _copy_sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
-impl ImmutableCopySendable for NsData { fn _copy_sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
+impl ImmutableCopySendable for NsData {
+    fn _copy_sendable_seal(x: Self) -> SendableSeal { SendableSeal {} }
+}
