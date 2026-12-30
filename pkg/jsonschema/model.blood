@@ -22,7 +22,8 @@ pub enum FormatMode {
     Assert,
 }
 
-/// Compilation and evaluation limits for [[compile]] and [[validate]].
+/// Compilation and evaluation limits for [[Schema.compile]], [[Registry.compile]],
+/// and [[Schema.validate]].
 @derive(Copy, Eq, Show)
 pub struct Options {
     pub dialect: Dialect = .Draft2020_12
@@ -30,6 +31,10 @@ pub struct Options {
     pub max_depth: u64 = 128
     pub max_nodes: u64 = 32_768
     pub max_steps: u64 = 250_000
+    /// Maximum violations collected by [[Schema.validate]] before stopping early.
+    pub max_violations: u64 = 64
+    /// Soft byte cap on collected violation text (always retains at least one violation).
+    pub max_violation_bytes: u64 = 1_048_576
 }
 
 /// Caller-supplied in-memory map of external schema resources (no network or file I/O).
@@ -47,12 +52,6 @@ pub fn Registry.insert(mut r: Registry, move uri: str, move schema: std.json.Val
     r.entries.insert(move uri, move schema)
 }
 
-/// Parses `text` as JSON and registers it under `uri`.
-pub fn Registry.insert_str(mut r: Registry, move uri: str, text: str) fails { std.json.Bad } {
-    let val = std.json.Value.parse(text)?
-    r.entries.insert(move uri, move val)
-}
-
 /// Number of registered external schema documents.
 pub fn Registry.len(r: Registry) -> u64 {
     r.entries.len()
@@ -60,8 +59,7 @@ pub fn Registry.len(r: Registry) -> u64 {
 
 /// Why a schema failed to compile.
 @derive(Copy, Eq, Show)
-pub enum CompileError.Kind {
-    InvalidJson,
+pub enum Error.Kind {
     InvalidSchema,
     InvalidKeyword,
     InvalidPattern,
@@ -71,15 +69,15 @@ pub enum CompileError.Kind {
     LimitExceeded,
 }
 
-/// Error raised by [[compile]], [[compile_str]], and [[compile_with_registry]].
+/// Error raised by [[Schema.compile]] and [[Registry.compile]].
 @derive(Eq)
-pub struct CompileError {
-    pub kind: CompileError.Kind
+pub struct Error {
+    pub kind: Error.Kind
     pub pointer: str
     pub message: str
 }
 
-impl std.Show for CompileError {
+impl std.Show for Error {
     fn show(e: Self, mut s: str) {
         if e.pointer.len() > 0 {
             s.push(e.pointer)
@@ -90,7 +88,7 @@ impl std.Show for CompileError {
     }
 }
 
-/// One validation failure recorded by [[validate]].
+/// One validation failure recorded by [[Schema.validate]].
 @derive(Eq, Show)
 pub struct Violation {
     pub instance_pointer: str
@@ -99,14 +97,14 @@ pub struct Violation {
     pub message: str
 }
 
-/// Which evaluation budget stopped [[validate]].
+/// Which evaluation budget stopped [[Schema.validate]].
 @derive(Copy, Eq, Show)
 pub enum LimitKind {
     Depth,
     Steps,
 }
 
-/// Outcome of validating a JSON instance against a [[Compiled]] schema.
+/// Outcome of validating a JSON instance against a [[Schema]].
 @derive(Eq, Show)
 pub enum Verdict {
     Valid,
@@ -114,18 +112,10 @@ pub enum Verdict {
     LimitExceeded { kind: LimitKind },
 }
 
-pub fn Verdict.is_valid(v: Verdict) -> bool {
-    v is .Valid
-}
-
-/// Sealed index into a [[Compiled]] schema's flat node arena.
-@derive(Copy, Eq, Ord, Show)
-pub struct SchemaId {
+/// Internal index into a [[Schema]]'s flat node arena.
+@derive(Copy, Eq, Ord)
+priv struct SchemaId {
     priv raw: u32
-}
-
-pub fn SchemaId.index(id: SchemaId) -> u64 {
-    id.raw.to_u64()
 }
 
 /// Bitmask of the 7 JSON Schema primitive types.
@@ -151,8 +141,6 @@ priv struct PatternProp {
 }
 
 /// Compiled `$dynamicRef` (Draft 2020-12 section 8.2.3.2).
-/// `anchor` is `.Some(name)` only when the initially resolved target declares
-/// a matching `$dynamicAnchor`; otherwise evaluation always jumps to `initial`.
 priv struct DynamicRef {
     priv initial: SchemaId
     priv anchor: Option<str>
@@ -162,14 +150,14 @@ priv struct DynamicRef {
 priv struct Resource {
     priv base_uri: str
     priv doc_idx: u32
-    priv root_ptr: str
-    priv anchors: std.BTreeMap<str, str>
-    priv dynamic_anchors: std.BTreeMap<str, str>
+    priv root_ptr: u32
+    priv anchors: std.BTreeMap<str, u32>
+    priv dynamic_anchors: std.BTreeMap<str, u32>
     priv dynamic_targets: std.BTreeMap<str, SchemaId>
 }
 
 priv struct Node {
-    priv pointer: str
+    priv ptr_id: u32
     priv resource_id: u32 = 0u32
     priv kind: BoolSchema = .Object
     /// `0` means no `type` constraint; otherwise bitmask of `TY_*`.
@@ -198,7 +186,7 @@ priv struct Node {
     priv max_items: Option<u64> = .None
     priv unique_items: bool = false
     priv unevaluated_items: Option<SchemaId> = .None
-    // Object
+    // Object (properties is sorted by key for O(log P) lookup)
     priv min_properties: Option<u64> = .None
     priv max_properties: Option<u64> = .None
     priv required: Vec<str> = []
@@ -223,20 +211,14 @@ priv struct Node {
     priv dynamic_ref_raw: Option<str> = .None
 }
 
-/// A compiled, immutable, reusable JSON Schema ready for [[validate]].
-pub struct Compiled {
+/// A compiled, immutable, reusable JSON Schema ready for [[Schema.validate]]
+/// and [[Schema.is_valid]].
+pub struct Schema {
     priv root: SchemaId
     priv nodes: Vec<Node>
+    priv ptrs: PtrArena
     priv resources: Vec<Resource>
     priv matchers: Vec<regex.Matcher>
     priv options: Options
     priv has_dynamic_ref: bool
-}
-
-pub fn Compiled.root(c: Compiled) -> SchemaId {
-    c.root
-}
-
-pub fn Compiled.node_count(c: Compiled) -> u64 {
-    c.nodes.len()
 }

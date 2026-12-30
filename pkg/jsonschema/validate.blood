@@ -1,11 +1,14 @@
 /// Draft 2020-12 (and OpenAPI 3.0 dialect) JSON Schema evaluator.
 ///
-/// Tracks annotations only when an enclosing node uses `unevaluatedProperties`
-/// or `unevaluatedItems` (`AnnMode.Track`); otherwise skips annotation inserts
-/// and short-circuits `anyOf` on the first match (`AnnMode.Skip`).
+/// - Reuses one `path_buf` for instance JSON Pointers (only mutated in `.Collect`
+///   mode) and caps collected violations (`max_violations`, `max_violation_bytes`).
+/// - Tracks annotations only inside an enclosing `unevaluatedProperties` or
+///   `unevaluatedItems` (`AnnMode.Track`), short-circuiting `anyOf` otherwise.
+/// - Checks `uniqueItems` in O(n log n) via canonical keys in a `std.BTreeSet`.
+/// - Scans `Object { keys, values }` directly by index with binary search over
+///   sorted `node.properties` (no O(n^2) `Value.get_view` loops).
 namespace jsonschema
 
-/// Annotations produced while evaluating one schema node against one instance.
 priv struct EvalAnn {
     priv props: std.BTreeSet<str>
     priv all_props: bool = false
@@ -44,7 +47,12 @@ priv fn ann_merge(mut dst: EvalAnn, src: EvalAnn) {
 priv struct EvalState {
     priv steps_left: u64
     priv max_depth: u64
+    priv max_violations: u64
+    priv max_violation_bytes: u64
+    priv violation_bytes: u64 = 0
+    priv stop_collect: bool = false
     priv limit_hit: Option<LimitKind> = .None
+    priv path_buf: std.text.Builder
     priv dyn_scope: Vec<u32> = []
 }
 
@@ -60,16 +68,23 @@ priv enum AnnMode {
     Track,
 }
 
-/// Validates `instance` against `schema`.
-pub fn validate(schema: Compiled, instance: std.json.Value) -> Verdict {
-    let st = EvalState {
-        steps_left: schema.options.max_steps,
-        max_depth: schema.options.max_depth,
+priv fn state_new(opts: Options) -> EvalState {
+    EvalState {
+        steps_left: opts.max_steps,
+        max_depth: opts.max_depth,
+        max_violations: std.num.max<u64>(opts.max_violations, 1),
+        max_violation_bytes: opts.max_violation_bytes,
+        path_buf: std.text.Builder.new(),
     }
+}
+
+/// Validates `instance` against `schema`.
+pub fn Schema.validate(schema: Schema, instance: std.json.Value) -> Verdict {
+    let st = state_new(schema.options)
     let violations: Vec<Violation> = []
     let ann = ann_new()
     let ok = eval_node(
-        schema, schema.root, instance, "", 0, .Collect, .Skip, mut st, mut violations, mut ann,
+        schema, schema.root, instance, 0, .Collect, .Skip, mut st, mut violations, mut ann,
     )
     if st.limit_hit is .Some(kind) {
         return .LimitExceeded { kind }
@@ -81,42 +96,94 @@ pub fn validate(schema: Compiled, instance: std.json.Value) -> Verdict {
     }
 }
 
-/// Parses `instance_json` and validates it against `schema`.
-pub fn validate_str(schema: Compiled, instance_json: str) -> Verdict fails { std.json.Bad } {
-    let val = std.json.Value.parse(instance_json)?
-    validate(schema, val)
-}
-
-/// Convenience predicate returning `true` only when [[validate]] returns `.Valid`.
-pub fn is_valid(schema: Compiled, instance: std.json.Value) -> bool {
-    let st = EvalState {
-        steps_left: schema.options.max_steps,
-        max_depth: schema.options.max_depth,
-    }
+/// Returns `true` only when [[Schema.validate]] would return `.Valid`.
+pub fn Schema.is_valid(schema: Schema, instance: std.json.Value) -> bool {
+    let st = state_new(schema.options)
     let violations: Vec<Violation> = []
     let ann = ann_new()
     let ok = eval_node(
-        schema, schema.root, instance, "", 0, .Quiet, .Skip, mut st, mut violations, mut ann,
+        schema, schema.root, instance, 0, .Quiet, .Skip, mut st, mut violations, mut ann,
     )
     ok && (st.limit_hit is .None)
 }
 
+/// Returns `true` when evaluation should abort immediately after a failure.
+priv fn should_bail(mode: RecordMode, st: EvalState) -> bool {
+    (mode is .Quiet) || st.stop_collect || (st.limit_hit is .Some(_))
+}
+
 priv fn record(
+    c: Schema,
     mode: RecordMode,
+    mut st: EvalState,
     mut out: Vec<Violation>,
-    inst_ptr: str,
     node: Node,
     keyword: str,
     message: str,
 ) {
-    if mode is .Collect {
-        out.push(Violation {
-            instance_pointer: inst_ptr.clone(),
-            schema_pointer: node.pointer.clone(),
-            keyword: keyword.clone(),
-            message: message.clone(),
-        })
+    if !(mode is .Collect) || st.stop_collect {
+        return
     }
+    let inst_ptr = st.path_buf.to_str()
+    let schema_ptr = ptr_format(c.ptrs, node.ptr_id)
+    let added = inst_ptr.len() + schema_ptr.len() + keyword.len() + message.len()
+    out.push(Violation {
+        instance_pointer: inst_ptr,
+        schema_pointer: schema_ptr,
+        keyword: keyword.clone(),
+        message: message.clone(),
+    })
+    st.violation_bytes = st.violation_bytes.checked_add(added) ?? std.u64.MAX
+    if out.len() >= st.max_violations || st.violation_bytes >= st.max_violation_bytes {
+        st.stop_collect = true
+    }
+}
+
+priv fn eval_child_token(
+    c: Schema,
+    id: SchemaId,
+    val: std.json.Value,
+    token: str,
+    depth: u64,
+    mode: RecordMode,
+    mut st: EvalState,
+    mut out: Vec<Violation>,
+) -> bool {
+    let saved = st.path_buf.len()
+    let pushed = mode is .Collect
+    if pushed {
+        push_pointer_token(mut st.path_buf, token)
+    }
+    let sub_ann = ann_new()
+    let ok = eval_node(c, id, val, depth + 1, mode, .Skip, mut st, mut out, mut sub_ann)
+    if pushed {
+        st.path_buf.truncate(saved)
+    }
+    ok
+}
+
+priv fn eval_child_index(
+    c: Schema,
+    id: SchemaId,
+    val: std.json.Value,
+    idx: u64,
+    depth: u64,
+    mode: RecordMode,
+    mut st: EvalState,
+    mut out: Vec<Violation>,
+) -> bool {
+    let saved = st.path_buf.len()
+    let pushed = mode is .Collect
+    if pushed {
+        st.path_buf.push_byte('/')
+        st.path_buf.push_u64(idx)
+    }
+    let sub_ann = ann_new()
+    let ok = eval_node(c, id, val, depth + 1, mode, .Skip, mut st, mut out, mut sub_ann)
+    if pushed {
+        st.path_buf.truncate(saved)
+    }
+    ok
 }
 
 priv fn matches_type_mask(mask: u8, val: std.json.Value) -> bool {
@@ -140,9 +207,8 @@ priv fn matches_type_mask(mask: u8, val: std.json.Value) -> bool {
     }
 }
 
-priv fn resolve_dynamic_target(c: Compiled, scope: [u32], dr: DynamicRef) -> SchemaId {
+priv fn resolve_dynamic_target(c: Schema, scope: [u32], dr: DynamicRef) -> SchemaId {
     if dr.anchor is .Some(name) {
-        // Outermost resource in dynamic scope defining `$dynamicAnchor` wins.
         for i in 0..scope.len() {
             let rid = scope[i].to_u64()
             if c.resources[rid].dynamic_targets.get_cloned(name) is .Some(tid) {
@@ -153,11 +219,38 @@ priv fn resolve_dynamic_target(c: Compiled, scope: [u32], dr: DynamicRef) -> Sch
     dr.initial
 }
 
+priv fn find_sorted_prop(props: [(str, SchemaId)], key: str) -> Option<SchemaId> {
+    let lo: u64 = 0
+    let hi: u64 = props.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match props[mid].0.cmp(key) {
+            .Equal => return .Some(props[mid].1),
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+priv fn find_sorted_str(items: [str], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match items[mid].cmp(key) {
+            .Equal => return .Some(mid),
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
 priv fn eval_node(
-    c: Compiled,
+    c: Schema,
     id: SchemaId,
     val: std.json.Value,
-    inst_ptr: str,
     depth: u64,
     mode: RecordMode,
     parent_ann_mode: AnnMode,
@@ -166,6 +259,9 @@ priv fn eval_node(
     mut ann: EvalAnn,
 ) -> bool {
     if st.limit_hit is .Some(_) {
+        return false
+    }
+    if (mode is .Collect) && st.stop_collect {
         return false
     }
     if depth > st.max_depth {
@@ -199,7 +295,7 @@ priv fn eval_node(
     match node.kind {
         .AlwaysTrue => return true,
         .AlwaysFalse => {
-            record(mode, mut out, inst_ptr, node, "false", "schema is false")
+            record(c, mode, mut st, mut out, node, "false", "schema is false")
             return false
         },
         .Object => (),
@@ -210,22 +306,21 @@ priv fn eval_node(
         || (node.unevaluated_items is .Some(_))
     let amode: AnnMode = if needs_ann { .Track } else { .Skip }
 
-    // OpenAPI 3.0 `nullable: true` permits `null` when a `type` is set.
     let mut_ok: bool = true
     if node.type_mask != 0u8 {
         let null_ok = node.nullable_30 && (val is .Null)
         if !null_ok && !matches_type_mask(node.type_mask, val) {
-            record(mode, mut out, inst_ptr, node, "type", "value has wrong type")
+            record(c, mode, mut st, mut out, node, "type", "value has wrong type")
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
     if node.const_value is .Some(cv) {
         if !json_equal(val, cv) {
-            record(mode, mut out, inst_ptr, node, "const", "value does not match const")
+            record(c, mode, mut st, mut out, node, "const", "value does not match const")
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
@@ -236,80 +331,74 @@ priv fn eval_node(
             false
         }
         if !hit {
-            record(mode, mut out, inst_ptr, node, "enum", "value is not in enum")
+            record(c, mode, mut st, mut out, node, "enum", "value is not in enum")
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
-    // Type-specific keywords
     if val is .Number { value } {
-        if !eval_number(node, value.text, inst_ptr, mode, mut out) {
+        if !eval_number(c, node, value.text, mode, mut st, mut out) {
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     } else if val is .Str { value } {
-        if !eval_string(c, node, value, inst_ptr, mode, mut out) {
+        if !eval_string(c, node, value, mode, mut st, mut out) {
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
-    } else if val.is_array() {
-        if !eval_array(c, node, val, inst_ptr, depth, mode, amode, mut st, mut out, mut ann) {
+    } else if val is .List { items } {
+        if !eval_array(c, node, items, depth, mode, amode, mut st, mut out, mut ann) {
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
-    } else if val.is_object() {
-        if !eval_object(c, node, val, inst_ptr, depth, mode, amode, mut st, mut out, mut ann) {
+    } else if val is .Object { keys, values } {
+        if !eval_object(c, node, val, keys, values, depth, mode, amode, mut st, mut out, mut ann) {
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
-    // `$ref` (sibling keywords are also evaluated per Draft 2020-12).
     if node.ref_target is .Some(tid) {
         let sub_ann = ann_new()
-        if eval_node(c, tid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
+        if eval_node(c, tid, val, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
             if amode is .Track { ann_merge(mut ann, sub_ann) }
         } else {
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
-    // `$dynamicRef` (Draft 2020-12 section 8.2.3.2).
     if node.dynamic_ref is .Some(dr) {
         let tid = resolve_dynamic_target(c, st.dyn_scope.view_of(), dr)
         let sub_ann = ann_new()
-        if eval_node(c, tid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
+        if eval_node(c, tid, val, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
             if amode is .Track { ann_merge(mut ann, sub_ann) }
         } else {
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
-    // `allOf`
     for i in 0..node.all_of.len() {
         let sub_ann = ann_new()
         if eval_node(
-            c, node.all_of[i], val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann,
+            c, node.all_of[i], val, depth + 1, mode, amode, mut st, mut out, mut sub_ann,
         ) {
             if amode is .Track { ann_merge(mut ann, sub_ann) }
         } else {
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
-    // `anyOf` (short-circuits on first match unless tracking annotations for `unevaluated*`).
     if node.any_of.len() > 0 {
         let any_hit: bool = false
         let dummy: Vec<Violation> = []
         for i in 0..node.any_of.len() {
             let sub_ann = ann_new()
             if eval_node(
-                c, node.any_of[i], val, inst_ptr, depth + 1,
-                .Quiet, amode, mut st, mut dummy, mut sub_ann,
+                c, node.any_of[i], val, depth + 1, .Quiet, amode, mut st, mut dummy, mut sub_ann,
             ) {
                 any_hit = true
                 if amode is .Track {
@@ -318,18 +407,18 @@ priv fn eval_node(
                     break
                 }
             }
+            if st.limit_hit is .Some(_) { return false }
         }
         if !any_hit {
             record(
-                mode, mut out, inst_ptr, node, "anyOf",
+                c, mode, mut st, mut out, node, "anyOf",
                 "value did not match any branch of anyOf",
             )
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
-    // `oneOf`
     if node.one_of.len() > 0 {
         let hits: u64 = 0
         let matched_ann = ann_new()
@@ -337,8 +426,7 @@ priv fn eval_node(
         for i in 0..node.one_of.len() {
             let sub_ann = ann_new()
             if eval_node(
-                c, node.one_of[i], val, inst_ptr, depth + 1,
-                .Quiet, amode, mut st, mut dummy, mut sub_ann,
+                c, node.one_of[i], val, depth + 1, .Quiet, amode, mut st, mut dummy, mut sub_ann,
             ) {
                 hits += 1
                 if hits == 1 {
@@ -347,82 +435,70 @@ priv fn eval_node(
                     break
                 }
             }
+            if st.limit_hit is .Some(_) { return false }
         }
         if hits == 1 {
             if amode is .Track { ann_merge(mut ann, matched_ann) }
         } else {
             record(
-                mode, mut out, inst_ptr, node, "oneOf",
+                c, mode, mut st, mut out, node, "oneOf",
                 "value must match exactly one branch of oneOf",
             )
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
 
-    // `not` (annotations from `not` are always discarded per Draft 2020-12).
     if node.not_schema is .Some(nid) {
         let dummy: Vec<Violation> = []
         let sub_ann = ann_new()
-        if eval_node(
-            c, nid, val, inst_ptr, depth + 1, .Quiet, .Skip, mut st, mut dummy, mut sub_ann,
-        ) {
-            record(mode, mut out, inst_ptr, node, "not", "value must not match 'not' schema")
+        if eval_node(c, nid, val, depth + 1, .Quiet, .Skip, mut st, mut dummy, mut sub_ann) {
+            record(c, mode, mut st, mut out, node, "not", "value must not match 'not' schema")
             mut_ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
+        if st.limit_hit is .Some(_) { return false }
     }
 
-    // `if` / `then` / `else`
     if node.if_schema is .Some(iid) {
         let dummy: Vec<Violation> = []
         let if_ann = ann_new()
         let cond = eval_node(
-            c, iid, val, inst_ptr, depth + 1, .Quiet, amode, mut st, mut dummy, mut if_ann,
+            c, iid, val, depth + 1, .Quiet, amode, mut st, mut dummy, mut if_ann,
         )
+        if st.limit_hit is .Some(_) { return false }
         if cond {
             if amode is .Track { ann_merge(mut ann, if_ann) }
             if node.then_schema is .Some(tid) {
                 let then_ann = ann_new()
-                if eval_node(
-                    c, tid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut then_ann,
-                ) {
+                if eval_node(c, tid, val, depth + 1, mode, amode, mut st, mut out, mut then_ann) {
                     if amode is .Track { ann_merge(mut ann, then_ann) }
                 } else {
                     mut_ok = false
-                    if mode is .Quiet { return false }
+                    if should_bail(mode, st) { return false }
                 }
             }
         } else if node.else_schema is .Some(eid) {
             let else_ann = ann_new()
-            if eval_node(
-                c, eid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut else_ann,
-            ) {
+            if eval_node(c, eid, val, depth + 1, mode, amode, mut st, mut out, mut else_ann) {
                 if amode is .Track { ann_merge(mut ann, else_ann) }
             } else {
                 mut_ok = false
-                if mode is .Quiet { return false }
+                if should_bail(mode, st) { return false }
             }
         }
     }
 
-    // `unevaluatedItems` (runs after all in-place applicators and references).
-    if val.is_array() {
+    if val is .List { items } {
         if node.unevaluated_items is .Some(uid) {
             if !ann.all_items {
-                let n = val.len()
-                for i in 0..n {
+                for i in 0..items.len() {
                     if !ann.items.contains(i) {
-                        if val.at_view(i) is .Some(elem) {
-                            let sub_ann = ann_new()
-                            let eptr = pointer_child(inst_ptr, "${i}")
-                            if !eval_node(
-                                c, uid, elem, eptr, depth + 1,
-                                mode, .Skip, mut st, mut out, mut sub_ann,
-                            ) {
-                                mut_ok = false
-                                if mode is .Quiet { return false }
-                            }
+                        if !eval_child_index(
+                            c, uid, items.get(i), i, depth, mode, mut st, mut out,
+                        ) {
+                            mut_ok = false
+                            if should_bail(mode, st) { return false }
                         }
                     }
                 }
@@ -431,24 +507,18 @@ priv fn eval_node(
         }
     }
 
-    // `unevaluatedProperties` (runs after all in-place applicators and references).
-    if val.is_object() {
+    if val is .Object { keys, values } {
         if node.unevaluated_properties is .Some(uid) {
             if !ann.all_props {
-                let keys = sorted_object_keys(val)
-                for i in 0..keys.len() {
-                    let k = keys[i]
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let k = keys.get(i)
                     if !ann.props.contains(k) {
-                        if val.get_view(k) is .Some(pv) {
-                            let sub_ann = ann_new()
-                            let kptr = pointer_child(inst_ptr, k)
-                            if !eval_node(
-                                c, uid, pv, kptr, depth + 1,
-                                mode, .Skip, mut st, mut out, mut sub_ann,
-                            ) {
-                                mut_ok = false
-                                if mode is .Quiet { return false }
-                            }
+                        if !eval_child_token(
+                            c, uid, values.get(i), k, depth, mode, mut st, mut out,
+                        ) {
+                            mut_ok = false
+                            if should_bail(mode, st) { return false }
                         }
                     }
                 }
@@ -461,109 +531,122 @@ priv fn eval_node(
 }
 
 priv fn eval_number(
+    c: Schema,
     node: Node,
     text: str,
-    inst_ptr: str,
     mode: RecordMode,
+    mut st: EvalState,
     mut out: Vec<Violation>,
 ) -> bool {
+    let has_kw = (node.multiple_of is .Some(_))
+        || (node.minimum is .Some(_))
+        || (node.exclusive_minimum is .Some(_))
+        || (node.maximum is .Some(_))
+        || (node.exclusive_maximum is .Some(_))
+    if !has_kw {
+        return true
+    }
     let en = match parse_exact_num(text) {
         .Some(x) => x,
-        .None => return true,
+        .None => {
+            // Fail closed on malformed numeric text.
+            record(c, mode, mut st, mut out, node, "number", "malformed JSON number")
+            return false
+        },
     }
     let ok: bool = true
     if node.multiple_of is .Some(m) {
         if !exact_is_multiple_of(en, m) {
-            record(mode, mut out, inst_ptr, node, "multipleOf", "not a multiple of divisor")
+            record(c, mode, mut st, mut out, node, "multipleOf", "not a multiple of divisor")
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if node.minimum is .Some(m) {
         if exact_cmp(en, m) is .Less {
-            record(mode, mut out, inst_ptr, node, "minimum", "value is less than minimum")
+            record(c, mode, mut st, mut out, node, "minimum", "value is less than minimum")
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if node.exclusive_minimum is .Some(m) {
         if !(exact_cmp(en, m) is .Greater) {
             record(
-                mode, mut out, inst_ptr, node, "exclusiveMinimum",
+                c, mode, mut st, mut out, node, "exclusiveMinimum",
                 "value is not greater than exclusiveMinimum",
             )
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if node.maximum is .Some(m) {
         if exact_cmp(en, m) is .Greater {
-            record(mode, mut out, inst_ptr, node, "maximum", "value exceeds maximum")
+            record(c, mode, mut st, mut out, node, "maximum", "value exceeds maximum")
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if node.exclusive_maximum is .Some(m) {
         if !(exact_cmp(en, m) is .Less) {
             record(
-                mode, mut out, inst_ptr, node, "exclusiveMaximum",
+                c, mode, mut st, mut out, node, "exclusiveMaximum",
                 "value is not less than exclusiveMaximum",
             )
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     ok
 }
 
 priv fn eval_string(
-    c: Compiled,
+    c: Schema,
     node: Node,
     s: str,
-    inst_ptr: str,
     mode: RecordMode,
+    mut st: EvalState,
     mut out: Vec<Violation>,
 ) -> bool {
     let ok: bool = true
-    if node.min_length is .Some(_) || node.max_length is .Some(_) {
+    if (node.min_length is .Some(_)) || (node.max_length is .Some(_)) {
         let count = std.text.char_count(s)
         if node.min_length is .Some(lo) {
             if count < lo {
                 record(
-                    mode, mut out, inst_ptr, node, "minLength",
+                    c, mode, mut st, mut out, node, "minLength",
                     "string length ${count} is less than ${lo}",
                 )
                 ok = false
-                if mode is .Quiet { return false }
+                if should_bail(mode, st) { return false }
             }
         }
         if node.max_length is .Some(hi) {
             if count > hi {
                 record(
-                    mode, mut out, inst_ptr, node, "maxLength",
+                    c, mode, mut st, mut out, node, "maxLength",
                     "string length ${count} exceeds ${hi}",
                 )
                 ok = false
-                if mode is .Quiet { return false }
+                if should_bail(mode, st) { return false }
             }
         }
     }
     if node.pattern_idx is .Some(idx) {
         if !regex.is_match(c.matchers[idx.to_u64()], s) {
-            record(mode, mut out, inst_ptr, node, "pattern", "string does not match pattern")
+            record(c, mode, mut st, mut out, node, "pattern", "string does not match pattern")
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if c.options.format is .Assert {
         if node.format is .Some(fmt) {
             if !check_format(fmt, s) {
                 record(
-                    mode, mut out, inst_ptr, node, "format",
+                    c, mode, mut st, mut out, node, "format",
                     "string does not match format '${fmt}'",
                 )
                 ok = false
-                if mode is .Quiet { return false }
+                if should_bail(mode, st) { return false }
             }
         }
     }
@@ -571,10 +654,9 @@ priv fn eval_string(
 }
 
 priv fn eval_array(
-    c: Compiled,
+    c: Schema,
     node: Node,
-    val: std.json.Value,
-    inst_ptr: str,
+    items: buf<std.json.Value>,
     depth: u64,
     mode: RecordMode,
     amode: AnnMode,
@@ -582,61 +664,51 @@ priv fn eval_array(
     mut out: Vec<Violation>,
     mut ann: EvalAnn,
 ) -> bool {
-    let n = val.len()
+    let n = items.len()
     let ok: bool = true
     if node.min_items is .Some(lo) {
         if n < lo {
-            record(mode, mut out, inst_ptr, node, "minItems", "array has fewer than ${lo} items")
+            record(c, mode, mut st, mut out, node, "minItems", "array has fewer than ${lo} items")
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if node.max_items is .Some(hi) {
         if n > hi {
-            record(mode, mut out, inst_ptr, node, "maxItems", "array has more than ${hi} items")
+            record(c, mode, mut st, mut out, node, "maxItems", "array has more than ${hi} items")
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if node.unique_items && n > 1 {
-        let dup: bool = false
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if st.steps_left == 0 {
-                    st.limit_hit = .Some(.Steps)
-                    return false
-                }
-                st.steps_left -= 1
-                if val.at_view(i) is .Some(ai) {
-                    if val.at_view(j) is .Some(aj) {
-                        if json_equal(ai, aj) {
-                            dup = true
-                            break
-                        }
-                    }
-                }
+        let seen = std.BTreeSet.new<str>()
+        let scratch = std.text.Builder.with_capacity(64)
+        let dup: bool = for i in 0..n {
+            scratch.clear()
+            if !push_canonical(mut scratch, items.get(i), mut st) {
+                return false
             }
-            if dup { break }
+            if !seen.insert(scratch.to_str()) {
+                break true
+            }
+        } else {
+            false
         }
         if dup {
-            record(mode, mut out, inst_ptr, node, "uniqueItems", "array items are not unique")
+            record(c, mode, mut st, mut out, node, "uniqueItems", "array items are not unique")
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     let plen = node.prefix_items.len()
     let pcount = std.num.min<u64>(plen, n)
     for i in 0..pcount {
         if amode is .Track { let _ = ann.items.insert(i) }
-        if val.at_view(i) is .Some(elem) {
-            let sub_ann = ann_new()
-            if !eval_node(
-                c, node.prefix_items[i], elem, pointer_child(inst_ptr, "${i}"),
-                depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
-            ) {
-                ok = false
-                if mode is .Quiet { return false }
-            }
+        if !eval_child_index(
+            c, node.prefix_items[i], items.get(i), i, depth, mode, mut st, mut out,
+        ) {
+            ok = false
+            if should_bail(mode, st) { return false }
         }
     }
     if node.items is .Some(iid) {
@@ -644,15 +716,9 @@ priv fn eval_array(
             ann.all_items = true
         }
         for i in plen..n {
-            if val.at_view(i) is .Some(elem) {
-                let sub_ann = ann_new()
-                if !eval_node(
-                    c, iid, elem, pointer_child(inst_ptr, "${i}"),
-                    depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
-                ) {
-                    ok = false
-                    if mode is .Quiet { return false }
-                }
+            if !eval_child_index(c, iid, items.get(i), i, depth, mode, mut st, mut out) {
+                ok = false
+                if should_bail(mode, st) { return false }
             }
         }
     }
@@ -660,34 +726,32 @@ priv fn eval_array(
         let matched: u64 = 0
         let dummy: Vec<Violation> = []
         for i in 0..n {
-            if val.at_view(i) is .Some(elem) {
-                let sub_ann = ann_new()
-                if eval_node(
-                    c, cid, elem, pointer_child(inst_ptr, "${i}"),
-                    depth + 1, .Quiet, .Skip, mut st, mut dummy, mut sub_ann,
-                ) {
-                    matched += 1
-                    if amode is .Track { let _ = ann.items.insert(i) }
-                }
+            let sub_ann = ann_new()
+            if eval_node(
+                c, cid, items.get(i), depth + 1, .Quiet, .Skip, mut st, mut dummy, mut sub_ann,
+            ) {
+                matched += 1
+                if amode is .Track { let _ = ann.items.insert(i) }
             }
+            if st.limit_hit is .Some(_) { return false }
         }
         let min_c = node.min_contains ?? 1u64
         if matched < min_c {
             record(
-                mode, mut out, inst_ptr, node, "contains",
+                c, mode, mut st, mut out, node, "contains",
                 "array matched ${matched} items, expected at least ${min_c}",
             )
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
         if node.max_contains is .Some(max_c) {
             if matched > max_c {
                 record(
-                    mode, mut out, inst_ptr, node, "maxContains",
+                    c, mode, mut st, mut out, node, "maxContains",
                     "array matched ${matched} items, expected at most ${max_c}",
                 )
                 ok = false
-                if mode is .Quiet { return false }
+                if should_bail(mode, st) { return false }
             }
         }
     }
@@ -695,10 +759,11 @@ priv fn eval_array(
 }
 
 priv fn eval_object(
-    c: Compiled,
+    c: Schema,
     node: Node,
     val: std.json.Value,
-    inst_ptr: str,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
     depth: u64,
     mode: RecordMode,
     amode: AnnMode,
@@ -706,121 +771,108 @@ priv fn eval_object(
     mut out: Vec<Violation>,
     mut ann: EvalAnn,
 ) -> bool {
-    let n = val.len()
+    let n = std.num.min<u64>(keys.len(), values.len())
     let ok: bool = true
     if node.min_properties is .Some(lo) {
         if n < lo {
             record(
-                mode, mut out, inst_ptr, node, "minProperties",
+                c, mode, mut st, mut out, node, "minProperties",
                 "object has fewer than ${lo} properties",
             )
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
     if node.max_properties is .Some(hi) {
         if n > hi {
             record(
-                mode, mut out, inst_ptr, node, "maxProperties",
+                c, mode, mut st, mut out, node, "maxProperties",
                 "object has more than ${hi} properties",
             )
             ok = false
-            if mode is .Quiet { return false }
+            if should_bail(mode, st) { return false }
         }
     }
-    for i in 0..node.required.len() {
-        let req = node.required[i]
-        if val.get_view(req) is .None {
-            record(
-                mode, mut out, inst_ptr, node, "required",
-                "missing required property '${req}'",
-            )
-            ok = false
-            if mode is .Quiet { return false }
-        }
+
+    // Track `required` hits in O(n log R) without cloning instance keys.
+    let rlen = node.required.len()
+    let req_seen: Vec<bool> = if rlen > 0 { Vec.filled<bool>(rlen, false) } else { [] }
+    let has_props = node.properties.len() > 0
+    let has_pat = node.pattern_properties.len() > 0
+    let has_add = node.additional_properties is .Some(_)
+    let has_pnames = node.property_names is .Some(_)
+    let has_dep_req = node.dependent_required.len() > 0
+    let has_dep_sch = node.dependent_schemas.len() > 0
+    let dep_req_hit: Vec<bool> = if has_dep_req {
+        Vec.filled<bool>(node.dependent_required.len(), false)
+    } else {
+        []
     }
-    for i in 0..node.dependent_required.len() {
-        let (trigger, reqs) = node.dependent_required[i]
-        if val.get_view(trigger) is .Some(_) {
-            for j in 0..reqs.len() {
-                let r = reqs[j]
-                if val.get_view(r) is .None {
-                    record(
-                        mode, mut out, inst_ptr, node, "dependentRequired",
-                        "property '${trigger}' requires '${r}'",
-                    )
-                    ok = false
-                    if mode is .Quiet { return false }
+    let dep_sch_hit: Vec<bool> = if has_dep_sch {
+        Vec.filled<bool>(node.dependent_schemas.len(), false)
+    } else {
+        []
+    }
+    let need_scan = rlen > 0 || has_props || has_pat || has_add || has_pnames
+        || has_dep_req || has_dep_sch
+
+    // Single linear pass over object entries (no O(n^2) `Value.get_view`).
+    if need_scan {
+        for i in 0..n {
+            let k = keys.get(i)
+            let pv = values.get(i)
+            if rlen > 0 {
+                if find_sorted_str(node.required.view_of(), k) is .Some(ri) {
+                    req_seen[ri] = true
                 }
             }
-        }
-    }
-
-    let has_add = node.additional_properties is .Some(_)
-    let local_matched = std.BTreeSet.new<str>()
-    for i in 0..node.properties.len() {
-        let (k, sid) = node.properties[i]
-        if val.get_view(k) is .Some(pv) {
-            if has_add { let _ = local_matched.insert(k.clone()) }
-            if amode is .Track { let _ = ann.props.insert(k.clone()) }
-            let sub_ann = ann_new()
-            if !eval_node(
-                c, sid, pv, pointer_child(inst_ptr, k),
-                depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
-            ) {
-                ok = false
-                if mode is .Quiet { return false }
+            if has_dep_req {
+                for d in 0..node.dependent_required.len() {
+                    if node.dependent_required[d].0 == k { dep_req_hit[d] = true }
+                }
             }
-        }
-    }
-
-    let need_keys = node.pattern_properties.len() > 0
-        || has_add
-        || node.property_names is .Some(_)
-    if need_keys {
-        let keys = sorted_object_keys(val)
-        for i in 0..keys.len() {
-            let k = keys[i]
+            if has_dep_sch {
+                for d in 0..node.dependent_schemas.len() {
+                    if node.dependent_schemas[d].0 == k { dep_sch_hit[d] = true }
+                }
+            }
             if node.property_names is .Some(pnid) {
                 let kv = std.json.Value.Str { value: k.clone() }
-                let sub_ann = ann_new()
-                if !eval_node(
-                    c, pnid, kv, pointer_child(inst_ptr, k),
-                    depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
-                ) {
+                if !eval_child_token(c, pnid, kv, k, depth, mode, mut st, mut out) {
                     ok = false
-                    if mode is .Quiet { return false }
+                    if should_bail(mode, st) { return false }
                 }
             }
-            for j in 0..node.pattern_properties.len() {
-                let pp = node.pattern_properties[j]
-                if regex.is_match(c.matchers[pp.matcher_idx.to_u64()], k) {
-                    if has_add { let _ = local_matched.insert(k.clone()) }
+            let matched: bool = false
+            if has_props {
+                if find_sorted_prop(node.properties.view_of(), k) is .Some(sid) {
+                    matched = true
                     if amode is .Track { let _ = ann.props.insert(k.clone()) }
-                    if val.get_view(k) is .Some(pv) {
-                        let sub_ann = ann_new()
-                        if !eval_node(
-                            c, pp.schema, pv, pointer_child(inst_ptr, k),
-                            depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
-                        ) {
+                    if !eval_child_token(c, sid, pv, k, depth, mode, mut st, mut out) {
+                        ok = false
+                        if should_bail(mode, st) { return false }
+                    }
+                }
+            }
+            if has_pat {
+                for j in 0..node.pattern_properties.len() {
+                    let pp = node.pattern_properties[j]
+                    if regex.is_match(c.matchers[pp.matcher_idx.to_u64()], k) {
+                        matched = true
+                        if amode is .Track { let _ = ann.props.insert(k.clone()) }
+                        if !eval_child_token(c, pp.schema, pv, k, depth, mode, mut st, mut out) {
                             ok = false
-                            if mode is .Quiet { return false }
+                            if should_bail(mode, st) { return false }
                         }
                     }
                 }
             }
-            if node.additional_properties is .Some(aid) {
-                if !local_matched.contains(k) {
+            if !matched {
+                if node.additional_properties is .Some(aid) {
                     if amode is .Track { let _ = ann.props.insert(k.clone()) }
-                    if val.get_view(k) is .Some(pv) {
-                        let sub_ann = ann_new()
-                        if !eval_node(
-                            c, aid, pv, pointer_child(inst_ptr, k),
-                            depth + 1, mode, .Skip, mut st, mut out, mut sub_ann,
-                        ) {
-                            ok = false
-                            if mode is .Quiet { return false }
-                        }
+                    if !eval_child_token(c, aid, pv, k, depth, mode, mut st, mut out) {
+                        ok = false
+                        if should_bail(mode, st) { return false }
                     }
                 }
             }
@@ -830,17 +882,47 @@ priv fn eval_object(
         }
     }
 
-    for i in 0..node.dependent_schemas.len() {
-        let (trigger, sid) = node.dependent_schemas[i]
-        if val.get_view(trigger) is .Some(_) {
-            let sub_ann = ann_new()
-            if eval_node(
-                c, sid, val, inst_ptr, depth + 1, mode, amode, mut st, mut out, mut sub_ann,
-            ) {
-                if amode is .Track { ann_merge(mut ann, sub_ann) }
-            } else {
-                ok = false
-                if mode is .Quiet { return false }
+    for i in 0..rlen {
+        if !req_seen[i] {
+            record(
+                c, mode, mut st, mut out, node, "required",
+                "missing required property '${node.required[i]}'",
+            )
+            ok = false
+            if should_bail(mode, st) { return false }
+        }
+    }
+
+    if has_dep_req {
+        for d in 0..node.dependent_required.len() {
+            if dep_req_hit[d] {
+                let (trigger, reqs) = node.dependent_required[d]
+                for j in 0..reqs.len() {
+                    let r = reqs[j]
+                    if val.get_view(r) is .None {
+                        record(
+                            c, mode, mut st, mut out, node, "dependentRequired",
+                            "property '${trigger}' requires '${r}'",
+                        )
+                        ok = false
+                        if should_bail(mode, st) { return false }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_dep_sch {
+        for d in 0..node.dependent_schemas.len() {
+            if dep_sch_hit[d] {
+                let (_, sid) = node.dependent_schemas[d]
+                let sub_ann = ann_new()
+                if eval_node(c, sid, val, depth + 1, mode, amode, mut st, mut out, mut sub_ann) {
+                    if amode is .Track { ann_merge(mut ann, sub_ann) }
+                } else {
+                    ok = false
+                    if should_bail(mode, st) { return false }
+                }
             }
         }
     }

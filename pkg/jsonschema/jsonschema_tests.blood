@@ -1,21 +1,31 @@
-/// Unit tests for `jsonschema` (Draft 2020-12 and OpenAPI 3.0 dialect).
+/// Unit and hostile-input tests for `jsonschema` (Draft 2020-12 and OpenAPI 3.0).
 namespace jsonschema
 
+priv fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
 priv fn check(schema_json: str, inst_json: str, want: bool) needs { std.test.Asserts } {
-    let s = compile_str(schema_json) catch {
-        e => {
-            let _ = e
-            assert false
-            return
-        },
-    }
-    let v = validate_str(s, inst_json) catch {
+    let sv = parse_json(schema_json) catch {
         std.json.Bad { .. } => {
             assert false
             return
         },
     }
-    assert v.is_valid() == want
+    let s = Schema.compile(sv) catch {
+        Error { .. } => {
+            assert false
+            return
+        },
+    }
+    let iv = parse_json(inst_json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert (s.validate(iv) is .Valid) == want
+    assert s.is_valid(iv) == want
 }
 
 test "boolean schemas accept or reject all instances" {
@@ -25,7 +35,7 @@ test "boolean schemas accept or reject all instances" {
     check("false", "0", false)
 }
 
-test "exact numeric equality, integer check, bounds, and multipleOf" {
+test "exact numeric equality, integer check, bounds, multipleOf, and huge exponents" {
     check(r##"{"type":"integer"}"##, "1.0", true)
     check(r##"{"type":"integer"}"##, "-0.0", true)
     check(r##"{"type":"integer"}"##, "1e2", true)
@@ -39,7 +49,14 @@ test "exact numeric equality, integer check, bounds, and multipleOf" {
     check(r##"{"multipleOf":0.0001}"##, "1e308", true)
     check(r##"{"minimum":5,"exclusiveMaximum":10}"##, "5", true)
     check(r##"{"minimum":5,"exclusiveMaximum":10}"##, "10", false)
-    // Extreme exponents compare without signed overflow.
+    // Exponents beyond i64 range are compared exactly and never fail open.
+    check(r##"{"maximum":100}"##, "1e9223372036854775808", false)
+    check(r##"{"minimum":-100}"##, "-1e9223372036854775808", false)
+    check(r##"{"exclusiveMinimum":0,"maximum":1}"##, "1e-999999999999999999999", true)
+    check(r##"{"type":"integer"}"##, "1e9223372036854775808", true)
+    check(r##"{"type":"integer"}"##, "1e-9223372036854775809", false)
+    check(r##"{"multipleOf":2}"##, "1e9223372036854775808", true)
+    check(r##"{"multipleOf":3}"##, "1e9223372036854775808", false)
     check(r##"{"minimum":1e9223372036854775806}"##, "12e9223372036854775806", true)
 }
 
@@ -64,6 +81,42 @@ test "array prefixItems, items, contains, minContains, and uniqueItems" {
     check(r##"{"uniqueItems":true}"##, r##"[1, 1.0]"##, false)
     check(r##"{"uniqueItems":true}"##, r##"[{"a":1,"b":2},{"b":2,"a":1}]"##, false)
     check(r##"{"uniqueItems":true}"##, r##"[1, true, "1"]"##, true)
+}
+
+test "uniqueItems handles 2000 distinct numbers under default step budget" {
+    let s = Schema.compile(parse_json(r##"{"uniqueItems":true}"##)?)?
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..2000u64 {
+        items.push(std.json.Value.from_u64(i))
+    }
+    let arr = std.json.Value.List { items }
+    assert s.validate(arr) is .Valid
+}
+
+test "long key with many invalid items stays bounded by max_violation_bytes" {
+    let kb = std.text.Builder.with_capacity(50_000)
+    for _ in 0..50_000u64 {
+        kb.push_byte('k')
+    }
+    let long_key = std.text.Builder.finish(move kb)
+    let schema = Schema.compile(
+        parse_json(r##"{"additionalProperties":{"type":"array","items":{"type":"string"}}}"##)?,
+    )?
+    let items = std.buf.new<std.json.Value>()
+    for _ in 0..500u64 {
+        items.push(std.json.Value.from_u64(1))
+    }
+    let keys = std.buf.new<str>()
+    let vals = std.buf.new<std.json.Value>()
+    keys.push(move long_key)
+    vals.push(.List { items })
+    match schema.validate(.Object { keys, values: vals }) {
+        .Invalid { violations } => {
+            assert violations.len() >= 1
+            assert violations.len() <= 22
+        },
+        .Valid | .LimitExceeded { .. } => assert false,
+    }
 }
 
 test "object properties, patternProperties, additionalProperties, and dependencies" {
@@ -128,20 +181,20 @@ test "recursive local ref, sibling keywords, and anchor resolution" {
     check(s, r##"{"v":1,"next":{"v":2},"extra":3}"##, false)
 }
 
-test "relative id, resource-scoped anchors, and Registry resolve without IO" {
+test "relative id, resource-scoped anchors, and Registry.compile resolve without IO" {
     let reg = Registry.new()
-    reg.insert_str("https://example.com/schemas/common.json", r##"{
+    reg.insert("https://example.com/schemas/common.json", parse_json(r##"{
       "$defs": { "PosInt": { "$anchor": "pos", "type": "integer", "minimum": 1 } }
-    }"##)?
-    let root = std.json.Value.parse(r##"{
+    }"##)?)
+    let root = parse_json(r##"{
       "$id": "https://example.com/schemas/order.json",
       "type": "object",
       "required": ["qty"],
       "properties": { "qty": { "$ref": "common.json#pos" } }
     }"##)?
-    let s = compile_with_registry(root, reg)?
-    assert validate_str(s, r##"{"qty":3}"##)?.is_valid()
-    assert !validate_str(s, r##"{"qty":0}"##)?.is_valid()
+    let s = reg.compile(root)?
+    assert s.is_valid(parse_json(r##"{"qty":3}"##)?)
+    assert !s.is_valid(parse_json(r##"{"qty":0}"##)?)
 }
 
 test "dynamicRef binds to outermost matching dynamicAnchor in scope" {
@@ -167,44 +220,47 @@ test "dynamicRef binds to outermost matching dynamicAnchor in scope" {
 test "OpenAPI 3.0 dialect supports nullable and boolean exclusiveMinimum" {
     let opts = Options { dialect: .OpenApi3_0 }
     let raw = r##"{"type":"integer","nullable":true,"minimum":0,"exclusiveMinimum":true}"##
-    let s = compile_str(raw, opts)?
-    assert validate_str(s, "null")?.is_valid()
-    assert !validate_str(s, "0")?.is_valid()
-    assert validate_str(s, "1")?.is_valid()
+    let s = Schema.compile(parse_json(raw)?, opts)?
+    assert s.is_valid(parse_json("null")?)
+    assert !s.is_valid(parse_json("0")?)
+    assert s.is_valid(parse_json("1")?)
 }
 
 test "format is annotation by default and asserts via std parsers when opted in" {
     check(r##"{"type":"string","format":"date"}"##, r##""not-a-date""##, true)
     let opts = Options { format: .Assert }
-    let d = compile_str(r##"{"type":"string","format":"date"}"##, opts)?
-    assert validate_str(d, r##""2024-02-29""##)?.is_valid()
-    assert !validate_str(d, r##""2025-02-29""##)?.is_valid()
+    let d = Schema.compile(parse_json(r##"{"type":"string","format":"date"}"##)?, opts)?
+    assert d.is_valid(parse_json(r##""2024-02-29""##)?)
+    assert !d.is_valid(parse_json(r##""2025-02-29""##)?)
 
-    let u = compile_str(r##"{"type":"string","format":"uuid"}"##, opts)?
-    assert validate_str(u, r##""550e8400-e29b-41d4-a716-446655440000""##)?.is_valid()
-    assert !validate_str(u, r##""not-a-uuid""##)?.is_valid()
+    let u = Schema.compile(parse_json(r##"{"type":"string","format":"uuid"}"##)?, opts)?
+    assert u.is_valid(parse_json(r##""550e8400-e29b-41d4-a716-446655440000""##)?)
+    assert !u.is_valid(parse_json(r##""not-a-uuid""##)?)
 
-    let ip4 = compile_str(r##"{"type":"string","format":"ipv4"}"##, opts)?
-    assert validate_str(ip4, r##""127.0.0.1""##)?.is_valid()
-    assert !validate_str(ip4, r##""::1""##)?.is_valid()
+    let ip4 = Schema.compile(parse_json(r##"{"type":"string","format":"ipv4"}"##)?, opts)?
+    assert ip4.is_valid(parse_json(r##""127.0.0.1""##)?)
+    assert !ip4.is_valid(parse_json(r##""::1""##)?)
 
-    let ip6 = compile_str(r##"{"type":"string","format":"ipv6"}"##, opts)?
-    assert validate_str(ip6, r##""::1""##)?.is_valid()
-    assert !validate_str(ip6, r##""127.0.0.1""##)?.is_valid()
+    let ip6 = Schema.compile(parse_json(r##"{"type":"string","format":"ipv6"}"##)?, opts)?
+    assert ip6.is_valid(parse_json(r##""::1""##)?)
+    assert !ip6.is_valid(parse_json(r##""127.0.0.1""##)?)
 }
 
 test "depth budget returns LimitExceeded on self-referential schema loop" {
-    let s = compile_str(r##"{"$ref":"#"}"##, Options { max_depth: 8, max_steps: 100 })?
-    let v = validate_str(s, "1")?
-    assert v is .LimitExceeded { .. }
+    let s = Schema.compile(
+        parse_json(r##"{"$ref":"#"}"##)?,
+        Options { max_depth: 8, max_steps: 100 },
+    )?
+    assert s.validate(parse_json("1")?) is .LimitExceeded { .. }
 }
 
 test "unregistered external ref fails closed with UnsupportedRef" {
+    let sv = parse_json(r##"{"$ref":"https://example.com/x.json"}"##)?
     let refused: bool = try {
-        let _ = compile_str(r##"{"$ref":"https://example.com/x.json"}"##)?
+        let _ = Schema.compile(sv)?
         false
     } catch {
-        CompileError { kind, .. } => kind is .UnsupportedRef,
+        Error { kind, .. } => kind is .UnsupportedRef,
     }
     assert refused
 }

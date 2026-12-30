@@ -1,25 +1,105 @@
-/// RFC 6901 JSON Pointer formatting, fragment parsing, and value lookup.
+/// Private RFC 6901 JSON Pointer helpers and an interned parent-pointer path
+/// arena so schemas with very long keys never copy full pointer prefixes per node.
 namespace jsonschema
 
-/// Why a JSON Pointer or URI fragment could not be parsed.
 @derive(Copy, Eq, Show)
-pub enum PointerError {
-    /// Reference does not start with `#` (external URI or relative file).
+priv enum PointerError {
     External,
-    /// Fragment is neither `#` nor `#/...` (for example a plain-name anchor).
     NotPointer,
-    /// Invalid `%XX` escape sequence in a URI fragment.
     BadPercent,
-    /// Invalid `~` escape (only `~0` and `~1` are valid in RFC 6901).
     BadTilde,
-    /// Non-empty pointer does not start with `/`.
     MissingSlash,
 }
 
-/// Appends one RFC 6901 escaped reference token to `base`.
-pub fn pointer_child(base: str, token: str) -> str {
+/// One segment in [[PtrArena]]. Index `0` is the document root (`""`).
+priv struct PtrSeg {
+    priv parent: u32
+    priv token: str
+    priv children: std.BTreeMap<str, u32>
+}
+
+/// Interned tree of RFC 6901 pointer segments.
+/// Each node stores only its own token; full strings are materialized lazily on
+/// error or violation reporting.
+priv struct PtrArena {
+    priv segs: Vec<PtrSeg>
+}
+
+priv fn ptr_arena_new() -> PtrArena {
+    let root = PtrSeg {
+        parent: 0u32,
+        token: "",
+        children: std.BTreeMap.new<str, u32>(),
+    }
+    PtrArena { segs: [root] }
+}
+
+priv fn ptr_intern(mut a: PtrArena, parent: u32, token: str) -> u32 {
+    let pi = parent.to_u64()
+    if a.segs[pi].children.get_cloned(token) is .Some(existing) {
+        return existing
+    }
+    let id = a.segs.len().to_u32()
+    a.segs.push(PtrSeg {
+        parent,
+        token: token.clone(),
+        children: std.BTreeMap.new<str, u32>(),
+    })
+    a.segs[pi].children.insert(token.clone(), id)
+    id
+}
+
+priv fn ptr_parent(a: PtrArena, id: u32) -> u32 {
+    a.segs[id.to_u64()].parent
+}
+
+priv fn ptr_tokens(a: PtrArena, id: u32) -> Vec<str> {
+    let rev: Vec<u32> = []
+    let cur = id
+    while cur != 0u32 {
+        rev.push(cur)
+        cur = a.segs[cur.to_u64()].parent
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(a.segs[rev[i].to_u64()].token.clone())
+    }
+    out
+}
+
+priv fn ptr_format(a: PtrArena, id: u32) -> str {
+    if id == 0u32 {
+        return ""
+    }
+    let rev: Vec<u32> = []
+    let total: u64 = 0
+    let cur = id
+    while cur != 0u32 {
+        rev.push(cur)
+        total += a.segs[cur.to_u64()].token.len() + 1
+        cur = a.segs[cur.to_u64()].parent
+    }
+    let b = std.text.Builder.with_capacity(total)
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        push_pointer_token(mut b, a.segs[rev[i].to_u64()].token)
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn ptr_format_child(a: PtrArena, id: u32, token: str) -> str {
+    let base = ptr_format(a, id)
     let b = std.text.Builder.with_capacity(base.len() + token.len() + 2)
     b.push_str(base)
+    push_pointer_token(mut b, token)
+    std.text.Builder.finish(move b)
+}
+
+/// Appends `'/'` followed by RFC 6901 escaped `token` into `b`.
+priv fn push_pointer_token(mut b: std.text.Builder, token: str) {
     b.push_byte('/')
     let start: u64 = 0
     for i in 0..token.len() {
@@ -39,11 +119,10 @@ pub fn pointer_child(base: str, token: str) -> str {
     if start < token.len() {
         b.push_str_range(token, start, token.len() - start)
     }
-    std.text.Builder.finish(move b)
 }
 
 /// Unescapes one RFC 6901 reference token (`~1` -> `/`, `~0` -> `~`).
-pub fn unescape_token(raw: str) -> str fails { PointerError } {
+priv fn unescape_token(raw: str) -> str fails { PointerError } {
     let b = std.text.Builder.with_capacity(raw.len())
     let i: u64 = 0
     let start: u64 = 0
@@ -77,7 +156,7 @@ pub fn unescape_token(raw: str) -> str fails { PointerError } {
 }
 
 /// Parses a raw RFC 6901 JSON Pointer (`""` or `"/a/b"`).
-pub fn parse_pointer(ptr: str) -> Vec<str> fails { PointerError } {
+priv fn parse_pointer(ptr: str) -> Vec<str> fails { PointerError } {
     if ptr.len() == 0 {
         return []
     }
@@ -95,8 +174,8 @@ pub fn parse_pointer(ptr: str) -> Vec<str> fails { PointerError } {
     tokens
 }
 
-/// Parses a local URI-fragment JSON Pointer (`"#"` or `"#/... "`) with percent-decoding.
-pub fn parse_fragment(ref_str: str) -> Vec<str> fails { PointerError } {
+/// Parses a local URI-fragment JSON Pointer (`"#"` or `"#/..."`) with percent-decoding.
+priv fn parse_fragment(ref_str: str) -> Vec<str> fails { PointerError } {
     if ref_str == "#" {
         return []
     }
@@ -115,7 +194,7 @@ pub fn parse_fragment(ref_str: str) -> Vec<str> fails { PointerError } {
 }
 
 /// Parses a canonical RFC 6901 array index (no leading zeros except `"0"`).
-pub fn parse_array_index(tok: str) -> Option<u64> {
+priv fn parse_array_index(tok: str) -> Option<u64> {
     if tok.len() == 0 {
         return .None
     }
@@ -136,7 +215,7 @@ pub fn parse_array_index(tok: str) -> Option<u64> {
 }
 
 /// Resolves `tokens` against `root`, cloning only the matched leaf value.
-pub fn lookup_pointer(root: std.json.Value, tokens: [str]) -> Option<std.json.Value> {
+priv fn lookup_pointer(root: std.json.Value, tokens: [str]) -> Option<std.json.Value> {
     lookup_pointer_at(root, tokens, 0)
 }
 
@@ -165,24 +244,26 @@ priv fn lookup_pointer_at(
     }
 }
 
-/// Formats parsed tokens back into a canonical RFC 6901 pointer string.
-pub fn format_pointer(tokens: [str]) -> str {
-    let out: str = ""
-    for i in 0..tokens.len() {
-        out = pointer_child(out, tokens[i])
+/// Returns object `(key, index)` pairs sorted by key, keeping the last entry on
+/// duplicate keys (matching `std.json.Value.get_view`) without O(n^2) lookups.
+priv fn sorted_object_indices(keys: buf<str>, n: u64) -> Vec<(str, u64)> {
+    let pairs: Vec<(str, u64)> = Vec.with_capacity<(str, u64)>(n)
+    for i in 0..n {
+        pairs.push((keys.get(i).clone(), i))
     }
-    out
-}
-
-/// Returns the sorted keys of a JSON object (empty for non-objects).
-pub fn sorted_object_keys(val: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
-    if val is .Object { keys, values } {
-        let n = std.num.min<u64>(keys.len(), values.len())
-        for i in 0..n {
-            out.push(keys.get(i).clone())
+    pairs.sort_by({ (a: (str, u64), b: (str, u64)) -> std.Ordering =>
+        let c = a.0.cmp(b.0)
+        if c is .Equal { a.1.cmp(b.1) } else { c }
+    })
+    if pairs.len() <= 1 {
+        return pairs
+    }
+    let out: Vec<(str, u64)> = Vec.with_capacity<(str, u64)>(pairs.len())
+    for i in 0..pairs.len() {
+        if i + 1 < pairs.len() && pairs[i].0 == pairs[i + 1].0 {
+            continue
         }
-        out.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
+        out.push(pairs[i].clone())
     }
     out
 }
