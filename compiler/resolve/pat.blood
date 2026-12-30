@@ -238,16 +238,9 @@ pub fn pat_build_inner(mut c: Ctx, mut scope: Scope, pctx: PatCtx, p: blood.Surf
             let owned_name = name.clone()
             let owned_path = path.clone()
             let (head, is_self) = pat_self_head(c, PatHead { path: move owned_path, fields: [], at: ty_span })?
-            if !is_self && builtin_type(c, head.path) is .Some(node) {
-                let kind = if node is .Param { "type parameter" } else { "primitive type" }
-                let msg = "`${head.path}` is a $kind, not an error struct or enum type"
-                fail word_reject(.UnsupportedPattern, ty_span, msg)
-            }
+            if !is_self { pat_typed_check_builtin(c, head.path, ty_span)? }
             let m = lookup_dotted_mode(mut c, head.path, ty_span, true)?
-            if m is Meaning.Member { .. } {
-                let msg = "`${head.path}` names a variant, not an error type: match the variant directly, or write `e: <Type> =>`"
-                fail word_reject(.UnsupportedPattern, ty_span, msg)
-            }
+            if m is Meaning.Member { .. } { fail pat_typed_variant_reject(head.path, ty_span) }
             let ty = if !is_self && recording(c) {
                 meaning_ref_with(mut c, m, ty_span, ty_span, path_seg_count(head.path, false), Option.None, .Some(pctx.role))?
             } else {
@@ -358,6 +351,17 @@ pub fn pat_rewrite_self_head(path: str, self_path: str) -> PatSelfHead {
 /// A head written `Self` or `Self.Variant`, read as the type the enclosing impl is for: the
 /// same substitution the impl's written `Self` types get, so the pattern names that type by an
 /// ordinary reference and its seals (`priv` fields, a `linear` home) apply as written out.
+priv fn pat_typed_check_builtin(c: Ctx, path: str, at: blood.TextSpan) fails { blood.Rejected } {
+    if builtin_type(c, path) is .Some(node) {
+        let kind = if node is .Param { "type parameter" } else { "primitive type" }
+        fail word_reject(.UnsupportedPattern, at, "`$path` is a $kind, not an error struct or enum type")
+    }
+}
+
+priv fn pat_typed_variant_reject(path: str, at: blood.TextSpan) -> blood.Rejected {
+    word_reject(.UnsupportedPattern, at, "`$path` names a variant, not an error type: match the variant directly, or write `e: <Type> =>`")
+}
+
 priv fn pat_self_head(c: Ctx, move head: PatHead) -> (PatHead, bool) fails { blood.Rejected } {
     match pat_rewrite_self_head(head.path, c.self_path) {
         .Other => (head, false),

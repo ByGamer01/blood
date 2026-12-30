@@ -8,6 +8,6 @@ Migration {
     to: "0.0.29"
     rules: [
         .Note { symbol: "blood_core.CACHE_FORMAT", message: "bumped from 47 to 48 (older local compiler cache entries are invalidated and rebuilt)", origin: .Blood }
-        .Note { symbol: "std.meta.PatNode", message: "adds Typed { ty: std.meta.Def, name: Option<str> } for whole-type catch arm patterns (e: T and _: T); update exhaustive matches on std.meta.PatNode (DEF_DOMAIN bumped to blood.def.v5, SLOT_FORM_VERSION bumped to 6)", origin: .Blood }
+        .Note { symbol: "std.meta.PatNode", message: "adds Typed { ty: std.meta.Def, name: Option<str> } for whole-type catch arm patterns (e: T and _: T); update exhaustive matches on std.meta.PatNode (DEF_DOMAIN bumped to blood.def.v5, SLOT_FORM_VERSION bumped to 6). Bare enum `T =>` catch arms (including when enum `T` has a same-name variant `T`) are now rejected; write `T.T =>`, `e: T =>`, or `_: T =>`", origin: .Blood }
     ]
 }
