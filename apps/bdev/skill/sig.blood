@@ -1353,62 +1353,10 @@ priv enum SigTreeError {
     Read { message: str },
 }
 
-/// Resolves the owning `Package.name` for `file` under `pkg_root` by walking upward to the deepest
-/// enclosing `package.blood` (strictly below `pkg_root`), memoizing each directory in `cache`.
-/// Returns `""` when no enclosing `package.blood` exists; fails closed on unreadable, symlinked,
-/// oversized, non-UTF-8, or malformed manifests.
-priv fn sig_pkg_owner(
-    pkg_root: str,
-    file: str,
-    mut cache: std.BTreeMap<str, str>,
-) -> Result<str, str> needs { std.sys.Fs } {
-    let slash: u64 = std.text.rfind(file, "/") ?? return .Ok("")
-    let dir: str = file[0u64..slash].clone()
-    let visited: Vec<str> = []
-    let found: str = ""
-    while dir.len() > pkg_root.len() && dir.starts_with(pkg_root) {
-        if cache.get_cloned(dir) is .Some(cached) {
-            found = cached
-            break
-        }
-        let manifest_path: str = "${dir}/package.blood"
-        let read_res: Result<str, BdevReadUtf8Error> = try bdev_read_regular_utf8_nofollow(manifest_path, PKG_FILE_MAX_BYTES)
-        match read_res {
-            .Ok(text) => {
-                let m: KaizenManifest = kaizen_parse_manifest(dir, text)
-                if m.errors.len() > 0u64 {
-                    return .Err("gen-std-sig: ${bdev_escape_diag(m.errors[0u64])}")
-                }
-                let .Some(name) = m.name else {
-                    return .Err("gen-std-sig: ${bdev_escape_path(manifest_path)}: missing package name")
-                }
-                if !ci_clean_room_valid_pkg_name(name) {
-                    return .Err("gen-std-sig: ${bdev_escape_path(manifest_path)}: invalid package name '${bdev_escape_path(name)}'")
-                }
-                cache.insert(dir.clone(), name.clone())
-                found = name
-                break
-            },
-            .Err(BdevReadUtf8Error.Io { kind: .NotFound }) => {
-                visited.push(dir.clone())
-                let pslash: u64 = std.text.rfind(dir, "/") ?? break
-                dir = dir[0u64..pslash].clone()
-            },
-            .Err(BdevReadUtf8Error.Io { kind }) => {
-                return .Err("gen-std-sig: ${bdev_escape_path(manifest_path)}: ${kind}")
-            },
-            .Err(BdevReadUtf8Error.NotUtf8 { .. }) => {
-                return .Err("gen-std-sig: ${bdev_escape_path(manifest_path)}: not UTF-8")
-            },
-        }
-    }
-    for v in visited { cache.insert(v.clone(), found.clone()) }
-    .Ok(found)
-}
-
 /// Scans `root/mode` (`std` or `pkg`) via [[sig_files]] and bounded nofollow regular-file reads,
 /// returning the rendered signature text plus its [[SigScanStatus]]. When `mode == "pkg"`, emits a
-/// `# package <name>` comment marker whenever the owning `package.blood` changes before a file's
+/// `# package <name>` comment marker whenever the deepest enclosing `package.blood` (loaded via
+/// [[pkg_collect_manifests]] and matched via [[ci_pkg_deepest_member]]) changes before a file's
 /// emitted signature lines (and `# package` if a file has no enclosing manifest after a named one).
 priv fn sig_render_tree(
     root: str,
@@ -1421,12 +1369,24 @@ priv fn sig_render_tree(
             return .Err(.Walk { header, message: "gen-std-sig: ${path}: ${kind}" })
         },
     }
+    let is_pkg: bool = mode == "pkg"
+    let pkg_dirs: Vec<str> = []
+    let pkg_names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if is_pkg && files.len() > 0u64 {
+        let m_errs: Vec<str> = []
+        let (manifests, _): (Vec<PkgManifestEntry>, Vec<str>) = pkg_collect_manifests("gen-std-sig", root, mut m_errs)
+        if m_errs.len() > 0u64 {
+            return .Err(.Read { message: m_errs[0u64].clone() })
+        }
+        for m in manifests {
+            pkg_dirs.push(m.rel_dir.clone())
+            pkg_names.insert(m.rel_dir.clone(), m.name.clone())
+        }
+    }
+    let rel_start: u64 = root.len() + 1u64
     let sc: SigScan = sig_scan_new()
     let out: str = header
     let has_entries: bool = false
-    let is_pkg: bool = mode == "pkg"
-    let pkg_root: str = "${root}/pkg"
-    let owner_cache: std.BTreeMap<str, str> = std.BTreeMap.new()
     let cur_owner: str = ""
     for f in files {
         let text: str = try {
@@ -1445,9 +1405,10 @@ priv fn sig_render_tree(
         if sc.out.len() > 0u64 {
             has_entries = true
             if is_pkg {
-                let owner: str = match sig_pkg_owner(pkg_root, f, mut owner_cache) {
-                    .Ok(n) => n,
-                    .Err(message) => return .Err(.Read { message }),
+                let rel: str = f[rel_start..f.len()]
+                let owner: str = match ci_pkg_deepest_member(pkg_dirs.view_of(), rel) {
+                    .Some(dir) => pkg_names.get_cloned(dir) ?? "",
+                    .None => "",
                 }
                 if owner != cur_owner {
                     if owner.len() > 0u64 {

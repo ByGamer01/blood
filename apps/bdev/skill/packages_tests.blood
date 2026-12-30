@@ -533,7 +533,8 @@ test "sig_render_tree emits # package markers for pkg/ and ignores them in api-d
         let body: str = out.text
         assert body.contains("# package alpha\ntrait alpha.Render\nimpl alpha.Render for ()\n# package alpha.child\nfn alpha.demo.main() -> u8\n# package alpha\nconst alpha.Z: u64 = 1u64\n# package\nfn orphan.loose()\n")
         assert ci_api_validate_snapshot("pkg.sig", body) is .Ok(())
-        assert diff_signatures([body.clone()], [body]) == "# api-diff: 0 removed, 0 changed, 0 added\n"
+        let unmarked: str = "trait alpha.Render\nimpl alpha.Render for ()\nfn alpha.demo.main() -> u8\nconst alpha.Z: u64 = 1u64\nfn orphan.loose()\n"
+        assert diff_signatures([unmarked], [body]) == "# api-diff: 0 removed, 0 changed, 0 added\n"
 
         // Empty-only pkg tree does not emit markers or set has_entries.
         pkg_test_write_pkg("/e/pkg/only", "only", "    caps: []\n")?
