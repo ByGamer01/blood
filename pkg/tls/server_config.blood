@@ -143,7 +143,7 @@ priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span, form: R
 
 @derive(Copy)
 priv struct CfgPkcs8 {
-    kind: ServerKeyKind
+    kind: KeyKind
     private: std.bytes.Span
     public: Option<PublicKey>
 }
@@ -162,18 +162,18 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
         let alg: DerReader = fields.enter(alg_item)?
         let oid: DerItem = alg.expect(der, DER_OID)?
         let algorithm: [u8] = span_bytes(der, der_oid(der, oid)?)
-        let kind: ServerKeyKind = if algorithm.eq([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
+        let kind: KeyKind = if algorithm.eq([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
             let curve_item: DerItem = alg.expect(der, DER_OID)?
             let curve_oid: [u8] = span_bytes(der, der_oid(der, curve_item)?)
             if curve_oid.eq([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]) {
-                ServerKeyKind.P256
+                KeyKind.P256
             } else if curve_oid.eq([0x2b, 0x81, 0x04, 0x00, 0x22]) {
-                ServerKeyKind.P384
+                KeyKind.P384
             } else {
                 fail ServerConfigError.UnsupportedKey
             }
         } else if algorithm.eq([0x2b, 0x65, 0x70]) {
-            ServerKeyKind.Ed25519
+            KeyKind.Ed25519
         } else if algorithm.eq([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]) {
             if !alg.done() {
                 let params: DerItem = alg.next(der)?
@@ -215,7 +215,7 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
         }
         fields.finish()?
         top.finish()?
-        let key_body: std.bytes.Span = if kind is ServerKeyKind.Ed25519 {
+        let key_body: std.bytes.Span = if kind is KeyKind.Ed25519 {
             let inner_reader: DerReader = fields.over(private.body)?
             let inner: DerItem = inner_reader.expect(der, DER_OCTET_STRING)?
             if inner.body.len != 32 { fail cfg_bad_pem() }
@@ -249,7 +249,7 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
 priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
     let parsed: CfgPkcs8 = cfg_pkcs8_parse(der)?
     let key: ServerKey = match parsed.kind {
-        ServerKeyKind.Ed25519 => {
+        KeyKind.Ed25519 => {
             let scalar_bytes: [u8] = span_bytes(der, parsed.private)
             if scalar_bytes.len != 32 { fail cfg_bad_pem() }
             let scalar: [u8; 32] = [0; 32]
@@ -262,8 +262,8 @@ priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
             rsa.kind = .Rsa { form }
             rsa
         }
-        ServerKeyKind.P256 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P256))?
-        ServerKeyKind.P384 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P384))?
+        KeyKind.P256 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P256))?
+        KeyKind.P384 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P384))?
     }
     let matched: bool = match parsed.public {
         .Some(public) => key.matches(public, der)

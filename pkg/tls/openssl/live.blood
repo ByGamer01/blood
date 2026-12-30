@@ -1072,6 +1072,40 @@ pub layer Live: tls.Tls needs { Sys } {
         start_client(ctx, state, issuer, server_name, roots, alpn, sig_schemes, now)?
     }
 
+    fn open_client_config(
+        move config: tls.ClientConfig,
+        _seed: [u8; 32],
+        now: std.time.Timestamp,
+    ) -> tls.Conn fails { tls.Error } {
+        let tls.ClientConfig { server_name, roots, alpn, sig_schemes, groups, client_identity, expected_uri_sans } = move config
+        if move client_identity is .Some(identity) {
+            identity.wipe()
+            fail tls.Error.Disabled
+        }
+        if !expected_uri_sans.is_empty() || !groups.is_empty() { fail tls.Error.Disabled }
+        let shared = std.sync.Shared.new<tls.TrustStore>(move roots)
+        defer std.sync.Shared.release<tls.TrustStore>(move shared)
+        start_client(ctx, state, issuer, server_name, shared, alpn.view_of(), sig_schemes.view_of(), now)?
+    }
+
+    // Client-only backend (being replaced by tls.awslc in #12067): fail closed on server ops.
+    fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.Error, tls.ServerConfigError } {
+        config.wipe()
+        fail tls.Error.Disabled
+    }
+
+    fn accept(_server: tls.Server, _seed: [u8; 32]) -> tls.Conn fails { tls.Error } {
+        fail tls.Error.Disabled
+    }
+
+    fn accept_at(_server: tls.Server, _seed: [u8; 32], _now: std.time.Timestamp) -> tls.Conn fails { tls.Error } {
+        fail tls.Error.Disabled
+    }
+
+    fn close_server(move server: tls.Server) {
+        tls.Server.abandon(move server)
+    }
+
     fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {
         step_handshake(state, issuer, c, mut rx, mut tx)?
     }

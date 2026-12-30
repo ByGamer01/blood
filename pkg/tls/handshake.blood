@@ -886,6 +886,31 @@ pub fn Client.handshake(c: Client, seed: [u8; 32], now: std.time.Timestamp) -> T
     hs_with_config(hs_share_config(c.cfg), seed, now)
 }
 
+/// Starts a client handshake through the active `Tls` layer. The default path shares roots;
+/// explicit groups, a client identity or URI SANs need an owned snapshot for `open_client_config`.
+/// The client remains usable for more handshakes and must eventually be closed, independently of
+/// the returned `Conn`.
+pub fn Client.open(c: Client, seed: [u8; 32], now: std.time.Timestamp) -> Conn needs { Tls } fails { Error } {
+    if c.cfg.client_identity is .Some || !c.cfg.expected_uri_sans.is_empty() || !c.cfg.groups.is_empty() {
+        let roots = std.sync.Shared.with<TrustStore, TrustStore>(c.cfg.roots) { store => store.clone() }
+        let config = ClientConfig {
+            server_name: c.cfg.server_name.clone(), roots, alpn: c.cfg.alpn.clone(),
+            sig_schemes: c.cfg.sig_schemes.clone(), groups: c.cfg.groups.clone(),
+            client_identity: match c.cfg.client_identity { .Some(id) => .Some(id.share()), .None => .None },
+            expected_uri_sans: c.cfg.expected_uri_sans.clone(),
+        }
+        return Tls.open_client_config(move config, seed, now)?
+    }
+    Tls.open_client(
+        c.cfg.server_name,
+        c.cfg.roots,
+        c.cfg.alpn.view_of(),
+        c.cfg.sig_schemes.view_of(),
+        seed,
+        now,
+    )?
+}
+
 /// Releases this client's reference to its trust store. In-flight handshakes retain their own.
 pub fn Client.close(move c: Client) {
     let Client { cfg } = c

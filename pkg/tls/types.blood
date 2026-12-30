@@ -483,6 +483,9 @@ pub enum Error {
     /// `TlsHandshake.abort()` naming the phase or `Phase.Connected` for a session.
     Truncated { at: Phase }
     Io { fault: std.sys.IoError }
+    /// The active `Tls` layer refuses TLS operations (such as `tls.Disabled`) or does not
+    /// implement the requested role (such as server-side TLS on a client-only backend).
+    Disabled
 }
 
 /// The alert a failure is answered with, or `None` when there is nobody to tell.
@@ -493,6 +496,7 @@ pub fn Error.alert(e: Error) -> Option<Alert> {
         Error.Alert { .. } => Option.None
         Error.Truncated { .. } => Option.None
         Error.Io { .. } => Option.None
+        Error.Disabled => Option.None
     }
 }
 
@@ -563,30 +567,33 @@ pub enum ServerName {
     Ip6 { hi: u64, lo: u64 }
 }
 
-/// A server signing key, linear and never implicitly cloned. Its fields are `priv` so callers
-/// cannot inspect raw key bytes or forge an unvalidated key, and `WipeGuard` forces `wipe` (or,
-/// internally/in harnesses, `zeroize` + `tls.internal.disarm_server_key`) on every path.
-/// `secret` is one caller-owned buffer, so wipe reaches the real slot rather than an
-/// enum-payload copy.
+/// Signing key algorithm for client and server identities, including RSA leaf restrictions.
 @derive(Eq, Show, Copy)
-pub enum ServerKeyKind { Ed25519, P256, P384, Rsa { form: RsaForm } }
+pub enum KeyKind {
+    Ed25519
+    P256
+    P384
+    Rsa { form: RsaForm }
+}
 
-pub struct ServerKey { priv guard: WipeGuard, priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+/// A linear server signing key. Private fields prevent constructing an unvalidated key.
+/// The guard forces `wipe` on every exit and the secret resides in one caller-owned buffer.
+pub struct ServerKey { priv guard: WipeGuard, priv kind: KeyKind, priv secret: std.bytes.Bytes }
 
 impl std.Show for ServerKey {
     fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
 }
 
-pub fn ServerKey.ed25519(seed: [u8; 32]) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.Ed25519, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(seed)) } }
+pub fn ServerKey.ed25519(seed: [u8; 32]) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: KeyKind.Ed25519, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(seed)) } }
 
 pub fn ServerKey.p256(scalar: [u8; 32]) -> ServerKey fails { ServerConfigError } {
     if !p256_scalar_valid(scalar) { fail ServerConfigError.UnsupportedKey }
-    ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.P256, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(scalar)) }
+    ServerKey { guard: WipeGuard.new(), kind: KeyKind.P256, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(scalar)) }
 }
 
 pub fn ServerKey.p384(scalar: [u8; 48]) -> ServerKey fails { ServerConfigError } {
     if !p384_scalar_valid(scalar) { fail ServerConfigError.UnsupportedKey }
-    ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.P384, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(scalar)) }
+    ServerKey { guard: WipeGuard.new(), kind: KeyKind.P384, secret: std.bytes.Bytes.from_vec(std.slice.to_vec(scalar)) }
 }
 
 priv fn rsa_push_slot(mut out: std.bytes.Bytes, value: [u8], k: u64) {
@@ -617,7 +624,7 @@ pub fn ServerKey.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: 
     ServerKey { guard: WipeGuard.new(), kind: .Rsa { form: .Rsae }, secret }
 }
 
-pub fn ServerKey.kind(k: ServerKey) -> ServerKeyKind { k.kind }
+pub fn ServerKey.kind(k: ServerKey) -> KeyKind { k.kind }
 
 pub fn ServerKey.duplicate(k: ServerKey) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: k.kind, secret: k.secret.clone() } }
 
@@ -644,7 +651,7 @@ pub fn ServerKey.wipe(move k: ServerKey) {
 /// Consumes a P-256 `ServerKey`, returning its validated 32-byte scalar inside a linear
 /// `Secret32` and wiping `k`'s backing buffer on every path (including failure).
 pub fn ServerKey.into_p256_secret(move k: ServerKey) -> Secret32 fails { ServerConfigError } {
-    if !(k.kind is ServerKeyKind.P256) || k.secret.len() != 32 {
+    if !(k.kind is KeyKind.P256) || k.secret.len() != 32 {
         k.wipe()
         fail ServerConfigError.UnsupportedKey
     }
@@ -673,7 +680,7 @@ pub fn ServerKey.scheme(k: ServerKey) -> SigScheme {
     }
 }
 
-priv fn key_matches(kind: ServerKeyKind, secret: [u8], key: PublicKey, key_src: [u8]) -> bool {
+priv fn key_matches(kind: KeyKind, secret: [u8], key: PublicKey, key_src: [u8]) -> bool {
     if !x509_key_in_bounds(key, key_src.len()) { return false }
     match kind {
         .Ed25519 => {
@@ -736,7 +743,7 @@ pub fn ServerKey.sign_seeded(k: ServerKey, msg: [u8], seed: [u8; 32]) -> Vec<u8>
     ServerKey.sign_scheme(k, k.scheme(), msg, seed)?
 }
 
-priv fn sign_pss_fits(kind: ServerKeyKind, hash: HashAlg) -> bool {
+priv fn sign_pss_fits(kind: KeyKind, hash: HashAlg) -> bool {
     match kind {
         .Rsa { form: .Pss } => true
         .Rsa { form: .PssFixed { hash: bound } } => bound == hash
@@ -744,7 +751,7 @@ priv fn sign_pss_fits(kind: ServerKeyKind, hash: HashAlg) -> bool {
     }
 }
 
-priv fn sign_scheme_fits(kind: ServerKeyKind, scheme: SigScheme) -> bool {
+priv fn sign_scheme_fits(kind: KeyKind, scheme: SigScheme) -> bool {
     match scheme {
         .Ed25519 => kind is .Ed25519
         .EcdsaP256Sha256 => kind is .P256
@@ -767,14 +774,14 @@ priv fn sign_rsa_hash(scheme: SigScheme) -> HashAlg {
 /// Appends the raw signature for `(kind, secret, scheme)` over `msg` directly into `out`.
 /// Ed25519, P-256, and P-384 write straight into `out` without an intermediate `Vec<u8>`;
 /// RSA-PSS still delegates to `rsa_pss_sign_message_secret`.
-priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
+priv fn sign_scheme_raw_into(kind: KeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
     if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
     match kind {
-        ServerKeyKind.Ed25519 => {
+        KeyKind.Ed25519 => {
             if secret.len != 32 { fail BadSignature {} }
             out.push_bytes(std.crypto.ed25519_sign_slice(secret, msg))
         }
-        ServerKeyKind.P256 => {
+        KeyKind.P256 => {
             if secret.len != 32 { fail BadSignature {} }
             let bytes: [u8; 32] = [0; 32]
             copy_array_exact(mut bytes, secret)
@@ -784,7 +791,7 @@ priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigSchem
             ecdsa_p256_sign_into(bytes, digest, mut out)
             zeroize_bytes(mut digest)
         }
-        ServerKeyKind.P384 => {
+        KeyKind.P384 => {
             if secret.len != 48 { fail BadSignature {} }
             let bytes: [u8; 48] = [0; 48]
             copy_array_exact(mut bytes, secret)
@@ -801,14 +808,14 @@ priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigSchem
     }
 }
 
-priv fn sign_scheme_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+priv fn sign_scheme_raw(kind: KeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
     if kind is .Rsa {
         if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
         return rsa_pss_sign_message_secret(secret, sign_rsa_hash(scheme), msg, seed)?
     }
     let cap: u64 = match kind {
-        ServerKeyKind.Ed25519 => 64
-        ServerKeyKind.P256 => 72
+        KeyKind.Ed25519 => 64
+        KeyKind.P256 => 72
         _ => 104
     }
     let out = std.bytes.Bytes.with_capacity(cap)
@@ -861,8 +868,8 @@ priv fn ClientKey.share(key: ClientKey) -> ClientKey {
     ClientKey { shared: std.sync.Shared.share<SharedServerKey>(key.shared) }
 }
 
-pub fn ClientKey.kind(key: ClientKey) -> ServerKeyKind {
-    std.sync.Shared.with<SharedServerKey, ServerKeyKind>(key.shared, { material => material.kind })
+pub fn ClientKey.kind(key: ClientKey) -> KeyKind {
+    std.sync.Shared.with<SharedServerKey, KeyKind>(key.shared, { material => material.kind })
 }
 
 pub fn ClientKey.matches(key: ClientKey, public: PublicKey, key_src: [u8]) -> bool {
@@ -964,7 +971,7 @@ pub fn ServerConfig.wipe(move cfg: ServerConfig) {
 /// `Portable` and `!Shareable`, so `TlsServer.from_config` moves validated keys here once by
 /// disarming `WipeGuard`. The `Shared` handle itself stays `linear`, and `srv_release_config`
 /// wipes every `secret` in `Shared.release_with` when the last reference drops.
-priv struct SharedServerKey { priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+priv struct SharedServerKey { priv kind: KeyKind, priv secret: std.bytes.Bytes }
 
 priv struct SharedServerIdentity { priv chain: Vec<Vec<u8>>, priv key: SharedServerKey, priv names: Vec<str> }
 
@@ -1118,7 +1125,7 @@ priv struct ClientHandshakeConfig {
     priv expected_uri_sans: Vec<str> = []
 }
 
-/// A reusable client configuration. Each handshake shares its trust store instead of copying
+/// A reusable client configuration. Direct handshakes share the trust store instead of copying
 /// every anchor. Close the client when no more handshakes are needed; in-flight handshakes keep
 /// the roots alive until they finish or abort.
 pub linear struct Client { priv cfg: ClientHandshakeConfig }
