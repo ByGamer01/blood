@@ -526,6 +526,36 @@ priv fn nightly_abi_metrics(log: str) -> std.json.Value needs { std.sys.Fs } {
     o.finish()
 }
 
+/// Outcome of the `sqlite3.h` preprocessor probe before compiling `test_abi`.
+priv enum NightlyAbiProbe {
+    Ready,
+    MissingHeader,
+    LaunchFailed { kind: std.sys.IoKind, path: str },
+}
+
+/// Classifies the `sqlite3.h` probe result so only recognized executable launch failures skip the
+/// gate; pipe, poller, and resource-exhaustion errors propagate as `ToolError.Runtime`.
+priv fn nightly_classify_abi_probe(
+    probe: Result<std.sys.Exit, std.sys.IoError>,
+) -> NightlyAbiProbe fails { ToolError } {
+    match probe {
+        .Ok(status) if is_exit_zero(status) => .Ready,
+        .Ok(_) => .MissingHeader,
+        .Err(std.sys.IoError { kind, path }) => {
+            let is_launch: bool = match kind {
+                .NotFound | .Denied | .NotDir | .IsDir => true,
+                .Other { code } => code == std.os.ELOOP || code == std.os.ENAMETOOLONG,
+                _ => false,
+            }
+            if is_launch {
+                .LaunchFailed { kind, path: path.clone() }
+            } else {
+                fail .Runtime { message: "sqlite3.h probe ($path): $kind" }
+            }
+        },
+    }
+}
+
 priv fn nightly_gate_test_abi(context: NightlyContext, mut state: NightlyState, watch: std.sys.SignalWatcher)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { ToolError }
 {
@@ -554,13 +584,13 @@ priv fn nightly_gate_test_abi(context: NightlyContext, mut state: NightlyState, 
         context.cc_bin, ["-E", "-x", "c", "-"], "", context.base_env.view_of(),
         b"#include <sqlite3.h>\n", .Null, .Null, 0u64, "sqlite3.h probe", watch,
     )?
-    match probe {
-        .Ok(status) if is_exit_zero(status) => (),
-        .Ok(_) => {
+    match nightly_classify_abi_probe(probe)? {
+        .Ready => (),
+        .MissingHeader => {
             nightly_record_skip(context, mut state, "test_abi", .Required, "sqlite3_h_not_found")?
             return
         },
-        .Err(std.sys.IoError { kind, path }) => {
+        .LaunchFailed { kind, path } => {
             nightly_record_skip(context, mut state, "test_abi", .Required, "sqlite3_h_not_found")?
             nightly_write_log(log, "nightly: failed to launch sqlite3.h probe ($path): $kind\n", .Append)?
             return

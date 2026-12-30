@@ -538,6 +538,35 @@ test "bsqlite-trust nightly build mode handles unlaunchable CC and aliased --lib
         assert jstr_is(jget(jget(g_abi, "metrics"), "reason"), "sqlite3_h_not_found")
         assert std.sys.Fs.read_text("$out_bad_cc/logs/test_abi.log")?.contains("failed to launch sqlite3.h probe")
 
+        // 1b. Only executable launch failures skip the probe; setup/poller errors fail closed.
+        for launch_err in [
+            std.sys.io_of(std.os.ENOENT, "cc"),
+            std.sys.io_of(std.os.EACCES, "cc"),
+            std.sys.io_of(std.os.ENOTDIR, "cc"),
+            std.sys.io_of(std.os.EISDIR, "cc"),
+            std.sys.io_of(std.os.ELOOP, "cc"),
+            std.sys.io_of(std.os.ENAMETOOLONG, "cc"),
+        ] {
+            assert (try nightly_classify_abi_probe(.Err(launch_err.clone()))) is .Ok(.LaunchFailed { .. })
+        }
+        for infra_err in [
+            std.sys.io_of(std.os.ENOSPC, "epoll_ctl"),
+            std.sys.io_of(std.os.ENOMEM, "epoll_create1"),
+            std.sys.io_of(std.os.EMFILE, "pipe"),
+            std.sys.io_of(std.os.ENFILE, "pipe"),
+            std.sys.io_of(std.os.EAGAIN, "cc"),
+            std.sys.io_of(std.os.EPERM, "epoll_ctl"),
+            std.sys.io_of(std.os.EINVAL, "cc"),
+            std.sys.io_of(std.os.EBADF, "cc"),
+            std.sys.io_of(std.os.EEXIST, "epoll_ctl"),
+            std.sys.io_of(std.os.EIO, "cc"),
+            std.sys.io_of(std.os.EPIPE, "cc"),
+        ] {
+            assert (try nightly_classify_abi_probe(.Err(infra_err.clone()))) is .Err(ToolError.Runtime { .. })
+        }
+        assert (try nightly_classify_abi_probe(.Ok(std.sys.Exit.Code { code: 0u8 }))) is .Ok(.Ready)
+        assert (try nightly_classify_abi_probe(.Ok(std.sys.Exit.Code { code: 1u8 }))) is .Ok(.MissingHeader)
+
         // 2. Aliased --lib spelling (./ segment and trailing slash on --bin-dir) keeps the real file intact.
         let ok_cc: str = std.path.join(base, "ok-cc")
         let cc_script: str = "#!/bin/sh\n"
