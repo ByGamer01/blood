@@ -78,6 +78,12 @@ pub fn Attribute.bool_array(key: str, move value: Vec<bool>) -> Attribute {
 }
 
 /// Constructs a mixed-type or nested array attribute.
+///
+/// On decode, `decode_export_trace_request` normalizes empty arrays to `StrArray([])` and
+/// homogeneous scalar arrays to their typed `*Array` variants. Encoding, clamping, equality, and
+/// drop recurse linearly in nesting depth; each nested array consumes two protobuf message-depth
+/// levels, so more than 47 nested array levels on a span attribute exceed
+/// `proto.Options.standard()`'s default `max_depth` of 100 on decode.
 @inline
 pub fn Attribute.any_array(key: str, move value: Vec<AttrValue>) -> Attribute {
     Attribute { key: key.clone(), value: .AnyArray(move value) }

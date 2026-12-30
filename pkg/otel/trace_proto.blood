@@ -89,8 +89,22 @@ priv fn size_any_value(v: AttrValue) -> u64 {
         .Int(n) => 1u64 + proto.size_varint(n.to_u64()), // tag(3)=0x18 (1B) + 2's complement varint
         .Float(_) => 9u64, // tag(4)=0x21 (1B) + fixed64 (8B)
         .Bytes(bs) => size_ld_field(7u32, bs.len()),
-        .BoolArray(_) | .IntArray(_) | .FloatArray(_) | .StrArray(_) | .AnyArray(_) => size_ld_field(5u32, size_array_inner(v)),
+        .BoolArray(_) | .IntArray(_) | .FloatArray(_) | .StrArray(_) => size_ld_field(5u32, size_array_inner(v)),
+        .AnyArray(arr) => size_ld_field(5u32, size_any_array_inner(arr.view_of())),
     }
+}
+
+/// Encoded `ArrayValue` body length for an `AnyArray`, recursing directly (one frame per level).
+priv fn size_any_array_inner(arr: [AttrValue]) -> u64 {
+    let inner: u64 = 0u64
+    for i in 0..arr.len() {
+        let av_len: u64 = match arr[i] {
+            .AnyArray(sub) => size_ld_field(5u32, size_any_array_inner(sub.view_of())),
+            _ => size_any_value(arr[i]),
+        }
+        inner += size_ld_field(1u32, av_len)
+    }
+    inner
 }
 
 priv fn size_array_inner(v: AttrValue) -> u64 {
@@ -110,13 +124,6 @@ priv fn size_array_inner(v: AttrValue) -> u64 {
             for i in 0..arr.len() {
                 let av: u64 = size_ld_field(1u32, arr[i].len())
                 inner += size_ld_field(1u32, av)
-            }
-            inner
-        },
-        .AnyArray(arr) => {
-            let inner: u64 = 0u64
-            for i in 0..arr.len() {
-                inner += size_ld_field(1u32, size_any_value(arr[i]))
             }
             inner
         },
@@ -266,13 +273,69 @@ priv fn write_any_value(mut w: proto.Writer, v: AttrValue) {
                 w.present_string(1u32, arr[i])
             }
         },
-        .AnyArray(arr) => {
-            w.write_message_header(5u32, size_array_inner(v))
-            for i in 0..arr.len() {
+        .AnyArray(arr) => write_any_array(mut w, arr.view_of()),
+    }
+}
+
+priv fn has_nested_any_array(arr: [AttrValue]) -> bool {
+    for i in 0..arr.len() {
+        if arr[i] is .AnyArray { return true }
+    }
+    false
+}
+
+/// Records the encoded `ArrayValue` body length of `arr` and every nested `AnyArray` in pre-order
+/// into `lens`, returning `arr`'s body length in one linear pass.
+priv fn collect_any_array_lens(arr: [AttrValue], mut lens: Vec<u64>) -> u64 {
+    let slot: u64 = lens.len()
+    lens.push(0u64)
+    let inner: u64 = 0u64
+    for i in 0..arr.len() {
+        let av_len: u64 = match arr[i] {
+            .AnyArray(sub) => size_ld_field(5u32, collect_any_array_lens(sub.view_of(), mut lens)),
+            _ => size_any_value(arr[i]),
+        }
+        inner += size_ld_field(1u32, av_len)
+    }
+    lens.set(slot, inner) ?? ()
+    inner
+}
+
+/// Writes `AnyValue.array_value` (field 5) for `arr`, consuming pre-order `ArrayValue` body lengths
+/// recorded by `collect_any_array_lens` so nested arrays encode in linear time without
+/// `begin_message`/`end_message` buffer shifts.
+priv fn write_any_array_sized(mut w: proto.Writer, arr: [AttrValue], lens: [u64], mut cursor: u64) {
+    let inner: u64 = lens[cursor]
+    cursor += 1u64
+    w.write_message_header(5u32, inner)
+    for i in 0..arr.len() {
+        match arr[i] {
+            .AnyArray(sub) => {
+                let sub_inner: u64 = lens[cursor]
+                w.write_message_header(1u32, size_ld_field(5u32, sub_inner))
+                write_any_array_sized(mut w, sub.view_of(), lens, mut cursor)
+            },
+            _ => {
                 w.write_message_header(1u32, size_any_value(arr[i]))
                 write_any_value(mut w, arr[i])
-            }
-        },
+            },
+        }
+    }
+}
+
+priv fn write_any_array(mut w: proto.Writer, arr: [AttrValue]) {
+    if has_nested_any_array(arr) {
+        let lens: Vec<u64> = []
+        let _ = collect_any_array_lens(arr, mut lens)
+        let cursor: u64 = 0u64
+        write_any_array_sized(mut w, arr, lens.view_of(), mut cursor)
+        return
+    }
+    // Flat AnyArray: keep zero-alloc since no element recurses into another AnyArray.
+    w.write_message_header(5u32, size_any_array_inner(arr))
+    for i in 0..arr.len() {
+        w.write_message_header(1u32, size_any_value(arr[i]))
+        write_any_value(mut w, arr[i])
     }
 }
 
