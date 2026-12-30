@@ -55,10 +55,13 @@ pub fn job_id() -> u64 { std.rt.current_job_id() }
 /// [[PoolTasks]] runnable token before `body` runs and retaking it without waiting when `body`
 /// returns or fails (a carrier sheds any excess at its next job boundary).
 ///
-/// Preserves the caller's `needs` and forwards `fails`. No-op on Wasm, under the VM, and when no
-/// pool is running. On non-pool threads and nested calls it hands off no token of its own, though a
-/// running pool may still wake or spawn a carrier for queued work. Non-blocking callers (such as a
-/// zero timeout) should skip it.
+/// Preserves the caller's `needs` and forwards `fails`. The exit runs via `defer`, so it covers
+/// only structured exits (return and `fail`); if `body` traps, `defer` is skipped and the token
+/// stays handed off until the pool next retires the interval (for example on the next worker-loop
+/// iteration, worker trap recovery, or token retake). The bracket is a no-op on Wasm, under the VM,
+/// and when no pool is running. On non-pool threads and nested calls it hands off no token of its
+/// own, though a running pool may still wake or spawn a carrier for queued work. Non-blocking
+/// callers (such as a zero timeout) should skip it.
 @inline
 pub fn with_blocking<R: ?Discard>(body: () -> R fails E) -> R fails E {
     let tok = std.rt.enter_blocking(.Syscall)
