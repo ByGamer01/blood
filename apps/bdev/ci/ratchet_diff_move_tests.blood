@@ -146,5 +146,48 @@ test "ratchet-diff --ratchet lint: credits intra-package moves and isolates dist
         assert out_mix.contains("pkg/b/y.blood")
         assert out_mix.contains("empty def")
         assert out_mix.contains("loose/new.blood")
+
+        // 3. Ambiguous same-package metric labels stay file-scoped:
+        //    (a) a=13, b=15 -> a=14, b=13 flags a's growth (no cross-file donation from b);
+        //    (b) in-place growth a=12 -> a=13 plus duplicate b=12 flags both (added=2).
+        rd_move_write(repo_dir, "pkg/a/z.blood", "namespace p\npriv fn f() -> u64 { 1 }\n")
+        rd_move_git(repo_dir, ["add", "."])
+        rd_move_commit(repo_dir, "ambig-base")
+        rd_move_git(repo_dir, ["branch", "-f", "ambig_base"])
+        rd_move_write(repo_dir, "pkg/a/x.blood", "namespace p\npriv fn f() -> u64 { 2 }\n")
+        rd_move_write(repo_dir, "pkg/a/z.blood", "namespace p\npriv fn f() -> u64 { 2 }\n")
+        rd_move_git(repo_dir, ["add", "."])
+        rd_move_commit(repo_dir, "ambig-head")
+
+        let amb_base: str = std.text.join([
+            "{\"count\":3,\"warnings\":0,\"advice\":3,\"findings\":[",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.f\",\"span\":{\"file\":\"pkg/a/x.blood\",\"line\":2},\"message\":\"function `p.f` takes 13 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.f\",\"span\":{\"file\":\"pkg/a/z.blood\",\"line\":2},\"message\":\"function `p.f` takes 15 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.g\",\"span\":{\"file\":\"pkg/a/x.blood\",\"line\":2},\"message\":\"function `p.g` takes 12 parameters (advice threshold is 12)\"}",
+            "]}\n",
+        ], "\n")
+        let amb_head: str = std.text.join([
+            "{\"count\":4,\"warnings\":0,\"advice\":4,\"findings\":[",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.f\",\"span\":{\"file\":\"pkg/a/x.blood\",\"line\":2},\"message\":\"function `p.f` takes 14 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.f\",\"span\":{\"file\":\"pkg/a/z.blood\",\"line\":2},\"message\":\"function `p.f` takes 13 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.g\",\"span\":{\"file\":\"pkg/a/x.blood\",\"line\":2},\"message\":\"function `p.g` takes 13 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.g\",\"span\":{\"file\":\"pkg/a/z.blood\",\"line\":2},\"message\":\"function `p.g` takes 12 parameters (advice threshold is 12)\"}",
+            "]}\n",
+        ], "\n")
+        let ab_j: str = "${root}/amb-base.json"
+        let ah_j: str = "${root}/amb-head.json"
+        assert release_write(ab_j, amb_base) is .Ok(_)
+        assert release_write(ah_j, amb_head) is .Ok(_)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "ambig_base", "--head", "HEAD", "--root", repo_dir.clone(),
+            "--include-advice", "--json", "--enforce-rule", "too_many_params",
+            "--head-json", ah_j, "--base-json", ab_j,
+        ]) == 1u8
+        let out_amb: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_amb.contains("\"added\": 3")
+        assert out_amb.contains("\"enforced_added\": 3")
+        assert out_amb.contains("takes 14 parameters")
+        assert out_amb.contains("p.g")
     }
 }

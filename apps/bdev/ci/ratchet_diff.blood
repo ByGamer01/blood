@@ -17,9 +17,9 @@
 ///     buckets whose count grew or shrank, and `changed_files == 0` fast-paths `0 -> 0`); `lint`
 ///     runs `blood lint --json` in a temporary detached worktree (reused across HEAD and BASE in
 ///     commit mode) or compares pre-computed `--head-json` / `--base-json` reports, never mutating
-///     the live working tree, and pools non-empty `def_name` findings per nearest enclosing
-///     `package.blood` via `ratchet_diff_findings` so intra-package sibling/subdir moves keep credit
-///     without crossing packages; `symbol` reuses `kaizen_count_symbols_in_text` (both production and
+///     the live working tree, and remaps unambiguous intra-package moved `def_name` findings (one
+///     file on BASE, one file on HEAD, same nearest enclosing `package.blood`) before calling
+///     `ratchet_diff_findings`; `symbol` reuses `kaizen_count_symbols_in_text` (both production and
 ///     `*_tests.blood` files) and pools occurrences across touched files within the selected scope
 ///     via `ratchet_diff_findings` so intra-scope moves, renames, and drains never false-fail;
 ///     `pub-bytes` scans each touched production file's public signatures with `sig_scan_text` and
@@ -2342,17 +2342,33 @@ priv fn LintOptions.commit_owning_pkg(
     if found.len() > 0u64 { found } else if has_root { "." } else { "" }
 }
 
-/// Pools non-empty `def_name` lint findings into one `<pkg:DIR>` bucket per nearest enclosing
-/// `package.blood` (reusing `ratchet_diff_findings`'s existing `splits` bucket mechanism, like
-/// `ratchet_diff_symbol`). Findings without a `def_name`, without a file span, without an
-/// enclosing `package.blood`, or on a file renamed across package boundaries stay unpooled so
-/// existing rename/ancestor-split rules apply and unrelated packages never share `priv` credit.
-/// Note: `blood lint --json` emits `LintFinding.label()` (`vis_label`), which is unique per
-/// `(package, namespace, name)` for package-scoped `priv` items; two separate files declaring the
-/// same `priv` label inside one package namespace share a bucket.
-priv fn LintOptions.pool_by_package(
+/// Records the sole bucket file for `key`, or `""` once `key` appears in two distinct buckets.
+priv fn LintOptions.record_unique_bucket(
+    mut seen: std.BTreeMap<str, str>,
+    key: str,
+    bucket: str,
+) {
+    match seen.get_cloned(key) {
+        .None => { seen.insert(key.clone(), bucket.clone()) },
+        .Some(prev) => {
+            if prev.len() > 0u64 && prev != bucket {
+                seen.insert(key.clone(), "")
+            }
+        },
+    }
+}
+
+/// Remaps `base_findings` for unambiguous intra-package definition moves (a non-empty `def_name`
+/// and `rule` appearing in exactly one BASE bucket and exactly one distinct HEAD bucket under the
+/// same nearest enclosing regular `package.blood`) onto the HEAD bucket so `ratchet_diff_findings`
+/// and `LintMetricSpec.match_bucket` credit sibling and non-descendant splits unchanged.
+/// Ambiguous labels (present in multiple files on either side, such as duplicate `priv` labels or
+/// an in-place growth alongside a new copy), empty `def_name`, spanless findings, manifest-less
+/// files, files whose enclosing `package.blood` changed, and cross-package renames stay untouched
+/// so ordinary file/rename/ancestor-split matching applies.
+priv fn LintOptions.remap_moved_defs(
     root: str,
-    mut resolved: ResolvedDiff,
+    resolved: ResolvedDiff,
     mut base_findings: Vec<RatchetFinding>,
     head_findings: [RatchetFinding],
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
@@ -2370,6 +2386,10 @@ priv fn LintOptions.pool_by_package(
         .Worktree => .None,
     }
     let wt_cache: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let split_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for sp in resolved.splits {
+        split_map.insert(HeadItem.norm_path(sp.from), HeadItem.norm_path(sp.to))
+    }
     let cross_pkg_base: std.BTreeSet<str> = std.BTreeSet.new()
     let cross_pkg_head: std.BTreeSet<str> = std.BTreeSet.new()
     for ren in resolved.plan.renames {
@@ -2383,27 +2403,56 @@ priv fn LintOptions.pool_by_package(
             let _ = cross_pkg_head.insert(HeadItem.norm_path(ren.to))
         }
     }
-    for i in 0u64..base_findings.len() {
-        if base_findings[i].definition.len() == 0u64 || base_findings[i].file.len() == 0u64 { continue }
-        let raw: str = HeadItem.norm_path(base_findings[i].file)
-        if cross_pkg_base.contains(raw) { continue }
-        let pkg: str = LintOptions.commit_owning_pkg(raw, base_roots, base_has_root)
-        if pkg.len() > 0u64 {
-            base_findings[i].file = "<pkg:${pkg}>"
+
+    let base_sole: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let base_item_keys: Vec<str> = Vec.with_capacity(base_findings.len())
+    for bf in base_findings {
+        if bf.definition.len() == 0u64 || bf.file.len() == 0u64 {
+            base_item_keys.push("")
+            continue
         }
+        let raw: str = HeadItem.norm_path(bf.file)
+        if cross_pkg_base.contains(raw) {
+            base_item_keys.push("")
+            continue
+        }
+        let pkg: str = LintOptions.commit_owning_pkg(raw, base_roots, base_has_root)
+        if pkg.len() == 0u64 {
+            base_item_keys.push("")
+            continue
+        }
+        let bucket: str = resolved.plan.rename_from.get_cloned(raw) ?? raw
+        let k: str = HeadItem.bucket_key(bf.rule, pkg, bf.definition)
+        LintOptions.record_unique_bucket(mut base_sole, k, bucket)
+        base_item_keys.push(k)
     }
-    let seen_head: std.BTreeSet<str> = std.BTreeSet.new()
+
+    let head_sole: std.BTreeMap<str, str> = std.BTreeMap.new()
     for hf in head_findings {
         if hf.definition.len() == 0u64 || hf.file.len() == 0u64 { continue }
         let raw: str = HeadItem.norm_path(hf.file)
-        if cross_pkg_head.contains(raw) || seen_head.contains(raw) { continue }
-        let _ = seen_head.insert(raw.clone())
+        if cross_pkg_head.contains(raw) { continue }
         let pkg: str = match head_commit_roots {
             .Some((hr, hroot)) => LintOptions.commit_owning_pkg(raw, hr, hroot),
             .None => LintOptions.worktree_owning_pkg(root, raw, mut wt_cache),
         }
-        if pkg.len() > 0u64 {
-            resolved.splits.push(PathRewrite { from: raw, to: "<pkg:${pkg}>" })
+        if pkg.len() == 0u64 { continue }
+        let bucket: str = split_map.get_cloned(raw) ?? raw
+        let k: str = HeadItem.bucket_key(hf.rule, pkg, hf.definition)
+        LintOptions.record_unique_bucket(mut head_sole, k, bucket)
+    }
+
+    for i in 0u64..base_findings.len() {
+        let k: str = base_item_keys[i]
+        if k.len() == 0u64 { continue }
+        let bb: str = base_sole.get_cloned(k) ?? ""
+        let hb: str = head_sole.get_cloned(k) ?? ""
+        // Skip if `hb` is the source of an unrelated rename so `ratchet_diff_findings` does not
+        // redirect the remapped base finding through `rename_map`.
+        if bb.len() > 0u64 && hb.len() > 0u64 && bb != hb
+            && !(resolved.plan.rename_from.get_cloned(hb) is .Some(_))
+        {
+            base_findings[i].file = hb
         }
     }
     .Ok(())
@@ -2437,7 +2486,7 @@ priv fn LintOptions.run(
                 .Err(e) => return .Err(e),
             },
         }
-    if LintOptions.pool_by_package(req.root, mut resolved, mut base_findings, head_findings.view_of()) is .Err(e) {
+    if LintOptions.remap_moved_defs(req.root, resolved, mut base_findings, head_findings.view_of()) is .Err(e) {
         return .Err(e)
     }
     .Ok(resolved.finish(LINT_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
