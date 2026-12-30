@@ -189,7 +189,7 @@ priv fn open_peer_closed_server(move server: Stream) -> (Wire, tls.Conn, Option<
     (server_wire, server_conn, server_alpn)
 }
 
-priv fn connected(client_cert: Option<str> = .None, client_key: [u8; 32] = [0; 32]) -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock, std.test.Asserts, tls.Tls } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
+priv fn connected(client_cert: Option<str> = .None, client_key: [u8; 32] = [0; 32]) -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
     let client_auth: Option<tls.ClientAuth> = if client_cert is .Some(encoded) {
         let roots = tls.TrustStore.new()
         let der = hex(encoded)
@@ -260,21 +260,26 @@ priv fn connected(client_cert: Option<str> = .None, client_key: [u8; 32] = [0; 3
             fail err
         }
     }
-    std.sys.Clock.sleep(std.time.millis(1))
-    let server_wait: Handshake = try {
-        want_waiting(server_hs.advance()?)?
-    } catch {
-        err => {
-            client_wait.close()
-            fail err
+    // A blocked server may not have received the whole ClientHello yet. Keep driving
+    // both peers until the client has sent its final flight, then finish the server.
+    let (client, server_wait) = loop (c: Handshake = client_wait, s: Handshake = server_hs, left: u64 = 1024) {
+        let next = try { want_waiting(s.advance()?)? } catch {
+            err => { c.close(); fail err }
         }
-    }
-    let client: Stream = try {
-        want_open(client_wait.advance()?)?
-    } catch {
-        err => {
-            server_wait.close()
-            fail err
+        let step = c.advance() catch {
+            err => { next.close(); fail err }
+        }
+        match move step {
+            .Open { stream } => break (stream, next)
+            .Waiting { hs } => {
+                if left == 0 {
+                    hs.close()
+                    next.close()
+                    fail HandshakeError.Io
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(hs, next, left - 1)
+            }
         }
     }
     let server: Stream = try {
