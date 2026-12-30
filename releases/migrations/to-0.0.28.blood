@@ -1,0 +1,19 @@
+// Migration rules for v0.0.28 (schema_version 1).
+Migration {
+    schema_version: 1
+    to: "0.0.28"
+    rules: [
+        .Note { symbol: "tls.Tls", message: "implement open_client_config and accept_at; reject unsupported policy, wipe keys on failure and require a timestamp for client authentication", origin: .Blood }
+        .Note { symbol: "tls.ClientConfig", message: "adds client_identity and expected_uri_sans; now linear even without an identity, consume or wipe on every exit", origin: .Blood }
+        .Note { symbol: "tls.Client.from_shared", message: "adds trailing defaulted client_identity and expected_uri_sans; update function references", origin: .Blood }
+        .Note { symbol: "tls.ServerConfig", message: "adds optional client_auth; update exhaustive patterns", origin: .Blood }
+        .Note { symbol: "tls.ServerConfigError", message: "handle EmptyClientRoots in exhaustive matches", origin: .Blood }
+        .Note { symbol: "tls.Rule", message: "handle CertificateRequired in exhaustive matches", origin: .Blood }
+        .Rename { from: "tls.ServerKeyKind", to: "tls.KeyKind", origin: .Blood }
+        .Note { symbol: "tls.ServerKey.kind", message: "returns KeyKind shared by client and server keys; Rsa now carries form: RsaForm, use .Rsa { form: .Rsae } for rsaEncryption", origin: .Blood }
+        .Note { symbol: "tls.ServerPeer", message: "adds scheme and a private verified leaf; read peer_cert_der() and use .. in patterns", origin: .Blood }
+        .Note { symbol: "tls.io.Handshake.server", message: "pass wall time after seed and before now_ms for certificate validation", origin: .Blood }
+        .Note { symbol: "tls.io.Handshake.server_manual", message: "pass wall time after seed for certificate validation", origin: .Blood }
+        .Note { symbol: "tls.io.Stream.from_conn", message: "adds trailing defaulted server_peer; for ServerEstablished pass .None for alpn and .Some(move peer) for server_peer", origin: .Blood }
+    ]
+}

@@ -50,6 +50,9 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
 
 ## Behavior and limits
 
+- **Unsupported policy fails closed:** `open_client_config` rejects a client identity, URI SAN
+  expectations or explicit groups with `tls.Error.Disabled`. `open_server` always rejects,
+  including when client authentication is configured. Both consume and wipe supplied keys.
 - **Client-only, TLS 1.3 only, sans-I/O:** sets both minimum and maximum protocol version to TLS
   1.3 over memory BIOs, disables session caching (`SSL_SESS_CACHE_OFF`) and `SSL_OP_NO_TICKET`
   (any TLS 1.3 `NewSessionTicket` sent by a server is absorbed and discarded without caching or

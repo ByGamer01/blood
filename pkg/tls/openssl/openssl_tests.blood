@@ -418,7 +418,7 @@ priv fn connect_loopback(
         if peer_opt is .None {
             let step_res: Result<tls.Step, tls.Error> = try tls.Tls.step(conn, mut rx_c, mut tx_c)
             match move step_res {
-                .Ok(.NeedMore) => ()
+                .Ok(.NeedMore) | .Ok(.ServerEstablished { .. }) => ()
                 .Ok(.Established { peer }) => peer_opt = .Some(peer)
                 .Err(err) => {
                     tls.Tls.close(move conn)
@@ -2464,6 +2464,33 @@ test "bounds queued KeyUpdate records while tx is undrained" {
             assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
             assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
             assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+        }
+    }
+}
+
+test "Live opens ordinary configs but refuses identity, URI checks and explicit groups" {
+    let fx = make_p256_fixture("example.test", 1, 2)?
+    let client = tls.cert_client_leaf_p256(
+        "spiffe://example.test/client", test_validity(), fx.ca_der.view_of(), [1; 32], [3; 32], serial_byte(3),
+    )?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(fx.ca_der.view_of())?
+    provide { Sys, Live } {
+        let plain = tls.ClientConfig { server_name: .Dns { name: "example.test" }, roots: roots.clone() }
+        let c = tls.Tls.open_client_config(move plain, [0; 32], test_now())?
+        tls.Tls.close(move c)
+        let identity = tls.ClientIdentity.new([client], tls.ClientKey.p256([3; 32])?)?
+        let name: tls.ServerName = .Dns { name: "example.test" }
+        let configs: Vec<tls.ClientConfig> = [
+            tls.ClientConfig { server_name: name.clone(), roots: roots.clone(), client_identity: .Some(move identity) },
+            tls.ClientConfig { server_name: name.clone(), roots: roots.clone(), expected_uri_sans: ["spiffe://example.test/server"] },
+            tls.ClientConfig { server_name: name, roots, groups: [.Secp384r1] },
+        ]
+        for config in move configs {
+            match (try tls.Tls.open_client_config(move config, [0; 32], test_now())) {
+                .Ok(conn) => { tls.Tls.close(move conn); assert false }
+                .Err(err) => assert err is .Disabled
+            }
         }
     }
 }

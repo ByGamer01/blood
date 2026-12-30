@@ -220,7 +220,7 @@ priv fn srv_record_scheme(mut schemes: ServerSchemes, scheme: SigScheme) {
     }
 }
 
-priv fn srv_pick_scheme(kind: ServerKeyKind, schemes: ServerSchemes) -> Option<SigScheme> {
+priv fn srv_pick_scheme(kind: KeyKind, schemes: ServerSchemes) -> Option<SigScheme> {
     for i in 0..schemes.len {
         let scheme = schemes.offered[i]
         if sign_scheme_fits(kind, scheme) { return .Some(scheme) }

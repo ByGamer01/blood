@@ -49,12 +49,17 @@ rolls back the flight. `ClientIdentity.new` and `ClientIdentity.from_pem` valida
 upfront. Client keys are shared by `ClientIdentity.share`; each explicit `ClientIdentity.wipe`
 releases one handle and the last release zeroizes the key.
 
-`ClientConfig` is unconditionally linear, even without an identity. Consume it with
-`TlsHandshake.client` or `Client.from_config`, or release it with `ClientConfig.wipe`. The `tls.io`
-timestamped constructors are `server_at` and `server_manual_at`; `server` and `server_manual` are
-the non-mTLS constructors and fail closed when client authentication is configured without a
-timestamp. `http.accept_tls` and `BoundServer.run_tls` still use the non-timestamped constructors;
-client-auth wiring for those HTTP entry points is separate.
+`ClientConfig` is linear, even without an identity. Consume it with `Tls.open_client_config`,
+`TlsHandshake.client` or `Client.from_config`, or release it with `ClientConfig.wipe`.
+`Tls.open_client` remains the shared-root path for clients without custom groups, identities
+or URI checks. A backend that cannot honor the requested policy must reject it.
+
+Provide one `Tls` layer for the lifetime of the listener and its connections. Register with
+`Tls.open_server`, use `Tls.accept_at` with wall time for client authentication, then release
+with `Tls.close_server`. `Tls.accept` without a timestamp rejects even optional client auth.
+`Step.ServerEstablished` carries a `ServerPeer`; `peer_cert_der()` borrows the verified client
+leaf, not an unverified certificate or a guarantee that its URI is authorized. Both `tls.io`
+server constructors take wall time; HTTP obtains it from `std.sys.Clock.wall()`.
 
 TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, OCSP/CRL checking,
 `certificate_authorities`, or post-handshake client authentication.

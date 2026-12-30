@@ -9,16 +9,17 @@
 
 ## Handshake
 
-Construct a client or server with `Handshake.client`, `Handshake.server`, or the timestamped
-`Handshake.server_at` required for client authentication. The socket must already be non-blocking.
+Provide one `tls.Tls` layer at the root. Construct a client with `Handshake.client` or a server
+with `Handshake.server` and a `tls.Server` from `tls.Tls.open_server`. Pass wall time for
+certificate validation before the monotonic deadline arguments. The socket must be non-blocking.
 Call `Handshake.drive` once after construction, then again each time the socket is ready. A drive
 at or after the deadline fails with `HandshakeError.Timeout`.
 
 `Drive.Waiting` retains the handshake. `Drive.Open` returns an established `Stream`. `HandshakeError` is `Timeout`, `Io` (socket failure or EOF before the handshake finishes) or `Protocol` (TLS failure). Every failure closes the socket and wipes handshake state. `Handshake.close` does the same for a waiting handshake.
 
-If your event loop owns the deadline, construct with `Handshake.client_manual`,
-`Handshake.server_manual`, or `Handshake.server_manual_at` and call `Handshake.advance()` instead.
-The client timestamp and the timestamped server constructor set certificate validation times. Check
+If your event loop owns the deadline, construct with `Handshake.client_manual` or
+`Handshake.server_manual` and call `Handshake.advance()` instead.
+Both require a wall timestamp after the seed, independent of the monotonic deadline. Check
 the deadline before each advance and call `Handshake.close` on timeout. Manual handshakes have no
 internal deadline. Calling `drive` on one closes the socket and fails with
 `HandshakeError.Timeout`.
