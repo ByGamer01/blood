@@ -418,6 +418,9 @@ UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
 
 UI_LINUX_INTERNAL float effective_scale(const LinuxShell *s) {
     float bs = (s && s->scale > 0.0f) ? s->scale : 1.0f;
+    if (s && s->kind == UI_SURFACE_WAYLAND && s->wl_buffer_scale >= 1) {
+        bs = (float)s->wl_buffer_scale;
+    }
     return bs * ui_scale_of(s);
 }
 
@@ -443,7 +446,9 @@ static uint32_t wayland_axis_px(
     return surf * bs;
 }
 
-static void compute_wayland_gpu_dims(
+// Picks the largest integer buffer_scale in [1, out_scale] that fits both exact axes within
+// `max_dim`. Returns false when an exact axis exceeds `max_dim` even at buffer_scale 1.
+static bool compute_wayland_gpu_dims(
     uint32_t w_pt, uint32_t h_pt, float ui_scale, uint32_t comp_ver, float out_scale,
     uint32_t max_dim, uint32_t cap_w, uint32_t cap_h, bool exact_w, bool exact_h,
     uint32_t *pw_out, uint32_t *ph_out, int32_t *bs_out
@@ -451,43 +456,63 @@ static void compute_wayland_gpu_dims(
     uint32_t gw = w_pt < 1u ? 1u : (w_pt > 16384u ? 16384u : w_pt);
     uint32_t gh = h_pt < 1u ? 1u : (h_pt > 16384u ? 16384u : h_pt);
     float ui_sc = (isfinite(ui_scale) && ui_scale >= 0.25f) ? ui_scale : 1.0f;
-    int32_t want_bs = (comp_ver >= 3u && out_scale >= 1.0f) ? (int32_t)out_scale : 1;
-    if (want_bs < 1) want_bs = 1;
-    if (want_bs > 4) want_bs = 4;
+    int32_t want_bs = 1;
+    if (comp_ver >= 3u && out_scale >= 1.0f) {
+        want_bs = out_scale >= 4.0f ? 4 : (int32_t)out_scale;
+    }
+    while (want_bs > 1) {
+        uint32_t lim = max_dim / (uint32_t)want_bs;
+        if ((!exact_w || cap_w <= lim) && (!exact_h || cap_h <= lim)) break;
+        want_bs--;
+    }
     uint32_t ubs = (uint32_t)want_bs;
     *pw_out = wayland_axis_px(gw, ui_sc, ubs, max_dim, cap_w, exact_w);
     *ph_out = wayland_axis_px(gh, ui_sc, ubs, max_dim, cap_h, exact_h);
     *bs_out = want_bs;
+    return (!exact_w || cap_w <= max_dim) && (!exact_h || cap_h <= max_dim);
 }
 
-static void wayland_gpu_dims(LinuxShell *s, uint32_t *pw_out, uint32_t *ph_out) {
+static bool wayland_gpu_dims(LinuxShell *s, uint32_t *pw_out, uint32_t *ph_out, int32_t *bs_out) {
     int32_t want_bs = 1;
     bool bounded = s->configured && s->acked_fixed;
     uint32_t cap_w = (bounded && s->acked_w > 0) ? (uint32_t)s->acked_w : 0u;
     uint32_t cap_h = (bounded && s->acked_h > 0) ? (uint32_t)s->acked_h : 0u;
-    bool exact_w = cap_w > 0u && (s->acked_exact || s->w_pt >= wayland_points_for(s, cap_w, true));
-    bool exact_h = cap_h > 0u && (s->acked_exact || s->h_pt >= wayland_points_for(s, cap_h, true));
-    compute_wayland_gpu_dims(
+    bool fill_w = cap_w > 0u && (s->acked_exact || s->w_pt >= wayland_points_for(s, cap_w, true));
+    bool fill_h = cap_h > 0u && (s->acked_exact || s->h_pt >= wayland_points_for(s, cap_h, true));
+    bool fits = compute_wayland_gpu_dims(
         s->w_pt, s->h_pt, ui_scale_of(s), s->wl_comp_ver, s->scale, ui_gpu_max_dim(s->gpu),
-        cap_w, cap_h, exact_w, exact_h, pw_out, ph_out, &want_bs
+        cap_w, cap_h, fill_w, fill_h, pw_out, ph_out, &want_bs
     );
-    if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
-        wl_surface_set_buffer_scale(s->wl_surf, want_bs);
-        s->wl_buffer_scale = want_bs;
+    if (s->acked_exact && !fits) {
+        // Without wp_viewporter no buffer <= max_dim can match this mandatory geometry; suppress
+        // both frame presents and bare min-size commits (via wl_scale_pending) until a fitting
+        // configure arrives so the compositor never raises invalid_surface_state.
+        s->wl_exact_oversize = true;
         s->wl_scale_pending = true;
+        return false;
     }
+    s->wl_exact_oversize = false;
+    if (s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
+        if (s->wl_surf) {
+            wl_surface_set_buffer_scale(s->wl_surf, want_bs);
+            s->wl_scale_pending = true;
+        }
+        s->wl_buffer_scale = want_bs;
+    }
+    *bs_out = want_bs;
+    return true;
 }
 
 UI_LINUX_INTERNAL void resize_gpu_for_shell(LinuxShell *s) {
     if (!s || !s->gpu) return;
-    float es = effective_scale(s);
     if (s->kind == UI_SURFACE_WAYLAND) {
         uint32_t pw = 0u, ph = 0u;
-        wayland_gpu_dims(s, &pw, &ph);
-        ui_gpu_resize_px(s->gpu, s->w_pt, s->h_pt, pw, ph, es);
+        int32_t bs = 1;
+        if (!wayland_gpu_dims(s, &pw, &ph, &bs)) return;
+        ui_gpu_resize_px(s->gpu, s->w_pt, s->h_pt, pw, ph, (float)bs * ui_scale_of(s));
         return;
     }
-    ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, es);
+    ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, effective_scale(s));
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
@@ -1938,9 +1963,11 @@ static uint64_t present_scene(
         s->animating = active;
     }
     if (s->kind == UI_SURFACE_WAYLAND) {
+        if (s->wl_exact_oversize) return 0;
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
-        if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core) || s->w_pt != w || s->h_pt != h) return 0;
+        if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core)
+            || s->wl_exact_oversize || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);

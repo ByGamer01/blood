@@ -1066,7 +1066,7 @@ test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, c
         let p_end = c.find("static bool push_locked(") ?? 0
         assert p_ix > 0 && p_end > p_ix
         let s_ix = c.find("static uint32_t wayland_axis_px(") ?? 0
-        let s_end = c.find("static void wayland_gpu_dims(") ?? 0
+        let s_end = c.find("static bool wayland_gpu_dims(") ?? 0
         assert s_ix > 0 && s_end > s_ix
         let td = std.r#test.TempDir.with_prefix("ui_linux_w1a")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -1318,7 +1318,8 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     let .Some(cflags) = pkg_flags_for("--cflags", ["wayland-client", "xkbcommon", "xcb"])? else { return true }
     let .Some(libs) = pkg_flags_for("--libs", ["wayland-client", "xkbcommon", "xcb"])? else { return true }
     // No probe links the GPU, so every one gets its limit and default ui_gpu_resize_px forwarder.
-    let body: str = "${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\n"
+    let body: str = "${probe}\n"
+    if !probe.contains("uint32_t ui_gpu_max_dim(") { body.push("uint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\n") }
     if !probe.contains("void ui_gpu_resize_px(") {
         body.push("void ui_gpu_resize_px(UiGpu *g, uint32_t w, uint32_t h, uint32_t, uint32_t, float sc) { ui_gpu_resize(g, w, h, sc); }\n")
     }

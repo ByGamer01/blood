@@ -1111,6 +1111,7 @@ static void apply_wayland_configure(
     LinuxShell *s, int32_t aw, int32_t ah, bool fixed, bool exact,
     uint32_t cfg_w, uint32_t cfg_h, bool bound_w, bool bound_h
 ) {
+    bool was_configured = s->configured;
     bool cap_changed = (fixed != s->acked_fixed)
         || (exact != s->acked_exact)
         || (fixed && (aw != s->acked_w || ah != s->acked_h));
@@ -1125,11 +1126,11 @@ static void apply_wayland_configure(
         uint32_t nh = cfg_h > 0u ? wayland_points_for(s, cfg_h, bound_h) : s->h_pt;
         set_size(s, nw, nh);
     }
-    // Re-size and wake an idle window when the surface-size bound changes without altering
-    // integer logical points (for example 1365 -> 1366 at 1.75x).
-    if (s->w_pt == old_w && s->h_pt == old_h && cap_changed && s->gpu) {
+    // Re-size and wake an idle window when the surface-size bound changes (or a remap finishes)
+    // without altering integer logical points (for example 1365 -> 1366 at 1.75x).
+    if (s->w_pt == old_w && s->h_pt == old_h && (cap_changed || !was_configured) && s->gpu) {
         resize_gpu_for_shell(s);
-        ui_linux_request_repaint(s);
+        if (!s->wl_exact_oversize) ui_linux_request_repaint(s);
     }
 }
 
@@ -1316,6 +1317,7 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     s->acked_h = 0;
     s->acked_fixed = false;
     s->acked_exact = false;
+    s->wl_exact_oversize = false;
     s->configured = false;
     if (!s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire)) return;
     // Keep the shell alive across output unplug/DPMS so a later show recreates the layer surface.
@@ -1503,6 +1505,7 @@ static void destroy_toplevel(LinuxShell *s) {
     s->acked_fixed = false;
     s->pending_exact = false;
     s->acked_exact = false;
+    s->wl_exact_oversize = false;
 }
 
 // Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.
@@ -1568,6 +1571,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->wl_comp_ver = 0u;
     s->wl_buffer_scale = 0;
     s->wl_scale_pending = false;
+    s->wl_exact_oversize = false;
     if (s->wl_reg) { wl_registry_destroy(s->wl_reg); s->wl_reg = NULL; }
     free(reg);
     if (s->wl_dpy) { wl_display_disconnect(s->wl_dpy); s->wl_dpy = NULL; }
