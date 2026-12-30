@@ -183,7 +183,7 @@ priv fn build_link_flag_display(flag: str) -> str {
         let b = bs[i]
         let safe = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
             || b == '-' || b == '_' || b == '.' || b == '/' || b == '+' || b == ',' || b == ':' || b == '=' || b == '@'
-        if !safe { return std.os.shell_quote(flag) }
+        if !safe { return blood.drive_core.sanitize_terminal_text(std.os.shell_quote(flag), false, 0u64) }
     }
     flag.clone()
 }

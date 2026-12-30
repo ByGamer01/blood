@@ -156,6 +156,10 @@ test "staticlib link_flags formatting, V2Report omit_empty, and TTY build note" 
         let rendered = blood.diag.render_styled_lines(blood.diag.render_human_doc(doc, 100u64, .Mono), .Mono)
         assert rendered.contains("link with: -lm")
     }
+    let long_note = build_link_flags_note(["-L/very/long/copy/paste/vendor/library/search/path", "-lm"])
+    let long_doc = blood.diag.HumanDoc.Build { name: "libapp.a", out_path: "libapp.a", note: long_note.clone() }
+    assert blood.diag.render_styled_lines(blood.diag.render_human_doc(long_doc, 40u64, .Mono), .Mono).contains(long_note)
+    assert !build_link_flag_display("-Wl,a\nb").contains("\n")
 }
 
 test "staticlib reports external link_flags identically on fresh and cached builds" {
@@ -184,6 +188,7 @@ test "staticlib reports external link_flags identically on fresh and cached buil
         let j2 = tgt_run(jinv, root)?
         assert j2.code == 0u8
         let r2 = std.json.decode<V2Report>(j2.text.trim())?
-        assert r2.ok && r2.seal_hit && r2.link_flags == ["-lm"]
+        assert r2.ok && r2.link_flags == ["-lm"]
+        if blood.emit.link_proof_target_supported(host.profile(), host.env()) { assert r2.seal_hit }
     }
 }

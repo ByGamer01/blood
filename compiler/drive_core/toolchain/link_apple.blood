@@ -428,15 +428,20 @@ priv struct StaticlibLinkPlan {
     priv link_flags: Vec<str>
 }
 
+/// No-follow `lstat` classification of one staticlib library candidate path, shared by archive
+/// resolution and `StaticLib` link proofs so symlinks (including dangling ones) never diverge.
 @derive(Copy)
-priv enum StaticlibEntryState { Absent, Present, Error }
+pub enum StaticlibEntryState { Absent, File, NonFile, Error }
 
-/// Probe `path` with `lstat` without following symlinks. `ENOENT` and `ENOTDIR` mean absent; any
-/// other nonzero status is reported as `Error` so archive lookup fails closed.
-priv fn staticlib_entry_state(path: str) -> StaticlibEntryState needs { std.os.Libc } {
+/// Probe `path` with `lstat` without following symlinks. `ENOENT` and `ENOTDIR` mean `Absent`;
+/// regular files are `File`; symlinks (including dangling ones), directories, and special files are
+/// `NonFile`; any other nonzero status is `Error` so callers fail closed.
+pub fn staticlib_entry_state(path: str) -> StaticlibEntryState needs { std.os.Libc } {
     let st = std.sys.zero_stat()
     let code = std.os.lstat_code(path, mut st)
-    if code == 0 { return .Present }
+    if code == 0 {
+        return if std.sys.stat_meta(st).kind is .File { .File } else { .NonFile }
+    }
     if code == std.os.ENOENT || code == std.os.ENOTDIR { .Absent } else { .Error }
 }
 
@@ -474,15 +479,15 @@ priv fn staticlib_resolve_lib_in_dirs(lib: str, lib_dirs: [str], is_apple: bool)
             let sh = join_root_rel(dir, "lib$lib$ext")
             match staticlib_entry_state(sh) {
                 .Absent => ()
-                .Present => return .Shared { dir: dir.clone() }
+                .File | .NonFile => return .Shared { dir: dir.clone() }
                 .Error => return .Invalid { path: sh }
             }
         }
         let ar = join_root_rel(dir, "lib$lib.a")
         match staticlib_entry_state(ar) {
             .Absent => continue
-            .Error => return .Invalid { path: ar }
-            .Present => {
+            .NonFile | .Error => return .Invalid { path: ar }
+            .File => {
                 if staticlib_is_regular_archive(ar) { return .Bundled { dir: dir.clone(), path: ar } }
                 return .Invalid { path: ar }
             }
@@ -491,34 +496,16 @@ priv fn staticlib_resolve_lib_in_dirs(lib: str, lib_dirs: [str], is_apple: bool)
     .External
 }
 
-/// Validate `inputs` with the canonical linker-input checks and split them into regular static `.a`
-/// archives inside `inputs.lib_dirs` (package-confined `lib_dirs` and verified `Ffi.archives`
-/// `lib/` directories) to bundle, plus external linker flags rendered by [[link_plan_args]] for the
-/// host linker. Keeps the last occurrence of duplicate bundled archive paths so dependents precede
-/// dependencies on single-pass linkers, and omits `-L` for directories consumed solely by bundled
-/// archives.
+/// Validate `inputs` via [[link_inputs_refusal]] and split them into regular static `.a` archives
+/// inside `inputs.lib_dirs` to bundle plus external linker flags rendered by [[link_plan_args]] for
+/// the host linker. Once an external or shared-shadowed library appears, later `lib_dirs` archives
+/// stay external in order (still validated) so `ld -r` cannot drop members an earlier external
+/// library needs. Omits bundled-only `-L` dirs only when `ld_flags` carries no `-l`.
 priv fn staticlib_split_inputs(target: Target, inputs: LinkInputs) -> Result<StaticlibLinkPlan, str> needs { std.os.Libc } {
     let is_apple = target.obj_format() is compiler.ObjFormat.MachO
-    if link_inputs_refused(inputs) is .Some(bad) {
-        return .Err("refused unsafe link $bad: must be a plain name and not a reserved linker option")
-    }
+    if link_inputs_refusal(target, inputs) is .Some(why) { return .Err(why) }
     if !is_apple && inputs.frameworks.len() > 0 {
         return .Err("static archive target '${target.triple()}' does not support Apple frameworks")
-    }
-    if is_apple && link_first_bad_framework_flag(inputs.ld_flags) is .Some(bad) {
-        return .Err("unpinned macOS framework search path `$bad`: only /System/Library/Frameworks and /Library/Frameworks are allowed")
-    }
-    let rpath_target: RpathTarget = if is_apple { .MachO } else { .Other }
-    if link_first_bad_rpath_flag(inputs.ld_flags, rpath_target) is .Some(bad) {
-        return .Err("refused unsafe rpath `$bad`: @ requires Mach-O; no empty or relative rpath")
-    }
-    if is_apple {
-        for tok in link_at_rpath_tokens(inputs.ld_flags) {
-            let rel = tok[1u64..tok.len()].clone()
-            if link_response_file_present(rel) {
-                return .Err("refused rpath `$tok`: collides with existing path `$rel` in cwd")
-            }
-        }
     }
     if inputs.libs.len() == 0 && inputs.lib_dirs.len() == 0 && inputs.frameworks.len() == 0 && inputs.ld_flags.len() == 0 {
         return .Ok(StaticlibLinkPlan { bundled: [], link_flags: [] })
@@ -527,6 +514,7 @@ priv fn staticlib_split_inputs(target: Target, inputs: LinkInputs) -> Result<Sta
     let ext_needed_dirs = Set.new<str>()
     let bundled: Vec<str> = []
     let ext_libs: Vec<str> = []
+    let saw_external = false
     for lib in inputs.libs {
         if link_optional_lib_name(lib) is .Some(_) {
             ext_libs.push(lib.clone())
@@ -534,23 +522,33 @@ priv fn staticlib_split_inputs(target: Target, inputs: LinkInputs) -> Result<Sta
         }
         match staticlib_resolve_lib_in_dirs(lib, inputs.lib_dirs.view_of(), is_apple) {
             .Bundled { dir, path } => {
-                let _ = bundled_dirs.insert(dir)
-                pkg_push_lib_last(mut bundled, path)
+                if saw_external {
+                    let _ = ext_needed_dirs.insert(dir)
+                    ext_libs.push(lib.clone())
+                } else {
+                    let _ = bundled_dirs.insert(dir)
+                    pkg_push_lib_last(mut bundled, path)
+                }
             }
             .Shared { dir } => {
+                saw_external = true
                 let _ = ext_needed_dirs.insert(dir)
                 ext_libs.push(lib.clone())
             }
-            .External => ext_libs.push(lib.clone())
+            .External => {
+                saw_external = true
+                ext_libs.push(lib.clone())
+            }
             .Invalid { path } => {
                 return .Err("static archive cannot bundle '$path': expected a regular non-symlink static archive")
             }
         }
     }
+    let keep_all_dirs = link_ld_flag_libs(inputs.ld_flags).len() > 0
     let seen_ext_dirs = Set.new<str>()
     let ext_dirs: Vec<str> = []
     for dir in inputs.lib_dirs {
-        if bundled_dirs.contains(dir) && !ext_needed_dirs.contains(dir) { continue }
+        if !keep_all_dirs && bundled_dirs.contains(dir) && !ext_needed_dirs.contains(dir) { continue }
         if seen_ext_dirs.insert_str_view(dir) { ext_dirs.push(dir.clone()) }
     }
     let ext_inputs = LinkInputs {

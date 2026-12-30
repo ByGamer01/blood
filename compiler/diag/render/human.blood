@@ -2412,7 +2412,7 @@ priv fn render_build_doc(name: str, out_path: str, size_bytes: Option<u64>, trip
         for nl in split_clean_lines(note) {
             let nrow = StyledLine.empty()
             nrow.push(nl.clone(), Style.of(Role.Mut))
-            for wl in wrap_styled_line(nrow, w) { out.push(wl.clone()) }
+            out.push(move nrow)
         }
     }
     out

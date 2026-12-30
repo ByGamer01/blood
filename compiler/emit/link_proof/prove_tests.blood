@@ -688,6 +688,9 @@ test "prove_native_inputs for StaticLib allows external libs and Apple framework
         blood.drive_core.disk_replace(mut mem, "/u/libm.so", make_elf64(3u16, ".text", 1u32, 0u64, 0u16))?
         let .Some(p2) = prove_native_inputs(sp, .Release, .StaticLib, "", "/objs", "clang", cc_elf, mut mem) else { assert false; return }
         assert !p2.input_digest.eq(p1.input_digest) && !p2.input_digest.eq(p0.input_digest)
+        blood.drive_core.disk_replace(mut mem, "/u/libX11.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "x1"))?
+        let .Some(p3) = prove_native_inputs(sp, .Release, .StaticLib, "", "/objs", "clang", cc_elf, mut mem) else { assert false; return }
+        assert !p3.input_digest.eq(p2.input_digest)
 
         // Apple frameworks are accepted and bound in the digest on Mach-O, refused on ELF.
         let cc_mac = CcIdentity { version: "clang-21", target: "arm64-apple-darwin", flags: ["-O0"] }
@@ -698,5 +701,34 @@ test "prove_native_inputs for StaticLib allows external libs and Apple framework
         let .Some(pb) = prove_native_inputs(fw_b, .Release, .StaticLib, "", "/objs", "clang", cc_mac, mut mac_mem) else { assert false; return }
         assert !pa.input_digest.eq(pb.input_digest)
         assert prove_native_inputs(fw_a, .Release, .StaticLib, "", "/objs", "clang", cc_elf, mut mac_mem) is .None
+
+        // On a system disk, dangling symlinks in `lib_dirs` decline proof reuse (matching `lstat`).
+        let host = blood.drive_core.host_target()
+        if !(std.os.target() is .Windows | .Wasm)
+            && (blood.drive_core.link_is_linux_elf(host) || blood.drive_core.link_is_apple_arm64(host))
+            && link_proof_target_supported(host.profile(), host.env())
+        {
+            let dir = lpt_scratch()?
+            defer { std.os.remove_all(dir) ?? () }
+            let vendor = "$dir/vendor"
+            std.os.mkdir_all(vendor)?
+            let cc_path = blood.drive_core.cc_program()
+            let cc = probe_cc(cc_path, .Release)?
+            let disk = blood.drive_core.system_disk()
+            let ar_bytes = lpt_valid_ar_for(cc.target, "foo1")
+            blood.drive_core.write_file_bytes("$vendor/libfoo.a", ar_bytes.view_of())?
+            let fsp = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["foo"], lib_dirs: [vendor.clone()] } }
+            let objs = "$dir/objs"
+            let .Some(base) = prove_native_inputs(fsp, .Release, .StaticLib, "", objs, cc_path, cc, mut disk) else { assert false; return }
+            std.os.symlink("$dir/missing.so", "$vendor/libfoo.so")?
+            assert prove_native_inputs(fsp, .Release, .StaticLib, "", objs, cc_path, cc, mut disk, .Some(base.clone())) is .None
+            std.os.unlink("$vendor/libfoo.so")?
+            std.os.unlink("$vendor/libfoo.a")?
+            std.os.symlink("$dir/missing.a", "$vendor/libfoo.a")?
+            assert prove_native_inputs(fsp, .Release, .StaticLib, "", objs, cc_path, cc, mut disk, .Some(base.clone())) is .None
+            std.os.unlink("$vendor/libfoo.a")?
+            let .Some(absent) = prove_native_inputs(fsp, .Release, .StaticLib, "", objs, cc_path, cc, mut disk, .Some(base.clone())) else { assert false; return }
+            assert !absent.input_digest.eq(base.input_digest)
+        }
     }
 }

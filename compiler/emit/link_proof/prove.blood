@@ -166,7 +166,7 @@ priv fn proof_declines_linux_clang_rt_for_host(
 /// Whether a native link proof supports `profile` with `env`: rejects musl and Android ELF
 /// targets, and rejects COFF targets of any OS other than Windows because the linker, `LIB` and
 /// CRT probes below all read Windows conventions.
-priv fn link_proof_target_supported(profile: compiler.TargetProfile, env: compiler.ParsedEnv) -> bool {
+pub fn link_proof_target_supported(profile: compiler.TargetProfile, env: compiler.ParsedEnv) -> bool {
     if profile.obj_format is .Elf && (env is .Musl || profile.os is .Android) { return false }
     !(profile.is_coff() && !profile.is_windows())
 }
@@ -813,21 +813,39 @@ priv fn lp_hash_libraries(
     drain_elf_deplibs(pf, ldirs, 0u64, mut disk, mut ist, mut m)
 }
 
-/// A `StaticLib` never runs a final linker: it only probes `pf.ins.lib_dirs` for each plain
-/// `pf.ins.libs` entry (bundling a regular `.a`, leaving shared-shadowed and absent entries for the
-/// host linker). Probe `pf.ins.lib_dirs` with `allow_unresolved: true` so every negative candidate
-/// and bundled `.a` is hashed (adding a `.a` or shadowing shared lib later invalidates the proof)
-/// without failing on system GNU ld scripts (such as glibc `libm.so`) or host-only libraries.
-/// `optional=` entries, `ld_flags` `-l`, and `.deplibs` are never bundled; their declarations stay
-/// bound via `spec_digest` and `link_plan_args`.
+/// A `StaticLib` never runs a final linker: it probes `pf.ins.lib_dirs` for each `pf.ins.libs`
+/// entry (including `optional=` names, which ELF `.deplibs` / `.blood.deplibs` can materialize).
+/// Uses `allow_unresolved: true` so every negative candidate and bundled `.a` is hashed without
+/// failing on system GNU ld scripts (such as glibc `libm.so`) or host-only libraries. On a system
+/// disk, checks each probed candidate with [[blood.drive_core.staticlib_entry_state]] (no-follow)
+/// first so symlinks (including dangling ones) and `lstat` errors decline proof reuse instead of
+/// diverging from archive resolution.
 priv fn lp_hash_staticlib_libraries(
     pf: LpPreflight, mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
 ) -> bool needs { std.os.Libc } {
     let ldirs: Vec<str> = []
     lp_extend_unique(mut ldirs, pf.ins.lib_dirs)
+    let is_sys = disk.is_system()
+    let style: blood.drive_core.PathStyle = if is_sys { blood.drive_core.host_path_style() } else { .Posix }
     for l in pf.ins.libs {
-        if blood.drive_core.link_optional_lib_name(l) is .Some(_) { continue }
-        if !lp_search_chain(pf, "l", l, ldirs, lp_lib_cands(l, pf.lib_os), true, mut disk, mut ist, mut m) {
+        let (tag, name) = match blood.drive_core.link_optional_lib_name(l) {
+            .Some(opt_name) => ("opt", opt_name)
+            .None => ("l", l.clone())
+        }
+        let cands = lp_lib_cands(name, pf.lib_os)
+        if is_sys {
+            for d in ldirs {
+                let hit = for rel in cands {
+                    match blood.drive_core.staticlib_entry_state(lp_join_search_cand(d, rel, style)) {
+                        .Absent => ()
+                        .File => break true
+                        .NonFile | .Error => return false
+                    }
+                } else { false }
+                if hit { break }
+            }
+        }
+        if !lp_search_chain(pf, tag, name, ldirs, cands, true, mut disk, mut ist, mut m) {
             return false
         }
     }
