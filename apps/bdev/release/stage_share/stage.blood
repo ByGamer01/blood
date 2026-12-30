@@ -10,7 +10,7 @@ priv const STAGE_SHARE_GZIP_LEVEL: u8 = 9u8
 priv const STAGE_SHARE_MANAGED_DIRS: [str; 3] = ["skill", "migrations", "guide"]
 priv const STAGE_SHARE_SOURCE_FILES: [str; 2] = [
     "README.md",
-    ".oss-export-exclude",
+    STAGE_SHARE_EXCLUDE_FILE,
 ]
 priv const STAGE_SHARE_SOURCE_DIRS: [str; 6] = [
     "docs/guide",
@@ -842,12 +842,63 @@ priv fn stage_share_check_managed_overlap(
     }
 }
 
+/// Nearest existing ancestor identity and normalized remaining relative path of a target.
+priv struct StageShareAnchoredPath {
+    priv anchor: std.sys.FileId,
+    priv rel: str,
+}
+
 /// Protected input comparison keys and existing identities checked against file output targets.
 priv struct StageShareProtectedInputs {
     priv dir_cmps: Vec<(str, str)>,
     priv dir_ids: std.BTreeSet<std.sys.FileId>,
     priv file_cmps: Vec<(str, str)>,
     priv file_ids: std.BTreeSet<std.sys.FileId>,
+    priv absent_anchors: Vec<(str, StageShareAnchoredPath)>,
+}
+
+/// Walks `abs_path` upward to its nearest existing ancestor, returning that ancestor's `FileId`
+/// (following a directory link such as macOS root links) and the `/`-joined missing tail.
+priv fn stage_share_nearest_anchor(
+    flavor: std.path.PathFlavor,
+    abs_path: str,
+) -> Option<StageShareAnchoredPath> needs { std.sys.Fs } fails { ToolError } {
+    let cur: str = std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, abs_path))
+    let tail_rev: Vec<str> = []
+    while !cur.is_empty() {
+        let cur_os: std.path.OsPath = std.path.OsPath.from_str(cur)
+        if stage_share_lstat_optional(cur_os)? is .Some(st) {
+            let anchor: std.sys.FileId = if st.kind is .Symlink {
+                let .Some(id) = stage_share_dir_id_follow(cur)? else { return .None }
+                id
+            } else if st.kind is .Dir || tail_rev.is_empty() {
+                stage_share_require_id(st, cur)?
+            } else {
+                return .None
+            }
+            let rel: str = ""
+            let i: u64 = tail_rev.len()
+            while i > 0u64 {
+                i -= 1u64
+                if !rel.is_empty() { rel.push("/") }
+                rel.push(tail_rev[i])
+            }
+            let folded: str = if std.os.windows() || std.os.target() is .MacOs {
+                std.text.ascii_lower_str(rel)
+            } else {
+                rel
+            }
+            return .Some(StageShareAnchoredPath { anchor, rel: folded })
+        }
+        if std.path.is_root_in(flavor, cur) { return .None }
+        let .Some(leaf_bytes) = cur_os.file_name_in(flavor) else { return .None }
+        let .Ok(leaf) = (try std.bytes.to_str(leaf_bytes)) else { return .None }
+        tail_rev.push(leaf.clone())
+        let .Ok(next) = (try std.path.parent_in(flavor, cur)) else { return .None }
+        if next.is_empty() || next == cur { return .None }
+        cur = next
+    }
+    .None
 }
 
 priv fn stage_share_protect_source_dir(
@@ -917,7 +968,7 @@ priv fn stage_share_reject_output_input_collision(
     }
     let out_ns: str = ci_trim_trailing_slashes(out_cmp)
     for (label, file_ns) in inputs.file_cmps {
-        if out_ns == file_ns {
+        if !file_ns.is_empty() && (out_ns == file_ns || out_ns.starts_with("${file_ns}/")) {
             fail .Runtime {
                 message: "refusing output target overlapping source file $label: ${bdev_escape_path(out_raw)}",
             }
@@ -943,6 +994,19 @@ priv fn stage_share_reject_output_input_collision(
     if stage_share_ids_intersect(out_ids, inputs.dir_ids) {
         fail .Runtime {
             message: "refusing output target overlapping source directory: ${bdev_escape_path(out_raw)}",
+        }
+    }
+    if !inputs.absent_anchors.is_empty() {
+        if stage_share_nearest_anchor(flavor, out_abs)? is .Some(out_anc) && !out_anc.rel.is_empty() {
+            for (label, prot) in inputs.absent_anchors {
+                if out_anc.anchor == prot.anchor
+                    && (out_anc.rel == prot.rel || out_anc.rel.starts_with("${prot.rel}/"))
+                {
+                    fail .Runtime {
+                        message: "refusing output target overlapping source path $label: ${bdev_escape_path(out_raw)}",
+                    }
+                }
+            }
         }
     }
 }
@@ -989,6 +1053,7 @@ priv fn stage_share_reject_source_collisions(
         dir_ids: std.BTreeSet.new(),
         file_cmps: [],
         file_ids: std.BTreeSet.new(),
+        absent_anchors: [],
     }
 
     for rel in STAGE_SHARE_SOURCE_FILES {
@@ -999,6 +1064,8 @@ priv fn stage_share_reject_source_collisions(
         inputs.file_cmps.push((rel.clone(), ci_trim_trailing_slashes(file_cmp)))
         if stage_share_lstat_optional(std.path.OsPath.from_str(file_path))? is .Some(st) {
             let _ = inputs.file_ids.insert(stage_share_require_id(st, file_path)?)
+        } else if stage_share_nearest_anchor(flavor, file_path)? is .Some(anc) && !anc.rel.is_empty() {
+            inputs.absent_anchors.push((rel.clone(), anc))
         }
     }
     for rel in STAGE_SHARE_SOURCE_DIRS {
@@ -1006,7 +1073,13 @@ priv fn stage_share_reject_source_collisions(
         let src_cmp: str = "${root_ns}/${rel}"
         let resolved: Option<(str, std.BTreeSet<std.sys.FileId>)> =
             stage_share_protect_source_dir(base, src_path, src_cmp, rel, out_anc, mut protected)?
+        let is_absent: bool = resolved is .None
         stage_share_record_protected_dir(rel, src_cmp, resolved, mut inputs)
+        if is_absent {
+            if stage_share_nearest_anchor(flavor, src_path)? is .Some(anc) && !anc.rel.is_empty() {
+                inputs.absent_anchors.push((rel.clone(), anc))
+            }
+        }
     }
     if prev_root is .Some(prev_abs) {
         let .Some(prev_cmp) = stage_share_cmp_path(flavor, prev_abs, cwd)? else {
