@@ -122,7 +122,7 @@ priv fn CfnFixture.plan(
 } {
     let (checked, env) = fx.check_env(src, home)?
     let callees = Vec.filled(env.sigs.len(), Option<blood.FactsSig>.None)
-    let owned = blood.own.check_body_full(checked.cfg.clone(), env, callees, .None)?
+    let owned = blood.own.check_body_full(checked.cfg, env, callees, .None)?
     let planned = blood.link.plan_unit(owned, [], env)?
     (owned, planned)
 }
