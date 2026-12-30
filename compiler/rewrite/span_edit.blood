@@ -104,8 +104,8 @@ pub fn SpanUnshiftCursor.unshift(
     if new_offset < cur.out_at { cur.idx = 0; cur.src_at = 0; cur.out_at = 0 }
     while cur.idx < edits.len() {
         let e = edits[cur.idx]
-        let new_lo = cur.out_at + (e.lo - cur.src_at)
-        let new_hi = new_lo + e.after.len()
+        let new_lo = std.u64.saturating_add(cur.out_at, e.lo - cur.src_at)
+        let new_hi = std.u64.saturating_add(new_lo, e.after.len())
         if new_hi <= new_offset {
             cur.src_at = e.hi
             cur.out_at = new_hi

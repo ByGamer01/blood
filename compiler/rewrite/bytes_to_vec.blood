@@ -5,10 +5,17 @@
 /// `zeroed_u8`, `grow_u8`, `resize_u8`, `write_spare_u8`) and never emitting `with_capacity_u8`
 /// or `reserve_u8`.
 ///
-/// `blood.rewrite` performs parsing and name resolution only; the driver in `blood.drive` supplies
+/// Returned edits are **unverified** candidates (matching `leading_dot_candidates`):
+/// `blood.rewrite` performs parsing and name resolution only. The driver in `blood.drive` supplies
 /// `CheckCore`-resolved open dot-call targets, enclosing call-argument binders, `Vec` trait-impl
-/// collisions, CLI-derived types, and cross-file `Vec` shadow namespaces via `BytesToVec` and
-/// `BytesToVec.FileFacts`. Every unsupported or ambiguous site fails closed into
+/// collisions, CLI-derived types, unchecked definition spans, and cross-file `Vec` shadow
+/// namespaces via `BytesToVec` and `BytesToVec.FileFacts`, and **must** re-check the full spliced
+/// workspace against the baseline before writing. In particular, callers must reject new type or
+/// resolve errors (including wrapped `impl` collisions and generic calls losing inference),
+/// call-target flips, and any changed definition (selected, outside `--in`, or derived) whose
+/// baseline or candidate `CheckCore` carries a `cli.Value` or unselected non-equivalent `Bytes`
+/// trait witness.
+/// Every site this planner itself cannot rewrite or prove unambiguous fails closed into
 /// `BytesToVec.FilePlan.blocked` with an exact byte offset (`at: .Some(offset)`).
 namespace blood.rewrite
 
@@ -38,6 +45,8 @@ pub enum BytesToVec.DotTarget {
     Zeroed
     /// `std.bytes.Bytes.with_vec` (refused; unwrap closure and pass `mut` vector directly).
     WithVec
+    /// Same-name `std.bytes.Bytes.*` companion whose `std.Vec.*` destination is absent from `std`.
+    MissingDest
     /// Resolved unambiguously to a distinct callee outside `Bytes`.
     Other
     /// Unresolved or ambiguous receiver/callee; must fail closed.
@@ -50,9 +59,11 @@ pub struct BytesToVec {
     priv bytes_type: Option<blood.Hash>
     priv string_pool_type: Option<blood.Hash>
     priv cli_derive_traits: Set<blood.Hash>
-    priv cli_value_traits: Set<blood.Hash>
+    priv cli_value_trait: Option<blood.Hash>
     priv cli_derived_types: Set<blood.Hash>
     priv vec_impl_traits: Set<blood.Hash>
+    priv vec_generic_ctors: Set<blood.Hash>
+    priv has_vec_new: bool
     priv missing_dests: Set<str>
 }
 
@@ -69,15 +80,15 @@ pub struct BytesToVec.FileFacts {
     pub unchecked_defs: Vec<BytesToVec.Span> = []
 }
 
-/// Planned edits and fail-closed blockers (with exact input byte offsets) for one file.
-/// When `blocked` is non-empty, `edits` is always empty.
+/// Unverified candidate edits and fail-closed blockers (with exact input byte offsets) for one
+/// file. When `blocked` is non-empty, `edits` is always empty.
 pub struct BytesToVec.FilePlan {
     pub edits: Vec<SpanEdit> = []
     pub blocked: Vec<Migration.Note> = []
 }
 
 @derive(Copy, Eq)
-priv enum DotForm { Receiver, Leading }
+priv enum DotForm { Receiver, Leading, Both }
 
 @derive(Copy, Eq)
 priv enum SymbolAction {
@@ -96,7 +107,7 @@ priv enum SymbolAction {
     SetByte
     /// `std.bytes.set_byte`: free function, `b[i] = v`; refused as bare fn value.
     FreeSetByte
-    /// `Bytes.with_vec`: watched receiver dot; always refused (calls and bare fn values).
+    /// `Bytes.with_vec`: watched receiver and leading dot; always refused (calls and fn values).
     WithVec
 }
 
@@ -173,30 +184,48 @@ priv const BYTES_TO_VEC_SYMBOLS: [(str, SymbolAction, str); 66] = [
     ("std.bytes.Bytes.consume", .ConcreteMethod, "consume"),
 ]
 
-priv const CLI_DERIVE_NAMES: [str; 6] = [
-    "cli.Command", "cli.Args", "cli.Value",
-    "std.cli.Command", "std.cli.Args", "std.cli.Value",
-]
+priv const CLI_VALUE_NAME: str = "cli.Value"
+priv const CLI_DERIVE_NAMES: [str; 2] = ["cli.Command", "cli.Value"]
 
-priv const CLI_VALUE_NAMES: [str; 2] = ["cli.Value", "std.cli.Value"]
+/// Generic `std.Vec` constructors beyond `BYTES_TO_VEC_SYMBOLS`'s `.GenericCtor` rows whose
+/// element type can depend on an enclosing `from_vec` expected type when written without `<...>`.
+priv const EXTRA_GENERIC_VEC_CTORS: [str; 4] = [
+    "std.Vec.new_linear", "std.Vec.with_capacity_default", "std.Vec.filled", "std.Vec.from_fn",
+]
 
 priv const STRINGIFIED_NEEDLES: [str; 4] = [
     "std.bytes.Bytes", "std.bytes.set_byte",
     "bytes.Bytes", "bytes.set_byte",
 ]
 
-priv const STATIC_NEEDLES: [str; 3] = ["Bytes", "set_byte", "StringPool"]
+/// Includes `\u{` and `\x` (the only Blood escapes able to produce identifier/dot bytes) so
+/// `may_match` has zero false negatives on escaped string or byte-string literals.
+priv const STATIC_NEEDLES: [str; 5] = ["Bytes", "set_byte", "StringPool", "\\u{", "\\x"]
 
 priv const WITH_VEC_MSG: str = "`std.bytes.Bytes.with_vec` cannot be rewritten automatically (closure may contain `return`, `defer`, or shadowing); pass `mut` `Vec<u8>` directly"
 
-/// Open dot-call form and target for `BYTES_TO_VEC_SYMBOLS` rows that rename, lower structurally,
-/// or fail closed.
+/// Open dot-call form and target for `BYTES_TO_VEC_SYMBOLS` rows that always rename, lower
+/// structurally, or fail closed (even when every `std.Vec.*` destination is present).
 priv fn symbol_dot_rule(action: SymbolAction) -> Option<(DotForm, BytesToVec.DotTarget)> {
     match action {
         .ConcreteRenamed { form, dot } | .Identity { form, dot } => .Some((form, dot))
         .SetByte => .Some((.Receiver, .SetByte))
-        .WithVec => .Some((.Receiver, .WithVec))
+        .WithVec => .Some((.Both, .WithVec))
         .BytesType | .GenericCtor | .GenericMethod | .ConcreteMethod | .FreeSetByte => .None
+    }
+}
+
+/// Like `symbol_dot_rule`, also watching same-name `Bytes` companions whose `std.Vec.<target>`
+/// destination is absent from `planner`'s workspace `std`.
+priv fn symbol_dot_rule_for(
+    planner: BytesToVec, action: SymbolAction, target: str,
+) -> Option<(DotForm, BytesToVec.DotTarget)> {
+    if symbol_dot_rule(action) is .Some(rule) { return .Some(rule) }
+    if target == "" || !planner.missing_dests.contains(target) { return .None }
+    match action {
+        .GenericCtor => .Some((.Leading, .MissingDest))
+        .GenericMethod | .ConcreteMethod => .Some((.Receiver, .MissingDest))
+        .BytesType | .ConcreteRenamed | .Identity | .SetByte | .FreeSetByte | .WithVec => .None
     }
 }
 
@@ -207,9 +236,11 @@ priv fn symbol_leaf_start(full: str) -> u64 {
     }
 }
 
-priv fn watched_dot_entry(member: str) -> Option<(DotForm, BytesToVec.DotTarget, str)> {
+priv fn watched_dot_entry(
+    planner: BytesToVec, member: str,
+) -> Option<(DotForm, BytesToVec.DotTarget, str)> {
     for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
-        let .Some((form, dt)) = symbol_dot_rule(action) else { continue }
+        let .Some((form, dt)) = symbol_dot_rule_for(planner, action, target) else { continue }
         if full[symbol_leaf_start(full)..full.len()] == member {
             return .Some((form, dt, target.clone()))
         }
@@ -218,8 +249,8 @@ priv fn watched_dot_entry(member: str) -> Option<(DotForm, BytesToVec.DotTarget,
 }
 
 /// Build a `BytesToVec` planner by looking up each canonical symbol and its `std.Vec.*`
-/// destination in the staged workspace. Conversions whose `std.Vec.*` destination is absent
-/// fail closed in `plan_file`.
+/// destination in the staged workspace. Present `std.bytes.Bytes.*` companions whose `std.Vec.*`
+/// destination is absent fail closed in `plan_file` (both qualified and open dot-call forms).
 pub fn BytesToVec.new(
     move vec_impl_traits: Set<blood.Hash>,
     move cli_derived_types: Set<blood.Hash>,
@@ -228,35 +259,46 @@ pub fn BytesToVec.new(
     let by_hash = Map.with_capacity<blood.Hash, u64>(BYTES_TO_VEC_SYMBOLS.len())
     let missing_dests = Set.new<str>()
     let checked_dests = Set.new<str>()
+    let vec_generic_ctors = Set.new<blood.Hash>()
+    let has_vec_new = false
     let bytes_type: Option<blood.Hash> = .None
     for i in 0..BYTES_TO_VEC_SYMBOLS.len() {
         let (full, action, target) = BYTES_TO_VEC_SYMBOLS[i]
+        let dest_hash: Option<blood.Hash> = if target != "" && (action is .GenericCtor) {
+            lookup("std.Vec.$target")
+        } else { .None }
+        if dest_hash is .Some(vh) {
+            let _ = vec_generic_ctors.insert(vh)
+            if target == "new" { has_vec_new = true }
+        }
         if lookup(full) is .Some(h) {
             if action is .BytesType { bytes_type = .Some(h) }
             by_hash.insert(h, i)
+            if target != "" && checked_dests.insert(target.clone()) {
+                let present = if action is .GenericCtor { dest_hash is .Some } else { lookup("std.Vec.$target") is .Some }
+                if !present { let _ = missing_dests.insert(target.clone()) }
+            }
         }
-        if target != "" && checked_dests.insert(target.clone()) && lookup("std.Vec.$target") is .None {
-            let _ = missing_dests.insert(target.clone())
-        }
+    }
+    for name in EXTRA_GENERIC_VEC_CTORS {
+        if lookup(name) is .Some(vh) { let _ = vec_generic_ctors.insert(vh) }
     }
     let string_pool_type = lookup("std.ffi.StringPool")
     let cli_derive_traits = Set.new<blood.Hash>()
     for name in CLI_DERIVE_NAMES {
         if lookup(name) is .Some(h) { let _ = cli_derive_traits.insert(h) }
     }
-    let cli_value_traits = Set.new<blood.Hash>()
-    for name in CLI_VALUE_NAMES {
-        if lookup(name) is .Some(h) { let _ = cli_value_traits.insert(h) }
-    }
+    let cli_value_trait = lookup(CLI_VALUE_NAME)
     BytesToVec {
         by_hash, bytes_type, string_pool_type,
-        cli_derive_traits, cli_value_traits, cli_derived_types, vec_impl_traits,
-        missing_dests,
+        cli_derive_traits, cli_value_trait, cli_derived_types, vec_impl_traits,
+        vec_generic_ctors, has_vec_new, missing_dests,
     }
 }
 
-/// Fast substring prefilter with zero false negatives for `BytesToVec.plan_file`.
-pub fn BytesToVec.may_match(text: str) -> bool {
+/// Fast substring prefilter with zero false negatives for `planner.plan_file`, including absent
+/// same-name `std.Vec.*` destinations and `\u{...}`/`\xNN`-escaped string or byte-string literals.
+pub fn BytesToVec.may_match(planner: BytesToVec, text: str) -> bool {
     for needle in STATIC_NEEDLES {
         if text.contains(needle) { return true }
     }
@@ -264,37 +306,36 @@ pub fn BytesToVec.may_match(text: str) -> bool {
         if symbol_dot_rule(action) is .None { continue }
         if text.contains(full[symbol_leaf_start(full)..full.len()]) { return true }
     }
-    false
-}
-
-priv fn slice_has_str(items: [str], want: str) -> bool {
-    for item in items {
-        if item == want { return true }
+    for missing in planner.missing_dests.items_view() {
+        if text.contains(missing) { return true }
     }
     false
 }
 
-/// Whether `full_name` names the `cli.Value` trait (under `cli` or `std.cli`).
+/// Whether `full_name` names `cli.Value`.
 pub fn BytesToVec.is_cli_value_name(full_name: str) -> bool {
-    slice_has_str(CLI_VALUE_NAMES, full_name)
+    full_name == CLI_VALUE_NAME
 }
 
-/// Whether `full_name` names a CLI derive trait (`Command`, `Args`, or `Value`).
+/// Whether `full_name` names a CLI derive trait (`cli.Command` or `cli.Value`).
 pub fn BytesToVec.is_cli_derive_name(full_name: str) -> bool {
-    slice_has_str(CLI_DERIVE_NAMES, full_name)
+    for name in CLI_DERIVE_NAMES {
+        if name == full_name { return true }
+    }
+    false
 }
 
 /// Whether `member` is a receiver dot-call or leading-dot companion name that requires
-/// type-checked callee resolution during `bytes-to-vec`.
-pub fn BytesToVec.is_watched_member(member: str) -> bool {
-    watched_dot_entry(member) is .Some
+/// type-checked callee resolution for `planner` (including absent `std.Vec.*` destinations).
+pub fn BytesToVec.is_watched_member(planner: BytesToVec, member: str) -> bool {
+    watched_dot_entry(planner, member) is .Some
 }
 
-/// Classify a resolved full callee name into a `BytesToVec.DotTarget`.
-pub fn BytesToVec.dot_target(full_name: str) -> BytesToVec.DotTarget {
-    for (full, action, _) in BYTES_TO_VEC_SYMBOLS {
+/// Classify a resolved full callee name into a `BytesToVec.DotTarget` for `planner`.
+pub fn BytesToVec.dot_target(planner: BytesToVec, full_name: str) -> BytesToVec.DotTarget {
+    for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
         if full == full_name {
-            return match symbol_dot_rule(action) {
+            return match symbol_dot_rule_for(planner, action, target) {
                 .Some((_, dt)) => dt
                 .None => .Other
             }
@@ -308,7 +349,7 @@ priv fn is_owned_declaration_name(full: str) -> bool {
 }
 
 @derive(Copy, Eq)
-priv enum IdentityForm { Call, Dot }
+priv enum IdentityForm { Call, QualifiedFromVec, Dot }
 
 priv struct PendingIdentity {
     priv call_idx: u32
@@ -317,12 +358,15 @@ priv struct PendingIdentity {
     priv symbol: str
     priv outer_lo: u64
     priv outer_hi: u64
+    /// Replacement (e.g. `Vec.new<u8>()`) for unannotated `from_vec([])`, when legal.
+    priv empty_vec_new: Option<str> = .None
 }
 
 priv struct PlanState {
     priv edits: Vec<SpanEdit> = []
     priv blocked: Vec<Migration.Note> = []
     priv identity_calls: Set<u32> = Set.new()
+    priv generic_vec_ctor_calls: Set<u32> = Set.new()
     priv pending_identities: Vec<PendingIdentity> = []
     priv resolved_quote_spans: Vec<blood.TextSpan> = []
     priv blocked_quote_offsets: Set<u64> = Set.new()
@@ -332,10 +376,18 @@ priv fn PlanState.block(mut st: PlanState, at: u64, symbol: str, message: str) {
     st.blocked.push(Migration.Note { at: .Some(at), symbol: symbol.clone(), message: message.clone() })
 }
 
-/// Plan `bytes-to-vec` edits for one file, failing closed on all unsupported or ambiguous sites.
+/// Plan unverified `bytes-to-vec` candidate edits for one file.
+///
+/// Blocks declaration-level `cli.Value` sites (`@derive(cli.Command)` fields/params,
+/// `T: cli.Value = Bytes` defaults, `impl cli.Value` headers), edits overlapping
+/// `facts.unchecked_defs`, and unsupported or ambiguous resolve-level sites. Callers must still
+/// type-check the full spliced workspace and reject `CheckCore`-resolved `cli.Value` or unselected
+/// `Bytes` trait witnesses (such as `cli.Value.read<Bytes>`, `Bytes.read`, `Option<Bytes>`,
+/// inferred or generic `T: cli.Value` calls, and derived `impl`s), wrapped `impl` collisions, and
+/// call-target flips before writing.
 ///
 /// Returns an empty `FilePlan` when `unit.scope` is `.ObserveOnly`. When any blocker is recorded,
-/// `edits` is cleared so callers never splice partial output.
+/// `edits` is emptied so callers never splice partial output.
 pub fn BytesToVec.plan_file(
     planner: BytesToVec,
     text: str,
@@ -348,7 +400,7 @@ pub fn BytesToVec.plan_file(
     let tree = parse_unit(text, unit)?
     let st = PlanState {}
     let idx = build_surface_index(tree)
-    scan_stringified_literals(tree, idx.orig_expr_count, mut st)
+    scan_stringified_literals(text, tree, idx.orig_expr_count, tree.pats.len(), mut st)
     let item_count = tree.items.len()
     if item_count > 0 {
         let (names, self_targets) = project(tree)
@@ -384,12 +436,15 @@ pub fn BytesToVec.plan_file(
         session = .Some(move active_session)
         if resolve_err is .Some(err) { fail err }
         flush_pending_identities(text, slot[0], idx, facts, mut st)
-        scan_unresolved_quote_tokens(text, idx.quotes.view_of(), mut st)
+        scan_unresolved_quote_tokens(planner, text, idx.quotes.view_of(), mut st)
     }
     if st.blocked.len() > 0 {
         return BytesToVec.FilePlan { edits: [], blocked: sort_dedup(move st.blocked) }
     }
     let edits = sort_dedup_edits(move st.edits, mut st.blocked)
+    if st.blocked.len() == 0 && edits.len() > 0 && facts.unchecked_defs.len() > 0 {
+        block_edits_in_unchecked_defs(edits.view_of(), facts.unchecked_defs.clone(), mut st.blocked)
+    }
     if st.blocked.len() == 0 {
         verify_planned_output(text, unit, edits.view_of(), mut st.blocked)
     }
@@ -399,43 +454,98 @@ pub fn BytesToVec.plan_file(
     BytesToVec.FilePlan { edits, blocked: [] }
 }
 
-priv fn scan_stringified_literals(tree: blood.Surface, orig_count: u64, mut st: PlanState) {
-    for i in 0..orig_count {
+/// Record a blocker for each sorted `edit` overlapping a definition that failed baseline checking.
+priv fn block_edits_in_unchecked_defs(
+    edits: [SpanEdit],
+    move unchecked: Vec<BytesToVec.Span>,
+    mut out: Vec<Migration.Note>,
+) {
+    unchecked.sort()
+    let ui: u64 = 0
+    for e in edits {
+        while ui < unchecked.len() && unchecked[ui].to <= e.lo { ui += 1 }
+        let end = if e.hi > e.lo { e.hi } else { std.u64.saturating_add(e.lo, 1) }
+        if ui < unchecked.len() && unchecked[ui].from < end {
+            out.push(Migration.Note {
+                at: .Some(e.lo),
+                symbol: "bytes-to-vec",
+                message: "cannot verify `bytes-to-vec` edit inside a definition that did not finish baseline type checking",
+            })
+        }
+    }
+}
+
+priv fn scan_string_lit_spelling(spelling: str, span: blood.TextSpan, mut st: PlanState) {
+    if spelling.len() >= 2 && blood.is_string_literal(spelling) {
+        let lit: Option<std.meta.Literal> = try blood.resolve.literal(spelling, span)
+        match lit {
+            .Some(.Str { value }) => if find_stringified_needle_bytes(value) is .Some(hit) {
+                st.block(span.lo.to_u64(), hit, "string literal mentions `$hit`; update stringified code manually")
+            }
+            .Some(_) => ()
+            .None => st.block(span.lo.to_u64(), "bytes-to-vec", "cannot decode string literal; inspect manually")
+        }
+    } else if spelling.len() >= 3 && spelling.byte(0) == 'c' && blood.is_string_literal(spelling[1..spelling.len()]) {
+        let txt: Option<str> = try blood.resolve.cstr_literal_text(spelling, span)
+        match txt {
+            .Some(value) => if find_stringified_needle_bytes(value) is .Some(hit) {
+                st.block(span.lo.to_u64(), hit, "string literal mentions `$hit`; update stringified code manually")
+            }
+            .None => st.block(span.lo.to_u64(), "bytes-to-vec", "cannot decode C-string literal; inspect manually")
+        }
+    }
+}
+
+priv fn scan_stringified_literals(
+    text: str, tree: blood.Surface, orig_expr_count: u64, orig_pat_count: u64, mut st: PlanState,
+) {
+    for i in 0..orig_expr_count {
         let e = tree.exprs[i]
         match e.kind {
-            .Lit { spelling } => {
-                if spelling.len() > 0 && is_string_lit_spelling(spelling)
-                    && find_stringified_needle(spelling) is .Some(hit)
-                {
-                    st.block(e.span.lo.to_u64(), hit, "string literal mentions `$hit`; update stringified code manually")
-                }
-            }
+            .Lit { spelling } => scan_string_lit_spelling(spelling, e.span, mut st)
             .Format { parts, .. } | .TaggedFormat { parts, .. } => {
                 for part in parts {
-                    if part is .Text { decoded } && find_stringified_needle(decoded) is .Some(hit) {
+                    if part is .Text { decoded } && find_stringified_needle_bytes(decoded) is .Some(hit) {
                         st.block(e.span.lo.to_u64(), hit, "string literal mentions `$hit`; update stringified code manually")
                         break
+                    }
+                }
+            }
+            // `parse_bytes_expr` lowers `b"..."` to a `List` of `NNu8` literals over the token span.
+            .List => {
+                if peel_span_parens(text, e.span.lo.to_u64(), e.span.hi.to_u64()) is .Some((plo, phi))
+                    && plo + 2 <= phi && text.byte(plo) == 'b' && text.byte(plo + 1) == '"'
+                {
+                    match (try blood.bytes_frame(text, plo)) {
+                        .Ok(frame) => if find_stringified_needle_bytes(frame.values.view_of()) is .Some(hit) {
+                            st.block(plo, hit, "byte string literal mentions `$hit`; update stringified code manually")
+                        }
+                        .Err => st.block(plo, "bytes-to-vec", "cannot decode byte string literal; inspect manually")
                     }
                 }
             }
             _ => ()
         }
     }
+    for i in 0..orig_pat_count {
+        let p = tree.pats[i]
+        if p.kind is .Lit { spelling } {
+            scan_string_lit_spelling(spelling, p.span, mut st)
+        }
+    }
 }
 
-priv fn is_string_lit_spelling(s: str) -> bool {
-    blood.is_string_literal(s)
-        || (s.len() >= 2 && (s.byte(0) == 'b' || s.byte(0) == 'c') && s.byte(1) == '"')
-}
-
-priv fn find_stringified_needle(s: str) -> Option<str> {
+priv fn find_stringified_needle_bytes(bytes: [u8]) -> Option<str> {
+    let len = bytes.len()
     for needle in STRINGIFIED_NEEDLES {
+        let nb: [u8] = needle
         let pos: u64 = 0
-        while pos < s.len() {
-            let .Some(found) = s.find_sub_in(pos, s.len(), needle) else { break }
-            let end = found + needle.len()
-            let prev_ok = found == 0 || (!blood.lex_word_byte(s.byte(found - 1)) && s.byte(found - 1) != '.')
-            let next_ok = end >= s.len() || !blood.lex_word_byte(s.byte(end))
+        while pos < len {
+            let found = std.bytes.find(bytes, pos, len, nb)
+            if found >= len { break }
+            let end = found + nb.len()
+            let prev_ok = found == 0 || (!blood.lex_word_byte(bytes[found - 1]) && bytes[found - 1] != '.')
+            let next_ok = end >= len || !blood.lex_word_byte(bytes[end])
             if prev_ok && next_ok { return .Some(needle.clone()) }
             pos = found + 1
         }
@@ -443,14 +553,19 @@ priv fn find_stringified_needle(s: str) -> Option<str> {
     .None
 }
 
-priv fn scan_unresolved_quote_tokens(text: str, quotes: [blood.TextSpan], mut st: PlanState) {
+priv fn scan_unresolved_quote_tokens(
+    planner: BytesToVec, text: str, quotes: [blood.TextSpan], mut st: PlanState,
+) {
     if quotes.len() == 0 { return }
     let resolved = merge_spans(std.mem.take(mut st.resolved_quote_spans))
     for q in quotes {
         let base = q.lo.to_u64()
         let end = q.hi.to_u64()
         if base >= end || end > text.len() { continue }
-        let .Ok(toks) = (try lex_slice(text, base, end)) else { continue }
+        let .Ok(toks) = (try lex_slice(text, base, end)) else {
+            st.block(base, "quote", "cannot lex `quote` template; update manually")
+            continue
+        }
         let n = non_end_len(toks.view_of())
         if find_leftover_path_token(toks.view_of(), n, base) is .Some((off, sym)) {
             if !st.blocked_quote_offsets.contains(off) {
@@ -463,7 +578,7 @@ priv fn scan_unresolved_quote_tokens(text: str, quotes: [blood.TextSpan], mut st
             let pos: blood.WordPosition = if i > 0 && toks[i - 1].kind is .Punct { p: .Dot } { .Member } else { .Name }
             let .Some(seg) = path_segment_canon(tok, pos, next) else { continue }
             let is_name = seg == "Bytes" || seg == "set_byte"
-            let is_dot_call = pos is .Member && next is .Punct { p: .LParen | .Lt | .LBrace } && BytesToVec.is_watched_member(seg)
+            let is_dot_call = pos is .Member && next is .Punct { p: .LParen | .Lt | .LBrace } && planner.is_watched_member(seg)
             if !is_name && !is_dot_call { continue }
             let abs = blood.TextSpan { lo: (base + tok.span.lo.to_u64()).to_u32(), hi: (base + tok.span.hi.to_u64()).to_u32() }
             if !span_in_ranges(abs, resolved.view_of()) {
@@ -483,6 +598,7 @@ priv struct ItemContext {
     priv vec_type_spell: str
     priv vec_expr_spell: str
     priv std_local_shadowed: bool
+    priv u8_shadowed: bool
     priv extern_spans: Vec<blood.TextSpan>
     priv cli_field_spans: Vec<blood.TextSpan>
     priv cli_default_spans: Vec<blood.TextSpan>
@@ -512,6 +628,8 @@ priv fn build_item_context(
         || (bind_ns == "Vec" || (bind_ns.ends_with(".Vec") && bind_ns != "std.Vec"))
     let type_param_shadowed = pres.presentation.type_params.contains("Vec")
         || item_has_type_param(tree, it, "Vec")
+    let u8_shadowed = pres.presentation.type_params.contains("u8")
+        || item_has_type_param(tree, it, "u8")
     let local_vec_shadowed = pres.presentation.locals.contains("Vec")
     let std_local_shadowed = pres.presentation.locals.contains("std")
     let vec_type_spell = if ns_shadowed || type_param_shadowed { "std.Vec" } else { "Vec" }
@@ -546,11 +664,11 @@ priv fn build_item_context(
     let cli_default_raw: Vec<blood.TextSpan> = []
     collect_cli_bound_defaults(planner, tree, it, pres.ref_sites.view_of(), mut cli_default_raw)
     let is_cli_value_impl = match pres.draft.def.kind {
-        .Impl { target, .. } => def_ref_hash(pres.draft.def, target) is .Some(th) && planner.cli_value_traits.contains(th)
+        .Impl { target, .. } => planner.cli_value_trait is .Some(cv) && def_ref_hash(pres.draft.def, target) == .Some(cv)
         _ => false
     }
     ItemContext {
-        vec_type_spell, vec_expr_spell, std_local_shadowed,
+        vec_type_spell, vec_expr_spell, std_local_shadowed, u8_shadowed,
         extern_spans: merge_spans(move extern_raw),
         cli_field_spans: merge_spans(move cli_field_raw),
         cli_default_spans: merge_spans(move cli_default_raw),
@@ -584,7 +702,7 @@ priv fn collect_cli_bound_defaults(
     sites: [blood.resolve.RefSite],
     mut out: Vec<blood.TextSpan>,
 ) {
-    if planner.cli_value_traits.is_empty() { return }
+    if planner.cli_value_trait is .None { return }
     push_cli_generic_defaults(planner, tree, it.generics.view_of(), sites, mut out)
     match it.kind {
         .Fn { generics, .. } | .Sig { generics, .. } | .Trait { generics, .. }
@@ -610,7 +728,7 @@ priv fn push_cli_generic_defaults(
             let bsp = tree.types[b.index()].span
             let hit = for s in sites {
                 if s.span.lo >= bsp.lo && s.span.hi <= bsp.hi
-                    && s.target is .Some(th) && planner.cli_value_traits.contains(th)
+                    && s.target is .Some(th) && planner.cli_value_trait == .Some(th)
                 { break true }
             } else { false }
             if hit { break true }
@@ -667,6 +785,16 @@ priv fn plan_item(
         if planner.string_pool_type is .Some(sp_h) && th == sp_h {
             if span_in_ranges(site.span, ctx.extern_spans.view_of()) {
                 st.block(site.span.lo.to_u64(), "std.ffi.StringPool", "`extern service` `StringPool` site requires manual C-FFI migration")
+            }
+            continue
+        }
+        if planner.vec_generic_ctors.contains(th) {
+            if site.expr_id is .Some(eid)
+                && eid.to_u64() < pres.draft.def.exprs.len()
+                && pres.draft.def.exprs[eid.to_u64()] is .Call { has_member: false, .. }
+                && lookup_surface_call(idx, pres, eid.to_u64()) is .Some(sidx)
+            {
+                let _ = st.generic_vec_ctor_calls.insert(sidx)
             }
             continue
         }
@@ -738,6 +866,8 @@ priv fn queue_call_identity(
     sidx: u32,
     callee_hi: u64,
     args: [blood.SurfaceArg],
+    form: IdentityForm,
+    move empty_vec_new: Option<str>,
     at: u64,
     symbol: str,
     mut st: PlanState,
@@ -758,7 +888,7 @@ priv fn queue_call_identity(
         st.block(at, symbol, "labeled argument, comment, or unexpected syntax in `$symbol` call")
         return
     }
-    queue_identity(tree, sidx, args[0].value, .Call, symbol, clo, chi, mut st)
+    queue_identity(tree, sidx, args[0].value, form, move empty_vec_new, symbol, clo, chi, mut st)
 }
 
 priv fn plan_ref_site(
@@ -830,10 +960,21 @@ priv fn plan_ref_site(
         }
         if site.expr_id is .Some(eid) {
             let ei = eid.to_u64()
-            let is_dot_recv = ei < exprs.len() && exprs[ei] is .Def { type_args, .. } && type_args.len() == 0
-                && !site.is_member && idx.dot_recv_spans.contains(BytesToVec.Span { from: ps.lo, to: ps.hi })
-            if !is_dot_recv {
+            let recv_ta: Option<bool> = if ei < exprs.len() && exprs[ei] is .Def { type_args, .. }
+                && type_args.len() == 0 && !site.is_member
+            {
+                idx.dot_recv_spans.get_cloned(BytesToVec.Span { from: ps.lo, to: ps.hi })
+            } else { .None }
+            let .Some(call_has_ta) = recv_ta else {
                 st.block(ps.lo, full, "cannot rewrite `$full` in value or constructor position")
+                return
+            }
+            if call_has_ta {
+                st.block(ps.lo, full, "cannot rewrite `$full` receiver of a call with explicit type arguments; rewrite manually")
+                return
+            }
+            if ctx.u8_shadowed {
+                st.block(ps.lo, full, "`u8` is shadowed by a type parameter here; rewrite manually")
                 return
             }
             if ctx.vec_expr_spell == "std.Vec" && ctx.std_local_shadowed {
@@ -845,6 +986,10 @@ priv fn plan_ref_site(
         }
         if site.is_member {
             st.block(ps.lo, full, "cannot rewrite member reference on `$full`")
+            return
+        }
+        if ctx.u8_shadowed {
+            st.block(ps.lo, full, "`u8` is shadowed by a type parameter here; rewrite manually")
             return
         }
         st.edits.push(SpanEdit { lo: ps.lo, hi: ps.hi, after: "${ctx.vec_type_spell}<u8>" })
@@ -890,14 +1035,26 @@ priv fn plan_ref_site(
                 st.block(ps.lo, full, "unexpected explicit type arguments on `$full`")
                 return
             }
+            if ctx.u8_shadowed {
+                st.block(ps.lo, full, "`u8` is shadowed by a type parameter here; rewrite manually")
+                return
+            }
             st.edits.push(SpanEdit { lo: ps.lo, hi: ps.hi, after: "${ctx.vec_expr_spell}.$target<u8>" })
         }
         .GenericMethod | .ConcreteMethod | .ConcreteRenamed => {
             st.edits.push(SpanEdit { lo: ps.lo, hi: ps.hi, after: "${ctx.vec_expr_spell}.$target" })
         }
-        .Identity => {
+        .Identity { dot, .. } => {
             let .Some((sidx, args)) = require_call_args(tree, idx, pres, ceid, ps.lo, full, mut st) else { return }
-            queue_call_identity(text, tree, sidx, ps.hi, args.view_of(), ps.lo, full, mut st)
+            let (id_form, empty_new): (IdentityForm, Option<str>) = if dot is .FromVec {
+                let can_new = !ctx.u8_shadowed
+                    && !(ctx.vec_expr_spell == "std.Vec" && ctx.std_local_shadowed)
+                    && planner.has_vec_new
+                (.QualifiedFromVec, if can_new { .Some("${ctx.vec_expr_spell}.new<u8>()") } else { .None })
+            } else {
+                (.Call, .None)
+            }
+            queue_call_identity(text, tree, sidx, ps.hi, args.view_of(), id_form, move empty_new, ps.lo, full, mut st)
         }
         .SetByte | .FreeSetByte => {
             let .Some((sidx, args)) = require_call_args(tree, idx, pres, ceid, ps.lo, full, mut st) else { return }
@@ -925,7 +1082,7 @@ priv fn plan_open_dots(
 ) {
     for op in pres.draft.open {
         let .DotCall { expr: eid, member } = op else { continue }
-        let .Some((dot_form, expected_dt, dot_dest)) = watched_dot_entry(member) else { continue }
+        let .Some((dot_form, expected_dt, dot_dest)) = watched_dot_entry(planner, member) else { continue }
         let sym = ".$member"
         let ei = eid.to_u64()
         if ei >= pres.expr_offsets.len() || ei >= pres.expr_ends.len() {
@@ -943,7 +1100,7 @@ priv fn plan_open_dots(
         let se = tree.exprs[sidx.to_u64()]
         match se.kind {
             .DotCall { recv, member: smem, member_hi, type_args, args } if smem == member => {
-                if !(dot_form is .Receiver) { continue }
+                if dot_form is .Leading { continue }
                 if span_in_ranges(se.span, idx.quotes.view_of()) {
                     st.block(sp.from, sym, "cannot rewrite `$sym` inside `quote` template")
                     continue
@@ -990,7 +1147,7 @@ priv fn plan_open_dots(
                             st.block(sp.from, sym, "comment inside `$sym` call; rewrite manually")
                             continue
                         }
-                        queue_identity(tree, sidx, recv, .Dot, sym, clo, chi, mut st)
+                        queue_identity(tree, sidx, recv, .Dot, .None, sym, clo, chi, mut st)
                     }
                     .SetByte => {
                         if args.len() != 2 || !(args[0].binder is .View) || !(args[1].binder is .View) {
@@ -999,14 +1156,14 @@ priv fn plan_open_dots(
                         }
                         emit_set_byte(text, tree, idx, sidx, .None, recv, args[0].value, args[1].value, sym, mut st)
                     }
-                    .WithVec | .FromVec | .Zeroed | .Other | .Ambiguous =>
+                    .WithVec | .MissingDest | .FromVec | .Zeroed | .Other | .Ambiguous =>
                         st.block(sp.from, sym, "unexpected target for receiver call `$sym`")
                 }
             }
             .Call { callee, type_args, args } if callee.index() < idx.orig_expr_count
                 && tree.exprs[callee.index()].kind is .ImplicitVariant { name } && name == member =>
             {
-                if !(dot_form is .Leading) { continue }
+                if dot_form is .Receiver { continue }
                 let ce = tree.exprs[callee.index()]
                 if span_in_ranges(se.span, idx.quotes.view_of()) {
                     st.block(sp.from, sym, "cannot rewrite `$sym` inside `quote` template")
@@ -1019,6 +1176,10 @@ priv fn plan_open_dots(
                 }
                 if target != expected_dt {
                     st.block(sp.from, sym, "unexpected target for leading-dot call `$sym`")
+                    continue
+                }
+                if target is .WithVec {
+                    st.block(sp.from, sym, WITH_VEC_MSG)
                     continue
                 }
                 if dot_dest != "" && planner.missing_dests.contains(dot_dest) {
@@ -1039,7 +1200,7 @@ priv fn plan_open_dots(
                         }
                         st.edits.push(SpanEdit { lo: clo, hi: chi, after: ".$dot_dest" })
                     }
-                    .FromVec => queue_call_identity(text, tree, sidx, ce.span.hi.to_u64(), args.view_of(), sp.from, sym, mut st)
+                    .FromVec => queue_call_identity(text, tree, sidx, ce.span.hi.to_u64(), args.view_of(), .Call, .None, sp.from, sym, mut st)
                     _ => st.block(sp.from, sym, "unexpected target for leading-dot call `$sym`")
                 }
             }
@@ -1055,6 +1216,7 @@ priv fn queue_identity(
     call_idx: u32,
     raw_inner: blood.SurfaceExprId,
     form: IdentityForm,
+    move empty_vec_new: Option<str>,
     symbol: str,
     outer_lo: u64,
     outer_hi: u64,
@@ -1066,7 +1228,7 @@ priv fn queue_identity(
     }
     let _ = st.identity_calls.insert(call_idx)
     st.pending_identities.push(PendingIdentity {
-        call_idx, inner, form, symbol: symbol.clone(), outer_lo, outer_hi,
+        call_idx, inner, form, symbol: symbol.clone(), outer_lo, outer_hi, empty_vec_new,
     })
 }
 
@@ -1090,11 +1252,29 @@ priv fn flush_pending_identities(
         let inner_is_identity = st.identity_calls.contains(inner_idx.to_u32())
         let inner_is_place = !inner_is_identity && pure_place_segments(tree, item.inner) is .Some
         let (imm_role, eff_role, eff_span) = outer_identity_context(tree, idx, st.identity_calls, item.call_idx)
+        if item.form is .QualifiedFromVec && !inner_is_identity && !(eff_role is .TypedOwnedSink) {
+            if tree.exprs[inner_idx].kind is .List { items: list_items } && list_items.len() == 0 {
+                if trivia_has_comment(text, item.outer_lo, item.outer_hi) {
+                    st.block(item.outer_lo, item.symbol, "comment inside `${item.symbol}` call; rewrite manually")
+                    continue
+                }
+                if item.empty_vec_new is .Some(repl) {
+                    st.edits.push(SpanEdit { lo: item.outer_lo, hi: item.outer_hi, after: repl.clone() })
+                    continue
+                }
+                st.block(item.outer_lo, item.symbol, "removing `${item.symbol}` here drops the `Vec<u8>` expected type; annotate the target as `Vec<u8>`")
+                continue
+            }
+            if from_vec_needs_hint(tree, item.inner, st.generic_vec_ctor_calls, 0) {
+                st.block(item.outer_lo, item.symbol, "removing `${item.symbol}` here drops the `Vec<u8>` expected type; annotate the target as `Vec<u8>`")
+                continue
+            }
+        }
         let want_move = if !inner_is_place {
             false
         } else {
             match eff_role {
-                .OwnedSink | .Root => true
+                .OwnedSink | .TypedOwnedSink | .Root => true
                 .CallArg { binder, .. } => match binder {
                     .Move => false
                     .Mut => {
@@ -1146,7 +1326,7 @@ priv fn flush_pending_identities(
             st.block(item.outer_lo, item.symbol, "comment inside `${item.symbol}` call; rewrite manually")
             continue
         }
-        if item.form is .Call || item.outer_lo < ilo || prefix.len() > 0 {
+        if item.form is .Call | .QualifiedFromVec || item.outer_lo < ilo || prefix.len() > 0 {
             st.edits.push(SpanEdit { lo: item.outer_lo, hi: ilo, after: prefix })
         }
         st.edits.push(SpanEdit { lo: ihi, hi: item.outer_hi, after: suffix })

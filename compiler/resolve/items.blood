@@ -17,7 +17,7 @@ pub fn item_kind(mut c: Ctx, written: blood.SurfaceItem) -> blood.DefKind fails 
     let copy_at: Option<blood.TextSpan> = nominal_copy_attr(c, written)
     let derives: Vec<blood.Hash> = []
     let schema: blood.SurfaceItem = schema_item(c, written.clone(), mut derives)?
-    if derives.len() > 0 { c.derive_targets = move derives }
+    c.derive_targets = move derives
     item_kind_after(mut c, copy_at, move schema)?
 }
 
@@ -28,7 +28,7 @@ priv fn item_kind_owned(mut c: Ctx, move written: blood.SurfaceItem) -> blood.De
     let copy_at: Option<blood.TextSpan> = nominal_copy_attr(c, written)
     let derives: Vec<blood.Hash> = []
     let schema: blood.SurfaceItem = schema_item(c, move written, mut derives)?
-    if derives.len() > 0 { c.derive_targets = move derives }
+    c.derive_targets = move derives
     item_kind_after(mut c, copy_at, move schema)?
 }
 
