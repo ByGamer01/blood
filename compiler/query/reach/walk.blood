@@ -773,7 +773,7 @@ priv fn reach_clean(
         }
     }
     let tasks = ReachTasks {}
-    let ffi_index: Option<ReachFfiIndex> = .None
+    let ffi_index: Option<ReachFfiWalkIndex> = .None
     let pass = ReachPass.Clean
     let walk = ReachWalk<CachedReachEdge> { visited: seeds.clone() }
     let at: u64 = 0

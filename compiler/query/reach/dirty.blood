@@ -523,7 +523,7 @@ priv fn reach_bfs_walk(
     pass: ReachPass, changes: ReachChangeEdges, seeds: Set<blood_core.DefId>,
     runtime: Set<blood_core.DefId>, mut tasks: ReachTasks
 ) -> ReachWalk<CachedDirtyEdge> needs { std.sys.Fs } fails { ReachMiss } {
-    let ffi_index: Option<ReachFfiIndex> = .None
+    let ffi_index: Option<ReachFfiWalkIndex> = .None
     let walk = ReachWalk<CachedDirtyEdge> { visited: seeds.clone() }
     let at: u64 = 0
     while at < walk.visited.len() {

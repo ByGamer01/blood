@@ -705,6 +705,8 @@ priv fn callback_reach_program(edit: CallbackEdit) -> blood.ingest.IngestDelta {
             "namespace app\n@c_fn(\"cb_plain\")\npub fn plain_cb() -> u64 { 3u64 }\n"),
         ("src/cb_unused.blood",
             "namespace app\n@c_fn(\"cb_unused\")\npub fn unused_cb() -> u64 { 4u64 }\n"),
+        ("src/cb_win_op.blood",
+            "namespace app\n@c_fn(\"cb_win_op\")\npub fn win_op_cb() -> u64 { 6u64 }\n"),
         ("src/cb_win.blood", std.text.join([
             "namespace app",
             "@target(os = \"windows\") @c_fn(\"cb_win\")",
@@ -720,6 +722,7 @@ priv fn callback_reach_program(edit: CallbackEdit) -> blood.ingest.IngestDelta {
             "}",
             "pub extern service WinSys {",
             "    @c_symbol(\"cb_win\") fn addr() -> std.ffi.CFn<fn() -> u64>",
+            "    @target(os = \"windows\") @c_symbol(\"cb_win_op\") fn u() -> std.ffi.CFn<u64>",
             "}",
             "pub extern service NewSys {",
             "    @c_symbol(\"cb_new\") fn addr() -> std.ffi.CFn<u64>",
@@ -815,15 +818,18 @@ test "K2 reach: follows @c_symbol and plain extern edges to @c_fn and @export ac
             )?
             assert d3.reach is .Incremental(_) && kp_names(d3.plan) == ["app.uses_new"]
 
-            // `@target(os = "windows")` callback is excluded on Linux and included on Windows.
-            let req_win = TestRequest { targets: ["src/cb_win.blood"], all_reaching: true }
-            for (triple, want_win, dir_name) in [
-                ("x86_64-unknown-linux-gnu", Vec.new<str>(), "/cb-os-linux"),
-                ("x86_64-pc-windows-msvc", ["app.uses_win"], "/cb-os-win"),
-            ] {
+            // `@target(os = "windows")` callback and `@c_symbol` op are excluded on Linux only.
+            let win_cases: Vec<(str, str, Vec<str>, str)> = [
+                ("src/cb_win.blood", "x86_64-unknown-linux-gnu", [], "/cb-os-l1"),
+                ("src/cb_win.blood", "x86_64-pc-windows-msvc", ["app.uses_win"], "/cb-os-w1"),
+                ("src/cb_win_op.blood", "x86_64-unknown-linux-gnu", [], "/cb-os-l2"),
+                ("src/cb_win_op.blood", "x86_64-pc-windows-msvc", ["app.uses_win"], "/cb-os-w2"),
+            ]
+            for (target, triple, want_win, dir_name) in move win_cases {
+                let req_win = TestRequest { targets: [target], all_reaching: true }
                 let pin_os = kp_prepare(callback_reach_program(.Base))?
                 let q_os = blood.query.QueryRequest { mode: .Cold, ..pin_os.q.clone() }
-                let ct = blood.query.CloseTarget { triple: triple.clone() }
+                let ct = blood.query.CloseTarget { triple }
                 q_os.parameters.insert(blood.query.close_target_key(), blood_core.packed(ct))
                 std.sys.Fs.make_dir_all(dir_name)?
                 let sel_os = k2_select(
@@ -859,33 +865,61 @@ test "K2 reach: follows @c_symbol and plain extern edges to @c_fn and @export ac
     }
 }
 
-priv fn write_callback_reach_workspace(root: str, include_std_cb: bool) needs { std.sys.Fs } fails {
+@derive(Copy)
+priv enum StdCbPlace { Absent, InDep, InRoot }
+
+priv fn write_callback_reach_workspace(root: str, std_cb: StdCbPlace) needs { std.sys.Fs } fails {
     std.sys.IoError,
 } {
-    std.sys.Fs.make_dir_all("$root/dep/src")?
-    std.sys.Fs.make_dir_all("$root/app/src")?
-    std.sys.Fs.make_dir_all("$root/other/src")?
-    std.sys.Fs.write("$root/workspace.blood",
-        std.bytes.of_str("Workspace { members: [\"dep\", \"app\", \"other\"] }\n"))?
+    for sub in ["dep/src", "dep/native", "sib/src", "td/src", "app/src", "other/src"] {
+        std.sys.Fs.make_dir_all("$root/$sub")?
+    }
+    std.sys.Fs.write("$root/workspace.blood", std.bytes.of_str(
+        "Workspace { members: [\"dep\", \"sib\", \"td\", \"app\", \"other\"] }\n"))?
     std.sys.Fs.write("$root/dep/package.blood", std.bytes.of_str(std.text.join([
         "Package { name: \"dep\", version: \"0.1.0\",",
-        "    ffi: Ffi { symbols: [\"dep_run\", \"dep_cb\", \"root_cb\", \"std_opaque_cb\"] } }",
+        "    ffi: Ffi {",
+        "        symbols: [\"dep_run\", \"dep_cb\", \"root_cb\", \"td_cb\", \"std_opaque_cb\"],",
+        "        common: Link { c_sources: [\"native/run.c\"] } } }",
+    ], "\n")))?
+    std.sys.Fs.write("$root/dep/native/run.c", std.bytes.of_str(std.text.join([
+        "#include <stdint.h>",
+        "uint64_t sib_cb(void);",
+        "uint64_t dep_run(void) { return sib_cb(); }",
     ], "\n")))?
     std.sys.Fs.write("$root/dep/src/api.blood", std.bytes.of_str(std.text.join([
         "namespace dep",
         "pub extern service DepC { fn run() -> u64 = \"dep_run\" }",
-        "pub extern service DepSym { @c_symbol(\"root_cb\") fn addr() -> std.ffi.CFn<u64> }",
+        "pub extern service DepSym {",
+        "    @c_symbol(\"root_cb\") fn addr() -> std.ffi.CFn<u64>",
+        "    @c_symbol(\"td_cb\") fn td_addr() -> std.ffi.CFn<u64>",
+        "}",
     ], "\n")))?
     std.sys.Fs.write("$root/dep/src/cb.blood",
         std.bytes.of_str("namespace dep\n@c_fn(\"dep_cb\") priv fn dep_cb() -> u64 { 1u64 }\n"))?
-    if include_std_cb {
-        std.sys.Fs.write("$root/dep/src/std_cb.blood", std.bytes.of_str(
+    std.sys.Fs.write("$root/sib/package.blood", std.bytes.of_str(
+        "Package { name: \"sib\", version: \"0.1.0\", ffi: Ffi { symbols: [\"sib_cb\"] } }\n"))?
+    std.sys.Fs.write("$root/sib/src/cb.blood",
+        std.bytes.of_str("namespace sib\n@c_fn(\"sib_cb\") priv fn sib_cb() -> u64 { 3u64 }\n"))?
+    std.sys.Fs.write("$root/td/package.blood", std.bytes.of_str(
+        "Package { name: \"td\", version: \"0.1.0\", ffi: Ffi { symbols: [\"td_cb\"] } }\n"))?
+    std.sys.Fs.write("$root/td/src/cb.blood",
+        std.bytes.of_str("namespace td\n@c_fn(\"td_cb\") priv fn td_cb() -> u64 { 4u64 }\n"))?
+    let _ = try std.sys.Fs.remove("$root/dep/src/std_cb.blood")
+    let _ = try std.sys.Fs.remove("$root/app/src/std_cb.blood")
+    match std_cb {
+        .Absent => ()
+        .InDep => std.sys.Fs.write("$root/dep/src/std_cb.blood", std.bytes.of_str(
             "namespace dep\n@c_fn(\"std_opaque_cb\") priv fn std_cb() -> u64 { 7u64 }\n"))?
+        .InRoot => std.sys.Fs.write("$root/app/src/std_cb.blood", std.bytes.of_str(
+            "namespace app\n@c_fn(\"std_opaque_cb\") priv fn std_cb() -> u64 { 8u64 }\n"))?
     }
     std.sys.Fs.write("$root/app/package.blood", std.bytes.of_str(std.text.join([
         "Package { name: \"app\", version: \"0.1.0\",",
-        "    deps: [Dep { name: \"dep\", allow_ffi: true }],",
-        "    ffi: Ffi { symbols: [\"app_run\", \"app_cb\", \"root_cb\"] } }",
+        "    deps: [Dep { name: \"dep\", allow_ffi: true },",
+        "           Dep { name: \"sib\", allow_ffi: true }],",
+        "    test_deps: [Dep { name: \"td\", allow_ffi: true }],",
+        "    ffi: Ffi { symbols: [\"app_run\", \"app_cb\", \"root_cb\", \"std_opaque_cb\"] } }",
     ], "\n")))?
     std.sys.Fs.write("$root/app/src/cb.blood",
         std.bytes.of_str("namespace app\n@c_fn(\"app_cb\") priv fn app_cb() -> u64 { 1u64 }\n"))?
@@ -934,7 +968,7 @@ test "K2 reach: follows C-only native callbacks in allow_ffi scope and isolates 
         ], "\n")
         assert qv2_std_source(dir, "${KF_ASSERTS_SHIM}${std_body}\n")? == 0u8
         let root = "$dir/ws"
-        write_callback_reach_workspace(root, false)?
+        write_callback_reach_workspace(root, .Absent)?
         let disk = blood.drive_core.system_disk()
         let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(107), "")?
         let db = "$dir/db"
@@ -952,6 +986,9 @@ test "K2 reach: follows C-only native callbacks in allow_ffi scope and isolates 
         let checks: Vec<(str, Vec<str>, str)> = [
             ("app/src/cb.blood", ["app.calls_app_c", "app.calls_dep_c"], "app_cb"),
             ("dep/src/cb.blood", ["app.calls_app_c", "app.calls_dep_c"], "dep_cb"),
+            ("sib/src/cb.blood", ["app.calls_app_c", "app.calls_dep_c"], "sib_cb"),
+            ("td/src/cb.blood",
+                ["app.calls_app_c", "app.calls_dep_c", "app.calls_dep_sym"], "td_cb"),
             ("app/src/root_cb.blood",
                 ["app.calls_addr", "app.calls_app_c", "app.calls_dep_c", "app.calls_dep_sym"],
                 "root_cb"),
@@ -974,26 +1011,34 @@ test "K2 reach: follows C-only native callbacks in allow_ffi scope and isolates 
         }
         assert (std.sys.Fs.exists("$reach_dir/reach-project") ?? false)
 
-        // A non-root `@c_fn` matching an opaque `std` `@c_symbol` (no `std.front` `.Guard`) forces
-        // project-only selection to fall back to the full graph and still selects the `std` caller.
-        write_callback_reach_workspace(root, true)?
-        let req_std = TestRequest { targets: ["dep/src/std_cb.blood"] }
-        let (os_, ps, ds, qs, as_) = kf_p9_prepare(mut disk, dir, root, db, id, req_std, false)?
-        let osc = os_.clone(); let psc = ps.clone()
-        std.sys.Fs.make_dir_all("$dir/f-std")?
-        std.sys.Fs.make_dir_all("$dir/c-std")?
-        let fast_s = k2_select_cached(
-            mut os_, .Some(ps), ds.clone(), qs.clone(), req_std, as_.clone(),
-            "$dir/f-std", .Update("$dir/reach-std"), .None, false,
-        )?
-        let cold_s = k2_select(
-            mut osc, .Some(psc), ds, blood.query.QueryRequest { mode: .Cold, ..qs },
-            req_std, as_, "$dir/c-std", false,
-        )?
-        assert fast_s.plan == cold_s.plan
-        assert kp_names(fast_s.plan) == [
-            "app.calls_app_c", "app.calls_dep_c", "app.calls_std_opaque",
+        // Both non-root (`dep`) and root (`app`, no explicit `std` dep) `@c_fn`s matching an
+        // opaque `std` `@c_symbol` force project-only fallback and select the `std` caller.
+        let std_cases: Vec<(StdCbPlace, str, str)> = [
+            (.InDep, "dep/src/std_cb.blood", "std-dep"),
+            (.InRoot, "app/src/std_cb.blood", "std-root"),
         ]
-        assert !(std.sys.Fs.exists("$dir/reach-std/reach-project") ?? true)
+        for (place, target, tag) in move std_cases {
+            write_callback_reach_workspace(root, place)?
+            let req_std = TestRequest { targets: [target] }
+            let (os_, ps, ds, qs, as_) = kf_p9_prepare(
+                mut disk, dir, root, db, id, req_std, false,
+            )?
+            let osc = os_.clone(); let psc = ps.clone()
+            std.sys.Fs.make_dir_all("$dir/f-$tag")?
+            std.sys.Fs.make_dir_all("$dir/c-$tag")?
+            let fast_s = k2_select_cached(
+                mut os_, .Some(ps), ds.clone(), qs.clone(), req_std, as_.clone(),
+                "$dir/f-$tag", .Update("$dir/reach-$tag"), .None, false,
+            )?
+            let cold_s = k2_select(
+                mut osc, .Some(psc), ds, blood.query.QueryRequest { mode: .Cold, ..qs },
+                req_std, as_, "$dir/c-$tag", false,
+            )?
+            assert fast_s.plan == cold_s.plan
+            assert kp_names(fast_s.plan) == [
+                "app.calls_app_c", "app.calls_dep_c", "app.calls_std_opaque",
+            ]
+            assert !(std.sys.Fs.exists("$dir/reach-$tag/reach-project") ?? true)
+        }
     }
 }

@@ -801,16 +801,7 @@ fn k2_runtime_edges(mut g: K2Graph, mut q: blood.query.QueryRequest) fails { Hos
 priv fn k2_c_callback_edges(mut g: K2Graph, params: Map<blood_core.InputKey, Vec<u8>>) {
     if g.c_exports.is_empty() || g.c_services.is_empty() { return }
     let scope = blood.query.ReachFfiScope.from_params(params)
-    let pairs: Vec<(blood_core.DefId, blood_core.DefId)> = []
-    for (svc_id, svc) in g.c_services {
-        let .Some(svc_name) = g.names.get_view(svc_id) else { continue }
-        for (cb_id, cb) in g.c_exports {
-            let .Some(cb_name) = g.names.get_view(cb_id) else { continue }
-            if scope.links(svc_name.pkg, svc, cb_name.pkg, cb) {
-                pairs.push((svc_id, cb_id))
-            }
-        }
-    }
+    let pairs = scope.edges(g.names, g.c_services.view_of(), g.c_exports.view_of())
     for (svc_id, cb_id) in pairs { k2_edge(mut g, svc_id, cb_id, .TransitiveDef) }
 }
 
@@ -827,7 +818,7 @@ priv fn k2_library_links_export(
         let .Some(name) = g.names.get_view(id) else { return true }
         exports.push((name.pkg.clone(), cb.clone()))
     }
-    blood.query.reach_library_links_export(mut owner, entries, scope, exports.view_of())
+    blood.query.reach_library_links_export(mut owner, mut scope, entries, exports.view_of())
 }
 
 const K2_INCOMPLETE_REACH_PREFIX: str = "incomplete reach: "
