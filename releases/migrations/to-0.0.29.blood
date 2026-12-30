@@ -151,6 +151,7 @@ Migration {
         .Note { symbol: "msgpack.Reader.new", message: "now takes (src: [u8], options: Options = Options {}) -> Reader fails { Error } (existing 1-arg calls keep compiling; function-value arity changed from 1 to 2)", origin: .Blood }
         .Note { symbol: "msgpack.decode_value", message: "now takes (data: [u8], options: Options = Options {}) -> Value fails { Error } (existing 1-arg calls keep compiling; function-value arity changed from 1 to 2)", origin: .Blood }
         .Note { symbol: "msgpack.validate", message: "now takes (data: [u8], options: Options = Options {}) fails { Error } (existing 1-arg calls keep compiling; function-value arity changed from 1 to 2)", origin: .Blood }
+        .Note { symbol: "otel.AttrValue", message: "added AnyArray(Vec<AttrValue>) variant for mixed-type, bytes, and nested OTLP arrays (and Attribute.any_array constructor); update exhaustive matches on otel.AttrValue", origin: .Blood }
         .Note { symbol: "otel.BatchConfig", message: "removed unused export_timeout_ms field; configure export timeouts on otel.http.Config or otel.grpc.Config", origin: .Blood }
         .Note { symbol: "otel.DEFAULT_EXPORT_TIMEOUT_MS", message: "removed unused constant; configure export timeouts on otel.http.Config or otel.grpc.Config", origin: .Blood }
         .Note { symbol: "otel.TraceContext.otlp_flags", message: "removed; call SpanData.otlp_flags or Link.otlp_flags instead", origin: .Blood }
