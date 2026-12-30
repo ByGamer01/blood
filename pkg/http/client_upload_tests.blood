@@ -204,7 +204,7 @@ test "Client middleware layers apply cleanly to streaming uploads without replay
             let (sb, _, _) = run_upload(ClientRequest.put("/busy"), .Some(1u64), [b"b"])?
             assert sb == 503u16
 
-            // Foreign handle rejected by Cookies wrapper.
+            // Foreign handle forwarded through Cookies and rejected by inner provider.
             let other_cap: BodyMintCap = next_client_issuer()
             let foreign: UploadHandle = UploadHandle.mint(other_cap, 0u32, 1u32)
             assert (try Client.abort_body(move foreign)) is .Err(.Request { kind: .BodyWrite { .. }, .. })
@@ -461,4 +461,251 @@ test "ClientFetch buffers sized and unsized uploads and discards aborted uploads
         }
     }
     }
+}
+
+priv layer FailSendFromNet: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _buf: std.bytes.Bytes, _off: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.BrokenPipe, "injected send failure")
+    }
+    ..
+}
+
+test "Client.Reactor surfaces early 413 on finish_body without Expect: 100-continue" {
+    provide { tls.Unaudited } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ER_LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:${port}/early"
+        let reply: [u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\n\r\nbig"
+
+        provide { Client.Reactor(er_cfg_local()) } {
+            // 1. Sized short finish_body: waiting 413 wins over Content-Length underflow.
+            let sized: UploadHandle = write_upload_chunks(
+                Client.open_upload(ClientRequest.post(url).with_timeout(upload_test_timeout()), .Some(100u64))?,
+                [b"part"],
+            )?
+            let peer1: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => move fd,
+                .Err(err) => { Client.abort_body_quiet(move sized); fail err },
+            }
+            let _ = recv_all_available(peer1)
+            let sent1 = try std.sys.Net.send(peer1, reply)
+            std.sys.Net.close_quiet(move peer1)
+            if sent1 is .Err(err) { Client.abort_body_quiet(move sized); fail err }
+            let (s1, _, b1) = drain_opened_response(Client.finish_body(move sized)?)?
+            assert s1 == 413u16 && er_bytes_eq_str(b1, "big")
+            assert ClientReactorCtrl.idle_count() == 0u64
+            assert ClientReactorCtrl.active_count() == 0u64
+
+            // 2. Chunked finish_body: peer sends 413 and closes before 0\r\n\r\n is flushed.
+            let chunked: UploadHandle = write_upload_chunks(
+                Client.open_upload(ClientRequest.post(url).with_timeout(upload_test_timeout()), .None)?,
+                [b"part"],
+            )?
+            let peer2: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => move fd,
+                .Err(err) => { Client.abort_body_quiet(move chunked); fail err },
+            }
+            let _ = recv_all_available(peer2)
+            let sent2 = try std.sys.Net.send(peer2, reply)
+            std.sys.Net.close_quiet(move peer2)
+            if sent2 is .Err(err) { Client.abort_body_quiet(move chunked); fail err }
+            let (s2, _, b2) = drain_opened_response(Client.finish_body(move chunked)?)?
+            assert s2 == 413u16 && er_bytes_eq_str(b2, "big")
+            assert ClientReactorCtrl.idle_count() == 0u64
+            assert ClientReactorCtrl.active_count() == 0u64
+        }
+    }
+    }
+}
+
+test "probe_early_upload_head reports Short on truncated head + EOF and drains coalesced TLS after tx failure" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(307u64)
+        let (ln, port) = outbound_listen_local()?
+        defer orc_close_fd(move ln)
+        let core: ClientReactorCore = ClientReactorCore.open(er_cfg_local())?
+        defer core.shutdown()
+
+        // 1. Cleartext partial early head + TCP FIN -> Short (never Pending).
+        let (c1, s1) = connect_nonblocking_pair(ln, port)?
+        ct_send(s1, b"HTTP/1.1 413 ")
+        orc_close_fd(move s1)
+        let .Some(slot1) = alloc_slot(mut core.inner) else { orc_close_fd(move c1); assert false; return }
+        let (t1, p1) = probe_early_upload_head(mut core.inner, slot1, LiveTransport.Clear { fd: move c1 })
+        reactor_abort_transport(move t1)
+        assert p1 is HeadDrainOutcome.Fault { err: FetchError.Short {} }
+        release_slot(mut core.inner, slot1)
+
+        // 2. TLS partial early head + close_notify -> Short (never Pending).
+        let (c2, s2) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s2)
+        let trunc = std.bytes.Bytes.new()
+        trunc.push_bytes(ct_rec(0x17u8, b"HTTP/1.1 413 ").view_of())
+        trunc.push_bytes(ct_rec(0x15u8, [0x01u8, 0x00u8]).view_of())
+        ct_send(s2, trunc.view_of())
+        let ts2 = ct_stream(move c2)?
+        let .Some(slot2) = alloc_slot(mut core.inner) else { ts2.close(); assert false; return }
+        let (t2, p2) = probe_early_upload_head(mut core.inner, slot2, LiveTransport.Tls { stream: move ts2 })
+        reactor_abort_transport(move t2)
+        assert p2 is HeadDrainOutcome.Fault { err: FetchError.Short {} }
+        release_slot(mut core.inner, slot2)
+
+        // 3. TLS write-side Io error preserves rx for read-only probe across 2 coalesced records,
+        //    marks stream non-alive and non-writable, and fails subsequent write/flush/normal read.
+        let (c3, s3) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s3)
+        let batch = std.bytes.Bytes.new()
+        batch.push_bytes(ct_rec(0x17u8, b"HTTP/1.1 413 Payload Too Large\r\n").view_of())
+        batch.push_bytes(ct_rec(0x17u8, b"Content-Length: 3\r\n\r\nbig").view_of())
+        ct_send(s3, batch.view_of())
+        let ts3 = ct_stream(move c3)?
+        let (ts3_after_w, wf) = provide { FailSendFromNet } { ts3.write(b"upload-chunk") }
+        assert wf is tls.io.Flow.Failed { error: tls.Error.Io { .. } }
+        assert !ts3_after_w.is_alive() && !ts3_after_w.wants_write() && ts3_after_w.pending_write() == 0u64
+        assert ts3_after_w.flush() is tls.io.Flush.Failed { .. }
+        let (ts3_w2, wf2) = ts3_after_w.write(b"more")
+        assert wf2 is tls.io.Flow.Failed { .. }
+
+        let .Some(slot3) = alloc_slot(mut core.inner) else { ts3_w2.close(); assert false; return }
+        let (t3, p3) = provide { FailSendFromNet } {
+            probe_early_upload_head(mut core.inner, slot3, LiveTransport.Tls { stream: move ts3_w2 })
+        }
+        assert match p3 {
+            HeadDrainOutcome.Head { head, .. } => head.status == 413u16,
+            _ => false,
+        }
+        match move t3 {
+            LiveTransport.Tls { stream } => {
+                let plain = std.bytes.Bytes.new()
+                let scratch = std.bytes.Bytes.new()
+                let (dead, rf) = stream.read(mut plain, mut scratch)
+                assert rf is tls.io.Flow.Failed { .. }
+                dead.close()
+                scratch.zeroize()
+            },
+            LiveTransport.Clear { fd } => { orc_close_fd(move fd); assert false },
+        }
+        release_slot(mut core.inner, slot3)
+    }
+}
+
+test "UploadIdle poisons and unwatches on error or stalled non-writable hangup with pending TLS output" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.sim.SimRandom, CtFakeTls, OrcSpyMem,
+    } {
+        provide { OrcBaseNetFwd } {
+            provide { OrcSpyNet } {
+                std.sim.TapeCtrl.seed(311u64)
+                let (ln, port) = outbound_listen_local()?
+                defer orc_close_fd(move ln)
+                let core: ClientReactorCore = ClientReactorCore.open(er_cfg_local())?
+                defer core.shutdown()
+
+                for is_err in [false, true] {
+                    let (c_fd, s_fd) = connect_nonblocking_pair(ln, port)?
+                    defer orc_close_fd(move s_fd)
+                    let ts = ct_stream(move c_fd)?
+                    OrcSpyCtrl.set_block_sends(true)
+                    let (ts_pending, _) = ts.write(b"pending")
+                    assert ts_pending.wants_write() && ts_pending.pending_write() > 0u64
+                    let .Some(slot) = alloc_slot(mut core.inner) else {
+                        OrcSpyCtrl.set_block_sends(false)
+                        ts_pending.close()
+                        assert false
+                        return
+                    }
+                    core.inner.active_count += 1u64
+                    core.inner.slots[slot].method = Method.Post
+                    core.inner.slots[slot].url_text = "https://example.test/up"
+                    let tr = LiveTransport.Tls { stream: move ts_pending }
+                    assert watch_transport(mut core.inner, mut core.poll, slot, tr, std.sys.Interest.of(.Writable))
+                    put_slot_phase_tls(mut core.inner, slot, ClientSlotPhase.UploadIdle { transport: move tr })
+                    let tok = slot_token(slot, core.inner.gens[slot])
+
+                    // Writable hangup without error stays armed in UploadIdle.
+                    let wr_hup = std.sys.PollEvent { token: tok, readable: false, writable: true, hangup: true, error: false }
+                    on_slot_event(mut core.inner, mut core.poll, slot, wr_hup, std.sys.Clock.now())
+                    assert core.inner.slots[slot].phase is ClientSlotPhase.UploadIdle { .. }
+                    assert core.inner.watched[slot].contains(.Writable)
+
+                    // Non-writable hangup or error unwatches and poisons the slot (no spin).
+                    let stop_ev = std.sys.PollEvent { token: tok, readable: false, writable: false, hangup: !is_err, error: is_err }
+                    on_slot_event(mut core.inner, mut core.poll, slot, stop_ev, std.sys.Clock.now())
+                    assert core.inner.watched[slot].is_empty()
+                    assert core.inner.slots[slot].phase is ClientSlotPhase.UploadFailed { err: .Some(_) }
+                    OrcSpyCtrl.set_block_sends(false)
+                }
+            }
+        }
+    }
+}
+
+test "ClientFetch cancelled write_body poisons slot and BufferedUploadSlot releases buf capacity" {
+    // 1. BufferedUploadSlot releases backing capacity on abort, Content-Length overflow, and max_bytes overflow.
+    let table: BufferedUploadTable = buffered_upload_table_new(.Some(8u64))
+    let req: ClientRequest = ClientRequest.post("https://example.test/up")
+    let (sa, ga) = buffered_upload_open(mut table, req, .None)?
+    assert buffered_upload_write(mut table, sa, ga, b"abcdef") is .None
+    assert table.slots[sa.to_u64()].buf.cap() > 0u64
+    assert buffered_upload_abort(mut table, sa, ga) is .None
+    assert table.slots[sa.to_u64()].buf.cap() == 0u64
+
+    let (so, go) = buffered_upload_open(mut table, req, .Some(4u64))?
+    assert buffered_upload_write(mut table, so, go, b"abc") is .None
+    assert buffered_upload_write(mut table, so, go, b"de") is .Some(_)
+    assert table.slots[so.to_u64()].buf.cap() == 0u64
+    assert buffered_upload_abort(mut table, so, go) is .None
+
+    let (sm, gm) = buffered_upload_open(mut table, req, .None)?
+    assert buffered_upload_write(mut table, sm, gm, b"123456") is .None
+    assert buffered_upload_write(mut table, sm, gm, b"789") is .Some(_)
+    assert table.slots[sm.to_u64()].buf.cap() == 0u64
+    assert buffered_upload_abort(mut table, sm, gm) is .None
+
+    // 2. ClientFetch write_body cancelled in a child scope poisons the slot and never sends "AC".
+    let store = std.sync.Mutex.new<ClientFetchState>(client_fetch_state_new())
+    defer client_fetch_state_shutdown(move store)
+    let cfg: ClientFetchConfig = ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let url: str = "http://127.0.0.1:1/upload"
+    let handle: UploadHandle = client_fetch_open_upload(store, cfg, ClientRequest.post(url), .None)?
+    if (try client_fetch_write_body(store, handle, b"A")) is .Err(err) {
+        let _ = try client_fetch_abort_body(store, move handle)
+        fail err
+    }
+    let cancel_res: Result<(), ClientError> = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            tok.cancel()
+            try client_fetch_write_body(store, handle, b"B")
+        }
+    }
+    assert match cancel_res {
+        .Err(ClientError.Request { method, url: got_url, kind: RequestError.Cancelled }) =>
+            method == Method.Post && got_url == url,
+        _ => false,
+    }
+    let cap_after: u64 = std.sync.Mutex.with<ClientFetchState, u64>(store, { mut st =>
+        st.uploads.slots[0u64].buf.cap()
+    })
+    assert cap_after == 0u64
+    assert (try client_fetch_write_body(store, handle, b"C")) is .Err(.Request { kind: .BodyWrite { .. }, .. })
+    let finish_failed: bool = provide { tls.Unaudited } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, LiteralLookup, std.sys.TlsRoots.Empty } {
+            match (try client_fetch_finish_body(store, cfg, move handle)) {
+                .Ok(opened) => {
+                    let (_, _, body) = OpenedResponse.into_parts(move opened)
+                    let _ = BodyHandle.unpack(client_fetch_cap(store), move body)
+                    false
+                },
+                .Err(err) => is_body_write_err(err),
+            }
+        }
+    }
+    assert finish_failed
 }

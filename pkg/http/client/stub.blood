@@ -709,12 +709,19 @@ priv fn stub_execute_all(
     client_batch_run_seq(reqs, |req, kept_bytes| try stub_execute_one(store, cap, req, kept_bytes))
 }
 
+priv fn stub_uploads_wipe(store: std.sync.Shared<std.sync.Mutex<ClientStubState>>) {
+    std.sync.Shared.with_mutex<ClientStubState, ()>(store, { mut st =>
+        buffered_upload_table_wipe(mut st.uploads)
+    })
+}
+
 /// Deterministic in-memory `http.Client` and `ClientStubCtrl` layer.
 /// Each `provide { Client.Stub(move config) }` creates isolated state synchronized behind a single
 /// mutex and initialized from `config` with a unique non-zero issuer ID, safe to share across
 /// concurrent worker tasks and released automatically when the `provide` scope exits.
 pub layer http.Client.Stub(move config: ClientStubConfig): Client, ClientStubCtrl {
     let store: std.sync.Shared<std.sync.Mutex<ClientStubState>> = stub_store_new(move config)
+    defer stub_uploads_wipe(store)
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
         stub_open(store, req)?

@@ -161,19 +161,6 @@ priv layer MwSeqClient: Client needs { Client, ClientStubCtrl, MwSeqCtrl, MwCloc
         Client.close_body(move handle)?
     }
 
-    fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
-        Client.open_upload(req, content_length)?
-    }
-    fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError } {
-        Client.write_body(mut handle, chunk)?
-    }
-    fn finish_body(move handle: UploadHandle) -> OpenedResponse fails { ClientError } {
-        Client.finish_body(move handle)?
-    }
-    fn abort_body(move handle: UploadHandle) fails { ClientError } {
-        Client.abort_body(move handle)?
-    }
-
     fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
         let _ = max_in_flight
         let out: Vec<Result<ClientResponse, ClientError>> = []
@@ -184,6 +171,7 @@ priv layer MwSeqClient: Client needs { Client, ClientStubCtrl, MwSeqCtrl, MwCloc
         }
         out
     }
+    ..
 }
 
 priv fn mw_u64s_eq(got: Vec<u64>, want: [u64]) -> bool {

@@ -559,12 +559,19 @@ priv fn client_cookie_store(
     }
 }
 
-priv fn cookie_uploads_new() -> std.sync.Mutex<UploadWrapState<Url>> {
-    upload_wrap_new<Url>()
+priv fn client_url_zeroize(mut u: Url) {
+    std.text.zeroize(mut u.host)
+    std.text.zeroize(mut u.target)
 }
 
-priv fn cookie_uploads_close_all(move uploads: std.sync.Mutex<UploadWrapState<Url>>) needs { Client } {
-    upload_wrap_close_all<Url>(move uploads)
+priv fn cookie_uploads_new() -> std.sync.Mutex<std.Map<RedirectBodyKey, Url>> {
+    std.sync.Mutex.new<std.Map<RedirectBodyKey, Url>>(std.Map.new<RedirectBodyKey, Url>())
+}
+
+priv fn cookie_uploads_drop(move uploads: std.sync.Mutex<std.Map<RedirectBodyKey, Url>>) {
+    let map: std.Map<RedirectBodyKey, Url> =
+        std.sync.Mutex.into_inner<std.Map<RedirectBodyKey, Url>>(move uploads)
+    map.for_each_mut { _, mut url => client_url_zeroize(mut url) }
 }
 
 /// Attaches matching `Cookie` headers from `jar` (when `req` does not already set `Cookie`) and
@@ -578,9 +585,8 @@ priv fn cookie_uploads_close_all(move uploads: std.sync.Mutex<UploadWrapState<Ur
 pub layer http.Client.Cookies(
     jar: std.sync.Shared<std.sync.Mutex<CookieJar>>,
 ): Client needs { Client, std.sys.Clock } {
-    let upload_cap: BodyMintCap = next_client_issuer()
-    let uploads: std.sync.Mutex<UploadWrapState<Url>> = cookie_uploads_new()
-    defer cookie_uploads_close_all(move uploads)
+    let uploads: std.sync.Mutex<std.Map<RedirectBodyKey, Url>> = cookie_uploads_new()
+    defer cookie_uploads_drop(move uploads)
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
         let parsed: Url = client_fetch_parse_url(req.method, req.url)?
@@ -592,34 +598,36 @@ pub layer http.Client.Cookies(
 
     fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
         let parsed: Url = client_fetch_parse_url(req.method, req.url)?
-        let inner: UploadHandle = client_open_upload_rewritten(req, client_cookie_request(jar, parsed, req)?, content_length)?
-        upload_wrap_insert<Url>(uploads, upload_cap, move inner, move parsed, req.method, req.url)?
-    }
-
-    fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError } {
-        let .Some((slot, gen)) = UploadHandle.parts(upload_cap, handle) else {
-            fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
+        let handle: UploadHandle = try {
+            client_open_upload_rewritten(req, client_cookie_request(jar, parsed, req)?, content_length)?
+        } catch {
+            err => {
+                client_url_zeroize(mut parsed)
+                fail err
+            },
         }
-        upload_wrap_write<Url>(uploads, slot, gen, chunk)?
+        if upload_meta_insert<Url>(uploads, upload_handle_key(handle), move parsed) is .Some(old) {
+            client_url_zeroize(mut old)
+        }
+        move handle
     }
 
     fn finish_body(move handle: UploadHandle) -> OpenedResponse fails { ClientError } {
-        let .Some((slot, gen)) = UploadHandle.into_parts(upload_cap, move handle) else {
-            fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
+        let .Some(parsed) = upload_meta_remove<Url>(uploads, upload_handle_key(handle)) else {
+            return Client.finish_body(move handle)?
         }
-        let (inner, parsed): (UploadHandle, Url) = upload_wrap_take_owned<Url>(uploads, slot, gen)?
-        let opened: OpenedResponse = Client.finish_body(move inner)?
+        defer client_url_zeroize(mut parsed)
+        let opened: OpenedResponse = Client.finish_body(move handle)?
         let (status, headers, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
         client_cookie_store(jar, parsed, headers)
         OpenedResponse.new(status, move headers, move body)
     }
 
     fn abort_body(move handle: UploadHandle) fails { ClientError } {
-        let .Some((slot, gen)) = UploadHandle.into_parts(upload_cap, move handle) else {
-            fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
+        if upload_meta_remove<Url>(uploads, upload_handle_key(handle)) is .Some(parsed) {
+            client_url_zeroize(mut parsed)
         }
-        let (inner, _parsed): (UploadHandle, Url) = upload_wrap_take_owned<Url>(uploads, slot, gen)?
-        Client.abort_body(move inner)?
+        Client.abort_body(move handle)?
     }
 
     // Every request sees the jar as it was before the batch; responses are stored in input order.
@@ -663,6 +671,29 @@ priv struct RedirectBodyKey {
 
 priv fn redirect_body_key(h: BodyHandle) -> RedirectBodyKey {
     RedirectBodyKey { issuer: h.issuer, slot: h.slot, gen: h.gen }
+}
+
+priv fn upload_handle_key(h: UploadHandle) -> RedirectBodyKey {
+    RedirectBodyKey { issuer: h.issuer, slot: h.slot, gen: h.gen }
+}
+
+priv fn upload_meta_insert<T: std.Storable>(
+    m: view std.sync.Mutex<std.Map<RedirectBodyKey, T>>,
+    key: RedirectBodyKey,
+    move val: T,
+) -> Option<T> {
+    std.sync.Mutex.with<std.Map<RedirectBodyKey, T>, Option<T>>(m, { mut map =>
+        map.replace(key, move val)
+    })
+}
+
+priv fn upload_meta_remove<T: std.Storable>(
+    m: view std.sync.Mutex<std.Map<RedirectBodyKey, T>>,
+    key: RedirectBodyKey,
+) -> Option<T> {
+    std.sync.Mutex.with<std.Map<RedirectBodyKey, T>, Option<T>>(m, { mut map =>
+        map.remove(key)
+    })
 }
 
 priv fn redirect_bodies_new() -> std.sync.Mutex<std.Map<RedirectBodyKey, Method>> {
@@ -888,25 +919,11 @@ pub layer http.Client.Redirects(config: RedirectConfig): Client needs { Client }
         }
     }
 
-    fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
-        Client.open_upload(req, content_length)?
-    }
-
-    fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError } {
-        Client.write_body(mut handle, chunk)?
-    }
-
-    fn finish_body(move handle: UploadHandle) -> OpenedResponse fails { ClientError } {
-        Client.finish_body(move handle)?
-    }
-
-    fn abort_body(move handle: UploadHandle) fails { ClientError } {
-        Client.abort_body(move handle)?
-    }
-
     fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
         client_execute_all_redirects(reqs, config, max_in_flight)
     }
+
+    ..
 }
 
 /// Whether a batch may resend after `err`. `BodyRead` and an `Idle` timeout are final, as they are for
@@ -1323,10 +1340,6 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
                 },
             }
         }
-    }
-
-    fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
-        Client.open_upload(req, content_length)?
     }
 
     fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {

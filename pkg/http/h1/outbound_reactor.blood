@@ -120,8 +120,8 @@ priv enum UploadMode {
     Chunked,
 }
 
-/// Internal completion event for streaming uploads, kept separate from `pub enum ReactorEvent`
-/// so external `ClientReactorCore` callers keep an unchanged event enum.
+/// Internal completion event for streaming uploads; stays private because the
+/// `submit_upload_*` entry points are private to this package.
 priv enum UploadEvent {
     Ready { slot: u32, gen: u32, handle: UploadHandle },
     WriteDone { slot: u32, gen: u32 },
@@ -1258,6 +1258,7 @@ priv fn fail_open_fetch(mut c: ClientReactorState, slot: u64, err: FetchError) {
                 addrs: move addrs,
                 roots: move roots,
                 roots_digest: c.slots[slot].roots_digest,
+                upload: c.slots[slot].upload,
             }
             c.stale_opens.push(StalePreparedOpen {
                 slot: slot.to_u32(),
@@ -1647,6 +1648,12 @@ priv fn enter_upload_idle_ready(
     push_upload_event(mut c, UploadEvent.Ready { slot: slot.to_u32(), gen, handle })
 }
 
+@derive(Copy)
+priv enum EarlyHeadNotify {
+    Ready,
+    WriteDone,
+}
+
 priv fn enter_upload_early_head(
     mut c: ClientReactorState,
     mut poll: std.sys.Poller,
@@ -1654,7 +1661,7 @@ priv fn enter_upload_early_head(
     move t: LiveTransport,
     move head: ReplyHead,
     head_start: u64,
-    emit_ready: bool,
+    notify: EarlyHeadNotify,
 ) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     c.slots[slot].reused = false
     c.slots[slot].body_withheld = true
@@ -1663,18 +1670,15 @@ priv fn enter_upload_early_head(
     arm_slot_deadline(mut c, slot, reactor_earliest(Option.None, c.slots[slot].total_ns))
     put_slot_phase_tls(mut c, slot, ClientSlotPhase.UploadEarlyHead { transport: t, head, head_start })
     let gen: u32 = c.gens[slot]
-    if emit_ready {
-        let handle: UploadHandle = UploadHandle.mint(c.issuer, slot.to_u32(), gen)
-        push_upload_event(mut c, UploadEvent.Ready { slot: slot.to_u32(), gen, handle })
-    } else {
-        push_upload_event(mut c, UploadEvent.WriteDone { slot: slot.to_u32(), gen })
+    match notify {
+        EarlyHeadNotify.Ready => {
+            let handle: UploadHandle = UploadHandle.mint(c.issuer, slot.to_u32(), gen)
+            push_upload_event(mut c, UploadEvent.Ready { slot: slot.to_u32(), gen, handle })
+        },
+        EarlyHeadNotify.WriteDone => {
+            push_upload_event(mut c, UploadEvent.WriteDone { slot: slot.to_u32(), gen })
+        },
     }
-}
-
-priv enum EarlyHeadProbe {
-    Pending,
-    Head { head: ReplyHead, head_start: u64 },
-    Fault { err: FetchError },
 }
 
 @derive(Copy)
@@ -1687,44 +1691,8 @@ priv fn probe_early_upload_head(
     mut c: ClientReactorState,
     slot: u64,
     move t: LiveTransport,
-) -> (LiveTransport, EarlyHeadProbe) needs { std.sys.Net, tls.Tls } {
-    let head_only: bool = c.slots[slot].method is Method.Head
-    let max_head: u64 = reactor_max_head(c.cfg)
-    let spare: u64 = reactor_read_chunk(c.cfg)
-    ensure_rx_buf(mut c, slot)
-    let (cur, step): (LiveTransport, RecvStep) =
-        recv_transport_once(move t, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, true)
-    match step {
-        RecvStep.Got { n } => {
-            if n > 0u64 { c.slots[slot].saw_any_byte = true }
-        },
-        RecvStep.Blocked => (),
-        RecvStep.Eof => {
-            if c.slots[slot].rx.len() == 0u64 {
-                return (move cur, EarlyHeadProbe.Fault { err: FetchError.Short {} })
-            }
-        },
-        RecvStep.Fault { err } => return (move cur, EarlyHeadProbe.Fault { err }),
-    }
-    if c.slots[slot].rx.len() == 0u64 {
-        return (move cur, EarlyHeadProbe.Pending)
-    }
-    let scan: u64 = c.slots[slot].scan
-    let interim: u8 = c.slots[slot].interim
-    let continued: bool = c.slots[slot].continued
-    let parsed: Result<Option<(ReplyHead, u64)>, BadReply> = try {
-        .Ok(take_final_head(mut c.slots[slot].rx, mut scan, mut interim, mut continued, head_only, max_head)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    c.slots[slot].scan = scan
-    c.slots[slot].interim = interim
-    c.slots[slot].continued = continued
-    match parsed {
-        .Ok(.Some((head, head_start))) => (move cur, EarlyHeadProbe.Head { head, head_start }),
-        .Ok(.None) => (move cur, EarlyHeadProbe.Pending),
-        .Err(bad) => (move cur, EarlyHeadProbe.Fault { err: FetchError.Reply { err: bad } }),
-    }
+) -> (LiveTransport, HeadDrainOutcome) needs { std.sys.Net, tls.Tls } {
+    drain_head_step(mut c, slot, move t, HeadDrainMode.EarlyProbe, UploadWritePoll { allow_recv: true })
 }
 
 priv fn drive_upload_writing(
@@ -1741,83 +1709,36 @@ priv fn drive_upload_writing(
     let probed: bool = false
     if poll_state.allow_recv {
         probed = true
-        let (next_t, probe): (LiveTransport, EarlyHeadProbe) = probe_early_upload_head(mut c, slot, move cur)
+        let (next_t, probe): (LiveTransport, HeadDrainOutcome) = probe_early_upload_head(mut c, slot, move cur)
         cur = move next_t
         match move probe {
-            EarlyHeadProbe.Head { head, head_start } => {
+            HeadDrainOutcome.Head { head, head_start } => {
                 reactor_wipe_bytes(move chunk)
-                enter_upload_early_head(mut c, mut poll, slot, move cur, move head, head_start, false)
+                enter_upload_early_head(mut c, mut poll, slot, move cur, move head, head_start, EarlyHeadNotify.WriteDone)
                 return
             },
-            EarlyHeadProbe.Fault { err } => {
+            HeadDrainOutcome.Fault { err } => {
                 reactor_wipe_bytes(move chunk)
                 unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
                 let mapped: ClientError = map_fetch_error_for(c.slots[slot].method, c.slots[slot].url_text, err)
                 fail_upload_write_err(mut c, slot, mapped)
                 return
             },
-            EarlyHeadProbe.Pending => (),
+            HeadDrainOutcome.Pending { .. } => (),
         }
     }
-    let sent: u64 = start_sent
     let total: u64 = chunk.len()
-    let made_progress: bool = false
-    let blocked: bool = false
-    let fault: Option<FetchError> = Option.None
-    match move cur {
-        LiveTransport.Clear { fd } => {
-            while sent < total {
-                let step: Result<Option<u64>, FetchError> =
-                    send_clear_once(fd, chunk, sent, b"", 0u64, false)
-                match move step {
-                    .Ok(.Some(n)) => {
-                        made_progress = true
-                        sent = if n > total - sent { total } else { sent + n }
-                    },
-                    .Ok(.None) => { blocked = true; break },
-                    .Err(err) => { fault = Option.Some(err.clone()); break },
-                }
-            }
-            cur = LiveTransport.Clear { fd }
-        },
-        LiveTransport.Tls { stream } => {
-            let s: ReactorTlsStream = move stream
-            if s.wants_write() {
-                match s.flush() {
-                    tls.io.Flush.Done => { made_progress = true },
-                    tls.io.Flush.Pending => { blocked = true },
-                    tls.io.Flush.Failed { error } => { fault = Option.Some(fetch_fault(tls_socket_fault(move error))) },
-                }
-            }
-            while !blocked && fault is .None && sent < total {
-                let take: u64 = std.num.min<u64>(TLS_WRITE_CHUNK, total - sent)
-                let (next_s, flow): (ReactorTlsStream, tls.io.Flow) = s.write(chunk.view_range(sent, sent + take))
-                s = move next_s
-                match flow {
-                    tls.io.Flow.Moved { n } => {
-                        if n == 0u64 { fault = Option.Some(FetchError.Short {}); break }
-                        made_progress = true
-                        sent = if n > total - sent { total } else { sent + n }
-                        if s.wants_write() { blocked = true; break }
-                    },
-                    tls.io.Flow.Blocked => { blocked = true; break },
-                    tls.io.Flow.Ended => { fault = Option.Some(FetchError.Short {}); break },
-                    tls.io.Flow.Failed { error } => { fault = Option.Some(fetch_fault(tls_socket_fault(move error))); break },
-                }
-            }
-            if sent == total {
-                reactor_wire_release_idle_tx(mut s.wire)
-            }
-            cur = LiveTransport.Tls { stream: s }
-        },
-    }
-    if fault is .Some(err) {
+    let (sent_t, step): (LiveTransport, SendStepResult) =
+        send_transport_step(move cur, chunk, start_sent, b"", 0u64, poll_state.had_poll_err)
+    cur = move sent_t
+    let sent: u64 = step.head_sent
+    if step.fault is .Some(err) {
         if !probed {
-            let (next_t, probe): (LiveTransport, EarlyHeadProbe) = probe_early_upload_head(mut c, slot, move cur)
+            let (next_t, probe): (LiveTransport, HeadDrainOutcome) = probe_early_upload_head(mut c, slot, move cur)
             cur = move next_t
-            if move probe is EarlyHeadProbe.Head { head, head_start } {
+            if move probe is HeadDrainOutcome.Head { head, head_start } {
                 reactor_wipe_bytes(move chunk)
-                enter_upload_early_head(mut c, mut poll, slot, move cur, move head, head_start, false)
+                enter_upload_early_head(mut c, mut poll, slot, move cur, move head, head_start, EarlyHeadNotify.WriteDone)
                 return
             }
         }
@@ -1827,19 +1748,8 @@ priv fn drive_upload_writing(
         fail_upload_write_err(mut c, slot, mapped)
         return
     }
-    if blocked && !made_progress && poll_state.had_poll_err {
-        reactor_wipe_bytes(move chunk)
-        unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-        let mapped: ClientError = map_fetch_error_for(
-            c.slots[slot].method,
-            c.slots[slot].url_text,
-            FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "socket error") },
-        )
-        fail_upload_write_err(mut c, slot, mapped)
-        return
-    }
     if sent < total || transport_wants_write(cur) {
-        if made_progress {
+        if step.made_progress {
             arm_upload_write_deadline(mut c, slot, now_ns)
         }
         let interest: std.sys.Interest = std.sys.Interest.of(.Writable).with(.Readable)
@@ -1880,7 +1790,6 @@ priv fn client_state_submit_upload_write_tls(
         fail invalid_upload_handle_error(Method.Get, "", "stale or closed upload handle")
     }
     let method: Method = c.slots[slot].method
-    let url: str = c.slots[slot].url_text.clone()
     let content_length: Option<u64> = match c.slots[slot].upload {
         UploadMode.Sized { len } => Option.Some(len),
         UploadMode.Buffered | UploadMode.Chunked => Option.None,
@@ -1891,7 +1800,7 @@ priv fn client_state_submit_upload_write_tls(
             std.crypto.Wipe.wipe_in_place(mut data)
             let out_err: ClientError = match move err {
                 .Some(e) => move e,
-                .None => invalid_upload_handle_error(method, url, "upload stream previously failed"),
+                .None => invalid_upload_handle_error(method, c.slots[slot].url_text, "upload stream previously failed"),
             }
             put_slot_phase_tls(mut c, slot, ClientSlotPhase.UploadFailed { err: Option.None })
             push_upload_event(mut c, UploadEvent.WriteFailed { slot: raw_slot, gen, err: out_err })
@@ -1899,9 +1808,16 @@ priv fn client_state_submit_upload_write_tls(
         ClientSlotPhase.UploadEarlyHead { transport, head, head_start } => {
             let n: u64 = data.len()
             std.crypto.Wipe.wipe_in_place(mut data)
+            if reactor_expired(now_ns, c.slots[slot].total_ns) {
+                unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
+                let err: ClientError = reactor_timeout_err(method, c.slots[slot].url_text, TimeoutPhase.Total)
+                fail_upload_write_err(mut c, slot, err)
+                return
+            }
             if !client_upload_fits(c.slots[slot].upload_written, check_len, content_length) {
                 unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
-                fail_upload_write_err(mut c, slot, invalid_upload_handle_error(method, url, "upload body exceeds declared Content-Length"))
+                let err: ClientError = invalid_upload_handle_error(method, c.slots[slot].url_text, "upload body exceeds declared Content-Length")
+                fail_upload_write_err(mut c, slot, err)
                 return
             }
             c.slots[slot].upload_written += n
@@ -1912,13 +1828,15 @@ priv fn client_state_submit_upload_write_tls(
             if reactor_expired(now_ns, c.slots[slot].total_ns) {
                 std.crypto.Wipe.wipe_in_place(mut data)
                 unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
-                fail_upload_write_err(mut c, slot, reactor_timeout_err(method, url, TimeoutPhase.Total))
+                let err: ClientError = reactor_timeout_err(method, c.slots[slot].url_text, TimeoutPhase.Total)
+                fail_upload_write_err(mut c, slot, err)
                 return
             }
             if !client_upload_fits(c.slots[slot].upload_written, check_len, content_length) {
                 std.crypto.Wipe.wipe_in_place(mut data)
                 unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
-                fail_upload_write_err(mut c, slot, invalid_upload_handle_error(method, url, "upload body exceeds declared Content-Length"))
+                let err: ClientError = invalid_upload_handle_error(method, c.slots[slot].url_text, "upload body exceeds declared Content-Length")
+                fail_upload_write_err(mut c, slot, err)
                 return
             }
             let n: u64 = data.len()
@@ -1943,7 +1861,7 @@ priv fn client_state_submit_upload_write_tls(
         ClientSlotPhase.UploadWriting { transport, chunk, sent } => {
             std.crypto.Wipe.wipe_in_place(mut data)
             put_slot_phase_tls(mut c, slot, ClientSlotPhase.UploadWriting { transport, chunk, sent })
-            fail invalid_upload_handle_error(method, url, "upload write already in progress")
+            fail invalid_upload_handle_error(method, c.slots[slot].url_text, "upload write already in progress")
         },
         other => {
             std.crypto.Wipe.wipe_in_place(mut data)
@@ -1966,44 +1884,60 @@ priv fn client_state_submit_upload_finish_tls(
         fail invalid_upload_handle_error(Method.Get, "", "stale or closed upload handle")
     }
     let method: Method = c.slots[slot].method
-    let url: str = c.slots[slot].url_text.clone()
     let phase: ClientSlotPhase = take_slot_phase(mut c, slot)
     match move phase {
         ClientSlotPhase.UploadFailed { err } => {
             let out_err: ClientError = match move err {
                 .Some(e) => move e,
-                .None => invalid_upload_handle_error(method, url, "upload stream previously failed"),
+                .None => invalid_upload_handle_error(method, c.slots[slot].url_text, "upload stream previously failed"),
             }
             release_upload_slot(mut c, slot)
             fail out_err
         },
         ClientSlotPhase.UploadEarlyHead { transport, head, head_start } => {
+            if reactor_expired(now_ns, c.slots[slot].total_ns) {
+                unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
+                let err: ClientError = reactor_timeout_err(method, c.slots[slot].url_text, TimeoutPhase.Total)
+                release_upload_slot(mut c, slot)
+                fail err
+            }
             c.slots[slot].upload = UploadMode.Buffered
             on_final_head(mut c, mut poll, slot, move transport, move head, head_start, now_ns)
         },
         ClientSlotPhase.UploadIdle { transport } => {
             if reactor_expired(now_ns, c.slots[slot].total_ns) {
                 unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
+                let err: ClientError = reactor_timeout_err(method, c.slots[slot].url_text, TimeoutPhase.Total)
                 release_upload_slot(mut c, slot)
-                fail reactor_timeout_err(method, url, TimeoutPhase.Total)
+                fail err
             }
             let mode: UploadMode = c.slots[slot].upload
             let written: u64 = c.slots[slot].upload_written
             if mode is UploadMode.Sized { len } && written != len {
-                unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
+                let (next_t, probe): (LiveTransport, HeadDrainOutcome) =
+                    probe_early_upload_head(mut c, slot, move transport)
+                if move probe is HeadDrainOutcome.Head { head, head_start } {
+                    c.slots[slot].upload = UploadMode.Buffered
+                    c.slots[slot].body_withheld = true
+                    on_final_head(mut c, mut poll, slot, move next_t, move head, head_start, now_ns)
+                    return
+                }
+                unwatch_and_abort_transport(mut c, mut poll, slot, move next_t)
+                let err: ClientError = invalid_upload_handle_error(method, c.slots[slot].url_text, "upload body shorter than declared Content-Length")
                 release_upload_slot(mut c, slot)
-                fail invalid_upload_handle_error(method, url, "upload body shorter than declared Content-Length")
+                fail err
             }
-            c.slots[slot].upload = UploadMode.Buffered
             c.slots[slot].headers_ns = reactor_deadline_ms(now_ns, c.slots[slot].timeout.headers_ms)
             if mode is UploadMode.Chunked {
+                // Keep `upload` as `Chunked` while flushing `0\r\n\r\n` so `drive_sending` probes
+                // for an early final response (e.g. 413 + close) if sending the terminator faults.
                 let fin: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
                 encode_final_chunk(mut fin)
-                let fin_vec: Vec<u8> = Vec.with_capacity_u8(fin.len())
-                fin_vec.push_bytes(fin.view_of())
-                c.slots[slot].body = ClientBody.Bytes { data: move fin_vec }
-                begin_sending_body(mut c, mut poll, slot, move transport, now_ns)
+                c.slots[slot].body = ClientBody.Bytes { data: fin.into_vec() }
+                arm_header_deadline(mut c, slot)
+                drive_sending_body(mut c, mut poll, slot, move transport, 0u64, now_ns, false)
             } else {
+                c.slots[slot].upload = UploadMode.Buffered
                 c.slots[slot].body_fully_sent = true
                 begin_reading_head(mut c, mut poll, slot, move transport, now_ns)
             }
@@ -2011,8 +1945,9 @@ priv fn client_state_submit_upload_finish_tls(
         ClientSlotPhase.UploadWriting { transport, chunk, .. } => {
             reactor_wipe_bytes(move chunk)
             unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
+            let err: ClientError = invalid_upload_handle_error(method, c.slots[slot].url_text, "upload write still in progress")
             release_upload_slot(mut c, slot)
-            fail invalid_upload_handle_error(method, url, "upload write still in progress")
+            fail err
         },
         other => {
             put_slot_phase_tls(mut c, slot, move other)
@@ -2912,32 +2847,34 @@ priv fn drive_sending_head(
     drive_sending(mut c, mut poll, slot, move t, start_head, start_body, deferred_body, false, now_ns, had_poll_err)
 }
 
-priv fn drive_sending(
-    mut c: ClientReactorState, mut poll: std.sys.Poller,
-    slot: u64,
+priv struct SendStepResult {
+    priv head_sent: u64,
+    priv body_sent: u64,
+    priv made_progress: bool,
+    priv fault: Option<FetchError>,
+}
+
+priv fn send_transport_step(
     move t: LiveTransport,
+    head: std.bytes.Bytes,
     start_head: u64,
+    body: [u8],
     start_body: u64,
-    deferred_body: bool,
-    body_only: bool,
-    now_ns: u64,
     had_poll_err: bool,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+) -> (LiveTransport, SendStepResult) needs { std.sys.Net, tls.Tls } {
     let head_sent: u64 = start_head
     let body_sent: u64 = start_body
-    let head_len: u64 = c.slots[slot].head_bytes.len()
-    let body_len: u64 = c.slots[slot].body.len()
-    let include_body: bool = !deferred_body
-    let target_body: u64 = if include_body { body_len } else { 0u64 }
+    let head_len: u64 = head.len()
+    let target_body: u64 = body.len()
+    let include_body: bool = target_body > 0u64
     let made_progress: bool = false
     let blocked: bool = false
     let fault: Option<FetchError> = Option.None
-    let cur: LiveTransport = move t
-    match move cur {
+    let cur: LiveTransport = match move t {
         LiveTransport.Clear { fd } => {
             while head_sent < head_len || body_sent < target_body {
                 let step: Result<Option<u64>, FetchError> =
-                    send_clear_once(fd, c.slots[slot].head_bytes, head_sent, reactor_body_view(c.slots[slot].body), body_sent, include_body)
+                    send_clear_once(fd, head, head_sent, body, body_sent, include_body)
                 match move step {
                     .Ok(.Some(n)) => {
                         made_progress = true
@@ -2947,7 +2884,7 @@ priv fn drive_sending(
                     .Err(err) => { fault = Option.Some(err.clone()); break },
                 }
             }
-            cur = LiveTransport.Clear { fd }
+            LiveTransport.Clear { fd }
         },
         LiveTransport.Tls { stream } => {
             let s: ReactorTlsStream = move stream
@@ -2963,16 +2900,13 @@ priv fn drive_sending(
                 let rem_b: u64 = target_body - body_sent
                 let (next_s, flow): (ReactorTlsStream, tls.io.Flow) = if include_body && rem_h > 0u64 && rem_b > 0u64 && rem_h <= TLS_WRITE_CHUNK {
                     let take_b: u64 = std.num.min<u64>(TLS_WRITE_CHUNK - rem_h, rem_b)
-                    s.write_pair(
-                        c.slots[slot].head_bytes.view_range(head_sent, head_len),
-                        reactor_body_view(c.slots[slot].body)[body_sent..body_sent + take_b],
-                    )
+                    s.write_pair(head.view_range(head_sent, head_len), body[body_sent..body_sent + take_b])
                 } else if rem_h > 0u64 {
                     let take_h: u64 = std.num.min<u64>(TLS_WRITE_CHUNK, rem_h)
-                    s.write(c.slots[slot].head_bytes.view_range(head_sent, head_sent + take_h))
+                    s.write(head.view_range(head_sent, head_sent + take_h))
                 } else {
                     let take_b: u64 = std.num.min<u64>(TLS_WRITE_CHUNK, rem_b)
-                    s.write(reactor_body_view(c.slots[slot].body)[body_sent..body_sent + take_b])
+                    s.write(body[body_sent..body_sent + take_b])
                 }
                 s = move next_s
                 match flow {
@@ -2990,17 +2924,52 @@ priv fn drive_sending(
             if head_sent == head_len && body_sent == target_body {
                 reactor_wire_release_idle_tx(mut s.wire)
             }
-            cur = LiveTransport.Tls { stream: s }
+            LiveTransport.Tls { stream: s }
         },
     }
-    if fault is .Some(err) {
+    if fault is .None && blocked && !made_progress && had_poll_err {
+        fault = Option.Some(FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "socket error") })
+    }
+    (move cur, SendStepResult { head_sent, body_sent, made_progress, fault })
+}
+
+priv fn drive_sending(
+    mut c: ClientReactorState, mut poll: std.sys.Poller,
+    slot: u64,
+    move t: LiveTransport,
+    start_head: u64,
+    start_body: u64,
+    deferred_body: bool,
+    body_only: bool,
+    now_ns: u64,
+    had_poll_err: bool,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let head_len: u64 = c.slots[slot].head_bytes.len()
+    let body_view: [u8] = if deferred_body { b"" } else { reactor_body_view(c.slots[slot].body) }
+    let target_body: u64 = body_view.len()
+    let (cur, step): (LiveTransport, SendStepResult) = send_transport_step(
+        move t,
+        c.slots[slot].head_bytes,
+        start_head,
+        body_view,
+        start_body,
+        had_poll_err,
+    )
+    let head_sent: u64 = step.head_sent
+    let body_sent: u64 = step.body_sent
+    if step.fault is .Some(err) {
+        if body_only && !(c.slots[slot].upload is UploadMode.Buffered) {
+            let (next_t, probe): (LiveTransport, HeadDrainOutcome) = probe_early_upload_head(mut c, slot, move cur)
+            cur = move next_t
+            if move probe is HeadDrainOutcome.Head { head, head_start } {
+                c.slots[slot].upload = UploadMode.Buffered
+                c.slots[slot].body_withheld = true
+                on_final_head(mut c, mut poll, slot, move cur, move head, head_start, now_ns)
+                return
+            }
+        }
         unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
         fail_open_fetch(mut c, slot, err)
-        return
-    }
-    if blocked && !made_progress && had_poll_err {
-        unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-        fail_open_fetch(mut c, slot, FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "socket error") })
         return
     }
     if head_sent < head_len || body_sent < target_body || transport_wants_write(cur) {
@@ -3021,6 +2990,7 @@ priv fn drive_sending(
     } else if !body_only && !(c.slots[slot].upload is UploadMode.Buffered) {
         enter_upload_idle_ready(mut c, mut poll, slot, move cur)
     } else {
+        c.slots[slot].upload = UploadMode.Buffered
         c.slots[slot].body_fully_sent = true
         begin_reading_head(mut c, mut poll, slot, move cur, now_ns)
     }
@@ -3117,6 +3087,7 @@ priv fn recv_transport_once(
     mut tls_scratch: std.bytes.Bytes,
     spare: u64,
     allow_socket: bool,
+    tx_drain: ReactorTxDrain,
 ) -> (LiveTransport, RecvStep) needs { std.sys.Net, tls.Tls } {
     match move t {
         LiveTransport.Clear { fd } => {
@@ -3137,9 +3108,9 @@ priv fn recv_transport_once(
         },
         LiveTransport.Tls { stream } => {
             let (next_s, flow): (ReactorTlsStream, tls.io.Flow) = if allow_socket {
-                stream.read(mut into, mut tls_scratch)
+                reactor_tls_read_with_drain(move stream, mut into, mut tls_scratch, tx_drain)
             } else {
-                stream.read_buffered(mut into)
+                reactor_tls_read_buffered_with_drain(move stream, mut into, tx_drain)
             }
             match flow {
                 tls.io.Flow.Moved { n } => (LiveTransport.Tls { stream: next_s }, RecvStep.Got { n }),
@@ -3151,21 +3122,33 @@ priv fn recv_transport_once(
     }
 }
 
-priv fn drive_reading_head(
-    mut c: ClientReactorState, mut poll: std.sys.Poller,
+@derive(Copy)
+priv enum HeadDrainMode {
+    Normal,
+    ExpectContinue { continue_at_ns: u64, now_ns: u64 },
+    EarlyProbe,
+}
+
+priv enum HeadDrainOutcome {
+    Pending { sock_drained: bool },
+    Head { head: ReplyHead, head_start: u64 },
+    Fault { err: FetchError },
+}
+
+priv fn drain_head_step(
+    mut c: ClientReactorState,
     slot: u64,
     move t: LiveTransport,
-    expect_continue: bool,
-    continue_at_ns: u64,
-    now_ns: u64,
-    allow_socket: bool,
-    had_poll_err: bool,
-) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    mode: HeadDrainMode,
+    poll_state: UploadWritePoll,
+) -> (LiveTransport, HeadDrainOutcome) needs { std.sys.Net, tls.Tls } {
     let head_only: bool = c.slots[slot].method is Method.Head
     let max_head: u64 = reactor_max_head(c.cfg)
     let spare: u64 = reactor_read_chunk(c.cfg)
+    let tx_drain: ReactorTxDrain = if mode is HeadDrainMode.EarlyProbe { ReactorTxDrain.Skip } else { ReactorTxDrain.Drain }
     let cur: LiveTransport = move t
-    let can_recv_sock: bool = allow_socket
+    let can_recv_sock: bool = poll_state.allow_recv
+    let had_poll_err: bool = poll_state.had_poll_err
     let sock_reads: u64 = 0u64
     let last_sock_full: bool = false
     let sock_drained: bool = false
@@ -3187,36 +3170,32 @@ priv fn drive_reading_head(
             c.slots[slot].interim = interim
             c.slots[slot].continued = continued
             match parsed {
-                .Err(bad) => {
-                    unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-                    fail_open_fetch(mut c, slot, FetchError.Reply { err: bad })
-                    return
-                },
-                .Ok(.Some((head, head_start))) => {
-                    if expect_continue || !c.slots[slot].body_fully_sent { c.slots[slot].body_withheld = true }
-                    if expect_continue && !(c.slots[slot].upload is UploadMode.Buffered) {
-                        enter_upload_early_head(mut c, mut poll, slot, move cur, move head, head_start, true)
-                        return
-                    }
-                    on_final_head(mut c, mut poll, slot, move cur, move head, head_start, now_ns)
-                    return
-                },
+                .Err(bad) => return (move cur, HeadDrainOutcome.Fault { err: FetchError.Reply { err: bad } }),
+                .Ok(.Some((head, head_start))) => return (move cur, HeadDrainOutcome.Head { head, head_start }),
                 .Ok(.None) => (),
             }
         }
-        let want_send: bool = expect_continue && (c.slots[slot].continued || now_ns >= continue_at_ns)
         let has_buffered_tls: bool = !transport_needs_recv(cur)
-        // Before switching to SendingBody (via 100 Continue or elapsed continue_at_ns), keep
-        // draining buffered TLS records and any possibly-unexhausted socket read up to
-        // max_drain_reads so a coalesced early final response (e.g. 413 after 100/103) wins.
-        if !can_recv_sock && !has_buffered_tls && want_send && !sock_drained && last_sock_full
-            && c.slots[slot].rx.len() == 0u64 && !transport_has_buffered_rx(cur) && sock_reads < max_drain_reads {
+        // Before switching to SendingBody (via 100 Continue or elapsed continue_at_ns), or during
+        // an early-response upload probe, keep draining buffered TLS records and bounded socket
+        // reads up to max_drain_reads so coalesced/multi-read early final heads (or EOF) win.
+        let keep_draining_sock: bool = match mode {
+            HeadDrainMode.Normal => false,
+            HeadDrainMode.ExpectContinue { continue_at_ns, now_ns } =>
+                (c.slots[slot].continued || now_ns >= continue_at_ns)
+                    && c.slots[slot].rx.len() == 0u64
+                    && !transport_has_buffered_rx(cur),
+            HeadDrainMode.EarlyProbe => true,
+        }
+        if !can_recv_sock && !has_buffered_tls && keep_draining_sock
+            && !sock_drained && last_sock_full && sock_reads < max_drain_reads {
             can_recv_sock = true
         }
         if !can_recv_sock && !has_buffered_tls { break }
         ensure_rx_buf(mut c, slot)
         let used_sock: bool = can_recv_sock
-        let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, can_recv_sock)
+        let (next_t, step): (LiveTransport, RecvStep) =
+            recv_transport_once(move cur, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, can_recv_sock, tx_drain)
         cur = move next_t
         can_recv_sock = false
         if used_sock {
@@ -3239,9 +3218,9 @@ priv fn drive_reading_head(
             },
             RecvStep.Blocked => {
                 if !made_progress && had_poll_err {
-                    unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-                    fail_open_fetch(mut c, slot, FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "socket error") })
-                    return
+                    return (move cur, HeadDrainOutcome.Fault {
+                        err: FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "socket error") },
+                    })
                 }
                 if used_sock {
                     sock_drained = true
@@ -3249,19 +3228,49 @@ priv fn drive_reading_head(
                 }
                 if !transport_needs_recv(cur) { break }
                 // Buffered-only TLS read drained to a partial/empty record (needs_recv is now
-                // true); continue so the loop can probe the socket if want_send && last_sock_full.
+                // true); continue so the loop can probe the socket if keep_draining_sock.
             },
-            RecvStep.Eof => {
-                unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-                fail_open_fetch(mut c, slot, FetchError.Short {})
-                return
-            },
-            RecvStep.Fault { err } => {
-                unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-                fail_open_fetch(mut c, slot, err)
-                return
-            },
+            RecvStep.Eof => return (move cur, HeadDrainOutcome.Fault { err: FetchError.Short {} }),
+            RecvStep.Fault { err } => return (move cur, HeadDrainOutcome.Fault { err }),
         }
+    }
+    (move cur, HeadDrainOutcome.Pending { sock_drained })
+}
+
+priv fn drive_reading_head(
+    mut c: ClientReactorState, mut poll: std.sys.Poller,
+    slot: u64,
+    move t: LiveTransport,
+    expect_continue: bool,
+    continue_at_ns: u64,
+    now_ns: u64,
+    allow_socket: bool,
+    had_poll_err: bool,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let mode: HeadDrainMode = if expect_continue {
+        HeadDrainMode.ExpectContinue { continue_at_ns, now_ns }
+    } else {
+        HeadDrainMode.Normal
+    }
+    let (cur, outcome): (LiveTransport, HeadDrainOutcome) = drain_head_step(
+        mut c, slot, move t, mode, UploadWritePoll { allow_recv: allow_socket, had_poll_err },
+    )
+    let sock_drained: bool = match move outcome {
+        HeadDrainOutcome.Fault { err } => {
+            unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
+            fail_open_fetch(mut c, slot, err)
+            return
+        },
+        HeadDrainOutcome.Head { head, head_start } => {
+            if expect_continue || !c.slots[slot].body_fully_sent { c.slots[slot].body_withheld = true }
+            if expect_continue && !(c.slots[slot].upload is UploadMode.Buffered) {
+                enter_upload_early_head(mut c, mut poll, slot, move cur, move head, head_start, EarlyHeadNotify.Ready)
+                return
+            }
+            on_final_head(mut c, mut poll, slot, move cur, move head, head_start, now_ns)
+            return
+        },
+        HeadDrainOutcome.Pending { sock_drained } => sock_drained,
     }
     if expect_continue && (c.slots[slot].continued || now_ns >= continue_at_ns)
         && sock_drained && c.slots[slot].rx.len() == 0u64 && !transport_has_buffered_rx(cur) {
@@ -3539,7 +3548,8 @@ priv fn drive_reading_body(
         if !can_recv_sock && !has_buffered_tls { break }
         let spare: u64 = if head.framing is http.BodyFraming.Chunked { reactor_read_chunk(c.cfg) } else { std.num.min<u64>(want, reactor_read_chunk(c.cfg)) }
         ensure_rx_buf(mut c, slot)
-        let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, can_recv_sock)
+        let tx_drain: ReactorTxDrain = if c.slots[slot].body_withheld { ReactorTxDrain.Skip } else { ReactorTxDrain.Drain }
+        let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, can_recv_sock, tx_drain)
         cur = move next_t
         can_recv_sock = false
         match step {
@@ -3606,6 +3616,40 @@ priv fn flush_tls_if_writable(move t: LiveTransport) -> (LiveTransport, Option<F
             }
         },
     }
+}
+
+priv enum IdleTlsFlush {
+    Ok,
+    Stalled { errno: i32 },
+    Fault { err: FetchError },
+}
+
+priv fn flush_idle_tls_on_event(
+    move t: LiveTransport,
+    watched: std.sys.Interest,
+    ev: std.sys.PollEvent,
+) -> (LiveTransport, IdleTlsFlush) needs { std.sys.Net } {
+    if !(ev.writable || ev.error || ev.hangup) || !transport_wants_write(t) {
+        return (move t, IdleTlsFlush.Ok)
+    }
+    let before_pw: u64 = transport_pending_write(t)
+    let (cur, ferr): (LiveTransport, Option<FetchError>) = flush_tls_if_writable(move t)
+    if ferr is .Some(err) {
+        return (move cur, IdleTlsFlush.Fault { err })
+    }
+    if transport_wants_write(cur) {
+        if ev.error {
+            return (move cur, IdleTlsFlush.Fault {
+                err: FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "socket error") },
+            })
+        }
+        if transport_pending_write(cur) >= before_pw {
+            if write_poll_errno(watched, [ev]) is .Some(errno) {
+                return (move cur, IdleTlsFlush.Stalled { errno })
+            }
+        }
+    }
+    (move cur, IdleTlsFlush.Ok)
 }
 
 priv fn on_head_event(
@@ -3684,19 +3728,21 @@ priv fn on_slot_event(mut c: ClientReactorState, mut poll: std.sys.Poller, slot:
             drive_sending_body(mut c, mut poll, slot, move transport, body_sent, now_ns, ev.error || ev.hangup)
         },
         ClientSlotPhase.UploadIdle { transport } => {
-            let cur: LiveTransport = move transport
-            if (ev.writable || ev.error || ev.hangup) && transport_wants_write(cur) {
-                let (next_t, ferr): (LiveTransport, Option<FetchError>) = flush_tls_if_writable(move cur)
-                cur = move next_t
-                if ferr is .Some(err) {
-                    unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-                    let mapped: ClientError = map_fetch_error_for(c.slots[slot].method, c.slots[slot].url_text, err)
-                    poison_upload_slot(mut c, slot, Option.Some(mapped))
-                    return
-                }
-                if !transport_wants_write(cur) {
-                    unwatch_transport(mut c, mut poll, slot, cur)
-                }
+            let (cur, flushed): (LiveTransport, IdleTlsFlush) =
+                flush_idle_tls_on_event(move transport, c.watched[slot], ev)
+            let fail_err: Option<FetchError> = match flushed {
+                IdleTlsFlush.Ok => Option.None,
+                IdleTlsFlush.Stalled { errno } => Option.Some(FetchError.Network { err: std.sys.io_of(errno, "poll") }),
+                IdleTlsFlush.Fault { err } => Option.Some(err),
+            }
+            if fail_err is .Some(err) {
+                unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
+                let mapped: ClientError = map_fetch_error_for(c.slots[slot].method, c.slots[slot].url_text, err)
+                poison_upload_slot(mut c, slot, Option.Some(mapped))
+                return
+            }
+            if !transport_wants_write(cur) {
+                unwatch_transport(mut c, mut poll, slot, cur)
             }
             put_slot_phase_tls(mut c, slot, ClientSlotPhase.UploadIdle { transport: cur })
         },
@@ -3717,45 +3763,31 @@ priv fn on_slot_event(mut c: ClientReactorState, mut poll: std.sys.Poller, slot:
             on_head_event(mut c, mut poll, slot, move transport, ev, false, 0u64, now_ns)
         },
         ClientSlotPhase.BodyIdle { transport, head, rem, chunked, empty_reads, total_read } => {
-            let cur: LiveTransport = move transport
-            let mut_err: Option<FetchError> = Option.None
-            let pause_write: bool = false
-            if (ev.writable || ev.error || ev.hangup) && transport_wants_write(cur) {
-                let before_pw: u64 = transport_pending_write(cur)
-                let (next_t, ferr): (LiveTransport, Option<FetchError>) = flush_tls_if_writable(move cur)
-                cur = move next_t
-                mut_err = ferr
-                if mut_err is .None && transport_wants_write(cur) {
-                    if ev.error {
-                        mut_err = Option.Some(FetchError.Network { err: std.sys.io_of(std.os.ECONNRESET, "socket error") })
-                    } else if transport_pending_write(cur) >= before_pw
-                        && write_poll_errno(c.watched[slot], [ev]) is .Some
-                    {
-                        // Stop spinning without aborting the transport so `submit_read` can still
-                        // drain buffered response bytes behind a backpressured TLS write (such as
-                        // a reciprocal KeyUpdate) or report the real EOF/truncation.
-                        pause_write = true
-                    }
-                }
+            let (cur, flushed): (LiveTransport, IdleTlsFlush) =
+                flush_idle_tls_on_event(move transport, c.watched[slot], ev)
+            match flushed {
+                IdleTlsFlush.Fault { err } => {
+                    unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
+                    let orig: str = c.slots[slot].origin.clone()
+                    let released: bool = pool_release_host(mut c, slot)
+                    clear_slot_deadline(mut c, slot)
+                    let mapped: ClientError = map_fetch_error_for(c.slots[slot].method, c.slots[slot].url_text, err)
+                    put_slot_phase_tls(mut c, slot, ClientSlotPhase.BodyDone { pending_err: Option.Some(mapped), closing_ref: Option.None })
+                    if released { pool_schedule_origin(mut c, orig) }
+                },
+                IdleTlsFlush.Stalled { .. } => {
+                    // Stop spinning without aborting the transport so `submit_read` can still
+                    // drain buffered response bytes behind a backpressured TLS write (such as
+                    // a reciprocal KeyUpdate) or report the real EOF/truncation.
+                    unwatch_transport(mut c, mut poll, slot, cur)
+                    let total_dl: Option<SlotDeadline> = reactor_earliest(Option.None, c.slots[slot].total_ns)
+                    arm_slot_deadline(mut c, slot, total_dl)
+                    put_slot_phase_tls(mut c, slot, ClientSlotPhase.BodyIdle { transport: cur, head, rem, chunked, empty_reads, total_read })
+                },
+                IdleTlsFlush.Ok => {
+                    enter_body_idle(mut c, mut poll, slot, move cur, move head, rem, chunked, empty_reads, total_read)
+                },
             }
-            if mut_err is .Some(err) {
-                unwatch_and_abort_transport(mut c, mut poll, slot, move cur)
-                let orig: str = c.slots[slot].origin.clone()
-                let released: bool = pool_release_host(mut c, slot)
-                clear_slot_deadline(mut c, slot)
-                let mapped: ClientError = map_fetch_error_for(c.slots[slot].method, c.slots[slot].url_text, err)
-                put_slot_phase_tls(mut c, slot, ClientSlotPhase.BodyDone { pending_err: Option.Some(mapped), closing_ref: Option.None })
-                if released { pool_schedule_origin(mut c, orig) }
-                return
-            }
-            if pause_write {
-                unwatch_transport(mut c, mut poll, slot, cur)
-                let total_dl: Option<SlotDeadline> = reactor_earliest(Option.None, c.slots[slot].total_ns)
-                arm_slot_deadline(mut c, slot, total_dl)
-                put_slot_phase_tls(mut c, slot, ClientSlotPhase.BodyIdle { transport: cur, head, rem, chunked, empty_reads, total_read })
-                return
-            }
-            enter_body_idle(mut c, mut poll, slot, move cur, move head, rem, chunked, empty_reads, total_read)
         },
         ClientSlotPhase.ReadingBody { transport, head, rem, chunked, empty_reads, total_read, max_bytes } => {
             let cur: LiveTransport = move transport

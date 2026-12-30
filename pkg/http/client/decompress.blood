@@ -1363,86 +1363,65 @@ priv struct DecompressUploadMeta {
     priv max_response_bytes: u64,
 }
 
-priv fn decompress_uploads_new() -> std.sync.Mutex<UploadWrapState<DecompressUploadMeta>> {
-    upload_wrap_new<DecompressUploadMeta>()
+priv fn decompress_uploads_new() -> std.sync.Mutex<std.Map<RedirectBodyKey, DecompressUploadMeta>> {
+    std.sync.Mutex.new<std.Map<RedirectBodyKey, DecompressUploadMeta>>(
+        std.Map.new<RedirectBodyKey, DecompressUploadMeta>(),
+    )
 }
 
-priv fn decompress_uploads_close_all(move uploads: std.sync.Mutex<UploadWrapState<DecompressUploadMeta>>) needs { Client } {
-    upload_wrap_close_all<DecompressUploadMeta>(move uploads)
+priv fn decompress_uploads_drop(move uploads: std.sync.Mutex<std.Map<RedirectBodyKey, DecompressUploadMeta>>) {
+    let map: std.Map<RedirectBodyKey, DecompressUploadMeta> =
+        std.sync.Mutex.into_inner<std.Map<RedirectBodyKey, DecompressUploadMeta>>(move uploads)
+    map.for_each_mut { _, mut meta => std.text.zeroize(mut meta.url) }
 }
 
 priv fn decompress_open_upload(
-    cap: BodyMintCap,
-    uploads: view std.sync.Mutex<UploadWrapState<DecompressUploadMeta>>,
+    uploads: view std.sync.Mutex<std.Map<RedirectBodyKey, DecompressUploadMeta>>,
     config: DecompressConfig,
     req: ClientRequest,
     content_length: Option<u64>,
 ) -> UploadHandle needs { Client } fails { ClientError } {
     let rewritten: Option<ClientRequest> = decompress_prepare_request(req, config)?
     let asked: bool = rewritten.is_some()
-    let inner: UploadHandle = client_open_upload_rewritten(req, move rewritten, content_length)?
+    let handle: UploadHandle = client_open_upload_rewritten(req, move rewritten, content_length)?
     if !asked {
-        return move inner
+        return move handle
     }
     let meta: DecompressUploadMeta = DecompressUploadMeta {
         method: req.method,
         url: req.url.clone(),
         max_response_bytes: req.max_response_bytes,
     }
-    upload_wrap_insert<DecompressUploadMeta>(uploads, cap, move inner, move meta, req.method, req.url)?
-}
-
-priv fn decompress_write_body(
-    cap: BodyMintCap,
-    uploads: view std.sync.Mutex<UploadWrapState<DecompressUploadMeta>>,
-    mut handle: UploadHandle,
-    chunk: [u8],
-) needs { Client } fails { ClientError } {
-    let .Some((slot, gen)) = UploadHandle.parts(cap, handle) else {
-        Client.write_body(mut handle, chunk)?
-        return
+    if upload_meta_insert<DecompressUploadMeta>(uploads, upload_handle_key(handle), move meta) is .Some(old) {
+        std.text.zeroize(mut old.url)
     }
-    upload_wrap_write<DecompressUploadMeta>(uploads, slot, gen, chunk)?
+    move handle
 }
 
 priv fn decompress_finish_body(
     cap: BodyMintCap,
     state: view std.sync.Mutex<DecompressState>,
-    uploads: view std.sync.Mutex<UploadWrapState<DecompressUploadMeta>>,
+    uploads: view std.sync.Mutex<std.Map<RedirectBodyKey, DecompressUploadMeta>>,
     config: DecompressConfig,
     move handle: UploadHandle,
 ) -> OpenedResponse needs { Client } fails { ClientError } {
-    if UploadHandle.parts(cap, handle).is_none() {
+    let .Some(meta) = upload_meta_remove<DecompressUploadMeta>(uploads, upload_handle_key(handle)) else {
         return Client.finish_body(move handle)?
     }
-    let .Some((slot, gen)) = UploadHandle.into_parts(cap, move handle) else {
-        fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
-    }
-    let (inner, meta): (UploadHandle, DecompressUploadMeta) =
-        upload_wrap_take_owned<DecompressUploadMeta>(uploads, slot, gen)?
     let DecompressUploadMeta { method, url, max_response_bytes } = move meta
     defer std.text.zeroize(mut url)
-    let opened: OpenedResponse = Client.finish_body(move inner)?
+    let opened: OpenedResponse = Client.finish_body(move handle)?
     decompress_wrap_opened(cap, state, config, method, url, max_response_bytes, move opened)?
 }
 
 priv fn decompress_abort_body(
-    cap: BodyMintCap,
-    uploads: view std.sync.Mutex<UploadWrapState<DecompressUploadMeta>>,
+    uploads: view std.sync.Mutex<std.Map<RedirectBodyKey, DecompressUploadMeta>>,
     move handle: UploadHandle,
 ) needs { Client } fails { ClientError } {
-    if UploadHandle.parts(cap, handle).is_none() {
-        Client.abort_body(move handle)?
-        return
+    if upload_meta_remove<DecompressUploadMeta>(uploads, upload_handle_key(handle)) is .Some(meta) {
+        std.text.zeroize(mut meta.url)
     }
-    let .Some((slot, gen)) = UploadHandle.into_parts(cap, move handle) else {
-        fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
-    }
-    let (inner, meta): (UploadHandle, DecompressUploadMeta) =
-        upload_wrap_take_owned<DecompressUploadMeta>(uploads, slot, gen)?
-    let DecompressUploadMeta { method: _, url, max_response_bytes: _ } = move meta
-    std.text.zeroize(mut url)
-    Client.abort_body(move inner)?
+    Client.abort_body(move handle)?
 }
 
 priv fn decompress_read_body(
@@ -1673,8 +1652,8 @@ pub layer http.Client.Decompress(max_bytes: u64): Client needs { Client } {
     let cap: BodyMintCap = next_client_issuer()
     let state: std.sync.Mutex<DecompressState> = decompress_state_new()
     defer decompress_state_close_all(move state)
-    let uploads: std.sync.Mutex<UploadWrapState<DecompressUploadMeta>> = decompress_uploads_new()
-    defer decompress_uploads_close_all(move uploads)
+    let uploads: std.sync.Mutex<std.Map<RedirectBodyKey, DecompressUploadMeta>> = decompress_uploads_new()
+    defer decompress_uploads_drop(move uploads)
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
         decompress_open(cap, state, DecompressConfig { max_bytes }, req)?
@@ -1689,11 +1668,7 @@ pub layer http.Client.Decompress(max_bytes: u64): Client needs { Client } {
     }
 
     fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
-        decompress_open_upload(cap, uploads, DecompressConfig { max_bytes }, req, content_length)?
-    }
-
-    fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError } {
-        decompress_write_body(cap, uploads, mut handle, chunk)?
+        decompress_open_upload(uploads, DecompressConfig { max_bytes }, req, content_length)?
     }
 
     fn finish_body(move handle: UploadHandle) -> OpenedResponse fails { ClientError } {
@@ -1701,12 +1676,14 @@ pub layer http.Client.Decompress(max_bytes: u64): Client needs { Client } {
     }
 
     fn abort_body(move handle: UploadHandle) fails { ClientError } {
-        decompress_abort_body(cap, uploads, move handle)?
+        decompress_abort_body(uploads, move handle)?
     }
 
     fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
         decompress_execute_all(reqs, DecompressConfig { max_bytes }, max_in_flight)
     }
+
+    ..
 }
 
 /// Automatic `Accept-Encoding` negotiation and bounded response decompression configured by
@@ -1730,8 +1707,8 @@ pub layer http.Client.DecompressWith(config: DecompressConfig): Client needs { C
     let cap: BodyMintCap = next_client_issuer()
     let state: std.sync.Mutex<DecompressState> = decompress_state_new()
     defer decompress_state_close_all(move state)
-    let uploads: std.sync.Mutex<UploadWrapState<DecompressUploadMeta>> = decompress_uploads_new()
-    defer decompress_uploads_close_all(move uploads)
+    let uploads: std.sync.Mutex<std.Map<RedirectBodyKey, DecompressUploadMeta>> = decompress_uploads_new()
+    defer decompress_uploads_drop(move uploads)
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
         decompress_open(cap, state, config, req)?
@@ -1746,11 +1723,7 @@ pub layer http.Client.DecompressWith(config: DecompressConfig): Client needs { C
     }
 
     fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
-        decompress_open_upload(cap, uploads, config, req, content_length)?
-    }
-
-    fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError } {
-        decompress_write_body(cap, uploads, mut handle, chunk)?
+        decompress_open_upload(uploads, config, req, content_length)?
     }
 
     fn finish_body(move handle: UploadHandle) -> OpenedResponse fails { ClientError } {
@@ -1758,10 +1731,12 @@ pub layer http.Client.DecompressWith(config: DecompressConfig): Client needs { C
     }
 
     fn abort_body(move handle: UploadHandle) fails { ClientError } {
-        decompress_abort_body(cap, uploads, move handle)?
+        decompress_abort_body(uploads, move handle)?
     }
 
     fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
         decompress_execute_all(reqs, config, max_in_flight)
     }
+
+    ..
 }

@@ -170,8 +170,11 @@ pub shareable service Client {
     /// Fails with `ClientError.Request` (`RequestError.BodyWrite`) when `!req.body.is_empty()` or
     /// when `req.headers` carries `Content-Length` or `Transfer-Encoding`. `content_length` of
     /// `.Some(n)` sends `Content-Length: n` (including `.Some(0)`) and enforces an exact `n`-byte
-    /// body; `.None` sends `Transfer-Encoding: chunked` on HTTP/1.1 ([[ClientFetch]] buffers the
-    /// upload and sends it with `Content-Length` on `finish_body`).
+    /// body; `.None` sends `Transfer-Encoding: chunked` on HTTP/1.1. [[ClientFetch]] buffers up to
+    /// [[CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES]] (256 MiB) per upload, sends `.None` uploads with
+    /// `Content-Length` (not chunked), follows its by-method `Content-Length: 0` rule for `.Some(0)`
+    /// (omitted outside `POST`/`PUT`/`PATCH`), and applies `ClientBody.Bytes`'s default
+    /// `Content-Type` to non-empty uploads that omit one.
     ///
     /// When `req` carries `Expect: 100-continue` on [[Client.Reactor]] / [[Client.Live]],
     /// `open_upload` waits for `100 Continue`, the continue-wait deadline, or an early final
@@ -188,8 +191,9 @@ pub shareable service Client {
     /// `chunk` would exceed `n` bytes (checked arithmetic). On failure, `handle` remains live for
     /// `errdefer Client.abort_body_quiet(move handle)` while its slot is poisoned so later
     /// `write_body` and `finish_body` calls fail cleanly and the connection is never re-pooled.
-    /// If the server sends a complete early final response mid-upload, remaining bytes are
-    /// discarded without writing and `finish_body` surfaces that response.
+    /// Without `Expect: 100-continue`, an early final response is observed when a send blocks,
+    /// faults, or on `finish_body`; once observed, subsequent `write_body` calls discard bytes
+    /// without writing to the wire and `finish_body` surfaces that response.
     fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError }
     /// Finishes `handle`'s request body, flushes any terminating `0\r\n\r\n` chunk, and returns
     /// the response head plus its linear [[BodyHandle]].
@@ -432,6 +436,7 @@ priv fn buffered_upload_table_new(max_bytes: Option<u64>) -> BufferedUploadTable
 
 priv fn buffered_upload_slot_clear(mut s: BufferedUploadSlot) {
     std.crypto.Wipe.wipe_in_place(mut s.buf)
+    s.buf = []
     let prev_req: Option<ClientRequest> = std.mem.replace<Option<ClientRequest>>(mut s.req, .None)
     if move prev_req is .Some(r) {
         client_request_zeroize(mut r)
@@ -514,28 +519,48 @@ priv fn buffered_upload_write(
     if idx >= t.slots.len() || !t.slots[idx].live || t.slots[idx].gen != gen {
         return .Some(invalid_upload_handle_error(Method.Get, "", "upload handle is invalid or already closed"))
     }
-    let (method, url): (Method, str) = match t.slots[idx].req {
-        .Some(r) => (r.method, r.url.clone()),
-        .None => (Method.Get, ""),
-    }
     if t.slots[idx].poisoned {
-        return .Some(invalid_upload_handle_error(method, url, "upload stream previously failed"))
+        return .Some(buffered_upload_slot_error(t.slots[idx], "upload stream previously failed"))
     }
     let written: u64 = t.slots[idx].buf.len()
     if !client_upload_fits(written, chunk.len(), t.slots[idx].content_length) {
-        t.slots[idx].poisoned = true
-        std.crypto.Wipe.wipe_in_place(mut t.slots[idx].buf)
-        return .Some(invalid_upload_handle_error(method, url, "upload body exceeds declared Content-Length"))
+        buffered_upload_slot_poison(mut t.slots[idx])
+        return .Some(buffered_upload_slot_error(t.slots[idx], "upload body exceeds declared Content-Length"))
     }
     if !client_upload_fits(written, chunk.len(), t.max_bytes) {
-        t.slots[idx].poisoned = true
-        std.crypto.Wipe.wipe_in_place(mut t.slots[idx].buf)
-        return .Some(invalid_upload_handle_error(method, url, "upload exceeds buffered transport limit"))
+        buffered_upload_slot_poison(mut t.slots[idx])
+        return .Some(buffered_upload_slot_error(t.slots[idx], "upload exceeds buffered transport limit"))
     }
     if chunk.len() > 0u64 {
         t.slots[idx].buf.push_bytes(chunk)
     }
     .None
+}
+
+priv fn buffered_upload_slot_poison(mut s: BufferedUploadSlot) {
+    s.poisoned = true
+    std.crypto.Wipe.wipe_in_place(mut s.buf)
+    s.buf = []
+}
+
+priv fn buffered_upload_slot_error(s: BufferedUploadSlot, detail: str) -> ClientError {
+    match s.req {
+        .Some(r) => invalid_upload_handle_error(r.method, r.url, detail),
+        .None => invalid_upload_handle_error(Method.Get, "", detail),
+    }
+}
+
+priv fn buffered_upload_cancel(mut t: BufferedUploadTable, slot: u32, gen: u32) -> ClientError {
+    let idx: u64 = slot.to_u64()
+    if idx >= t.slots.len() || !t.slots[idx].live || t.slots[idx].gen != gen {
+        return ClientError.Request { method: Method.Get, url: "", kind: RequestError.Cancelled }
+    }
+    buffered_upload_slot_poison(mut t.slots[idx])
+    let (method, url): (Method, str) = match t.slots[idx].req {
+        .Some(r) => (r.method, r.url.clone()),
+        .None => (Method.Get, ""),
+    }
+    ClientError.Request { method, url, kind: RequestError.Cancelled }
 }
 
 priv fn buffered_upload_finish(
@@ -583,188 +608,6 @@ priv fn buffered_upload_abort(mut t: BufferedUploadTable, slot: u32, gen: u32) -
     t.free_list.push(slot)
     if t.open_count > 0u64 { t.open_count -= 1u64 }
     .None
-}
-
-priv enum UploadWrapBody<T> {
-    Empty,
-    InFlight,
-    Ready { inner: UploadHandle, meta: T },
-}
-
-priv struct UploadWrapSlot<T> {
-    priv gen: u32,
-    priv body: UploadWrapBody<T>,
-}
-
-priv struct UploadWrapState<T> {
-    priv slots: Vec<UploadWrapSlot<T>>,
-    priv free_list: Vec<u32>,
-}
-
-priv enum UploadWrapTake<T> {
-    Ok { inner: UploadHandle, meta: T },
-    Invalid,
-    Busy,
-}
-
-priv fn upload_wrap_new<T>() -> std.sync.Mutex<UploadWrapState<T>> {
-    std.sync.Mutex.new<UploadWrapState<T>>(UploadWrapState<T> {
-        slots: Vec.new_linear<UploadWrapSlot<T>>(),
-        free_list: [],
-    })
-}
-
-priv fn upload_wrap_close_all<T>(move state: std.sync.Mutex<UploadWrapState<T>>) needs { Client } {
-    let UploadWrapState { slots, free_list: _ } = std.sync.Mutex.into_inner<UploadWrapState<T>>(move state)
-    for slot in move slots {
-        let UploadWrapSlot { gen: _, body } = move slot
-        match move body {
-            .Empty | .InFlight => (),
-            .Ready { inner, meta: _ } => Client.abort_body_quiet(move inner),
-        }
-    }
-}
-
-priv fn upload_wrap_insert<T: std.Storable>(
-    state: view std.sync.Mutex<UploadWrapState<T>>,
-    cap: BodyMintCap,
-    move inner: UploadHandle,
-    move meta: T,
-    method: Method,
-    url: str,
-) -> UploadHandle needs { Client } fails { ClientError } {
-    let (alloc, displaced): (Option<(u32, u32)>, Option<UploadHandle>) =
-        std.sync.Mutex.with<UploadWrapState<T>, (Option<(u32, u32)>, Option<UploadHandle>)>(state, { mut st =>
-            if st.free_list.len() > 0u64 {
-                if (try st.free_list.pop()) is .Ok(slot_u32) {
-                    let idx: u64 = slot_u32.to_u64()
-                    let gen: u32 = st.slots[idx].gen
-                    let prev: UploadWrapBody<T> = std.mem.replace<UploadWrapBody<T>>(
-                        mut st.slots[idx].body,
-                        UploadWrapBody<T>.Ready { inner: move inner, meta: move meta },
-                    )
-                    let old: Option<UploadHandle> = match move prev {
-                        .Empty | .InFlight => .None,
-                        .Ready { inner: old_h, meta: _ } => .Some(move old_h),
-                    }
-                    return (.Some((slot_u32, gen)), move old)
-                }
-            }
-            let idx: u64 = st.slots.len_linear()
-            if idx >= std.u32.MAX.to_u64() {
-                return (.None, .Some(move inner))
-            }
-            st.slots.push_linear(UploadWrapSlot<T> {
-                gen: 1u32,
-                body: UploadWrapBody<T>.Ready { inner: move inner, meta: move meta },
-            })
-            (.Some((idx.to_u32(), 1u32)), .None)
-        })
-    if move displaced is .Some(leftover) {
-        Client.abort_body_quiet(move leftover)
-    }
-    match alloc {
-        .Some((slot, gen)) => UploadHandle.mint(cap, slot, gen),
-        .None => fail invalid_upload_handle_error(method, url, "upload wrapper slot table exhausted"),
-    }
-}
-
-priv fn upload_wrap_checkout<T: std.Storable>(
-    state: view std.sync.Mutex<UploadWrapState<T>>,
-    slot: u32,
-    gen: u32,
-) -> UploadWrapTake<T> {
-    std.sync.Mutex.with<UploadWrapState<T>, UploadWrapTake<T>>(state, { mut st =>
-        let idx: u64 = slot.to_u64()
-        if idx >= st.slots.len_linear() || st.slots[idx].gen != gen {
-            return .Invalid
-        }
-        if st.slots[idx].body is .Empty { return .Invalid }
-        if st.slots[idx].body is .InFlight { return .Busy }
-        let prev: UploadWrapBody<T> = std.mem.replace<UploadWrapBody<T>>(mut st.slots[idx].body, .InFlight)
-        match move prev {
-            .Ready { inner, meta } => .Ok { inner: move inner, meta: move meta },
-            .InFlight => .Busy,
-            .Empty => .Invalid,
-        }
-    })
-}
-
-priv fn upload_wrap_checkin<T: std.Storable>(
-    state: view std.sync.Mutex<UploadWrapState<T>>,
-    slot: u32,
-    gen: u32,
-    move inner: UploadHandle,
-    move meta: T,
-) needs { Client } {
-    let displaced: Option<UploadHandle> =
-        std.sync.Mutex.with<UploadWrapState<T>, Option<UploadHandle>>(state, { mut st =>
-            let idx: u64 = slot.to_u64()
-            if idx >= st.slots.len_linear() || st.slots[idx].gen != gen { return .Some(move inner) }
-            if !(st.slots[idx].body is .InFlight) { return .Some(move inner) }
-            let prev: UploadWrapBody<T> = std.mem.replace<UploadWrapBody<T>>(
-                mut st.slots[idx].body,
-                UploadWrapBody<T>.Ready { inner: move inner, meta: move meta },
-            )
-            match move prev {
-                .Empty | .InFlight => .None,
-                .Ready { inner: old_h, meta: _ } => .Some(move old_h),
-            }
-        })
-    if move displaced is .Some(leftover) {
-        Client.abort_body_quiet(move leftover)
-    }
-}
-
-priv fn upload_wrap_remove<T: std.Storable>(
-    state: view std.sync.Mutex<UploadWrapState<T>>,
-    slot: u32,
-    gen: u32,
-) -> UploadWrapTake<T> {
-    std.sync.Mutex.with<UploadWrapState<T>, UploadWrapTake<T>>(state, { mut st =>
-        let idx: u64 = slot.to_u64()
-        if idx >= st.slots.len_linear() || st.slots[idx].gen != gen {
-            return .Invalid
-        }
-        if st.slots[idx].body is .InFlight { return .Busy }
-        let prev: UploadWrapBody<T> = std.mem.replace<UploadWrapBody<T>>(mut st.slots[idx].body, .Empty)
-        match move prev {
-            .Ready { inner, meta } => {
-                st.slots[idx].gen = client_next_slot_gen(st.slots[idx].gen)
-                st.free_list.push(slot)
-                .Ok { inner: move inner, meta: move meta }
-            },
-            .InFlight => .Busy,
-            .Empty => .Invalid,
-        }
-    })
-}
-
-priv fn upload_wrap_write<T: std.Storable>(
-    state: view std.sync.Mutex<UploadWrapState<T>>,
-    slot: u32,
-    gen: u32,
-    chunk: [u8],
-) needs { Client } fails { ClientError } {
-    let (inner, meta): (UploadHandle, T) = match upload_wrap_checkout<T>(state, slot, gen) {
-        .Ok { inner, meta } => (move inner, move meta),
-        .Invalid => fail invalid_upload_handle_error(Method.Get, "", "upload handle is invalid or already closed"),
-        .Busy => fail invalid_upload_handle_error(Method.Get, "", "upload handle is already being written concurrently"),
-    }
-    defer upload_wrap_checkin<T>(state, slot, gen, move inner, move meta)
-    Client.write_body(mut inner, chunk)?
-}
-
-priv fn upload_wrap_take_owned<T: std.Storable>(
-    state: view std.sync.Mutex<UploadWrapState<T>>,
-    slot: u32,
-    gen: u32,
-) -> (UploadHandle, T) fails { ClientError } {
-    match upload_wrap_remove<T>(state, slot, gen) {
-        .Ok { inner, meta } => (move inner, move meta),
-        .Invalid => fail invalid_upload_handle_error(Method.Get, "", "upload handle is invalid or already closed"),
-        .Busy => fail invalid_upload_handle_error(Method.Get, "", "upload handle is currently being written"),
-    }
 }
 
 /// Consumes `h` by calling `Client.close_body`.

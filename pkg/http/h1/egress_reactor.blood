@@ -3124,6 +3124,7 @@ priv fn reactor_open_upload(
             .Ok(handle) => Result.Ok(move handle),
             .Err((err, retryable_stale)) => {
                 if retryable_stale && !reactor_is_cancelled(tok) && !reactor_is_closed(hub) {
+                    client_error_zeroize(move err)
                     match reactor_open_upload_once(hub, cfg, req, upload, connect_dl, total_dl, tok, true, epoch0) {
                         .Ok(handle) => Result.Ok(move handle),
                         .Err((err2, _)) => Result.Err(err2),
