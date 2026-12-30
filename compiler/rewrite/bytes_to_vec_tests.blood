@@ -3,7 +3,7 @@ namespace blood.rewrite
 
 priv fn bytes_to_vec_test_names(extra: Vec<str> = [], omit: str = "") -> blood.Names {
     let syms: Vec<str> = [
-        "std.Vec", "std.Vec.filled", "std.Option", "std.ffi.StringPool",
+        "std.Vec", "std.Vec.filled", "std.Vec.from_fn", "std.Option", "std.ffi.StringPool",
         "cli.Command", "cli.Value",
         "app.take_view", "app.take_move", "app.get_b",
         "app.Wrap", "app.Sink", "app.Dup", "app.State", "app.Color",
@@ -351,13 +351,16 @@ test "BytesToVec rewrites qualified calls, nested edits, identities, leading-dot
     let fv_ok = """
         namespace app
         pub fn mk() -> std.bytes.Bytes { std.bytes.Bytes.from_vec([1u8, 2u8]) }
-        pub fn use_ok(cond: bool) -> u64 {
+        pub fn use_ok(cond: bool, v: Vec<u8>, move buf: u64) -> u64 {
             let a: std.bytes.Bytes = std.bytes.Bytes.from_vec([65, 66])
             let b: std.bytes.Bytes = if cond { std.bytes.Bytes.from_vec(Vec.new()) } else { std.bytes.Bytes.from_vec([]) }
             let c = std.bytes.Bytes.from_vec(Vec.new<u8>())
             let d = std.bytes.Bytes.from_vec([]).len()
             let e: Vec<u8> = std.bytes.Bytes.from_vec([9u8]).into_vec()
-            let _ = (a, b, c, e)
+            let f = std.bytes.Bytes.from_vec(v.clone())
+            let g = std.bytes.Bytes.from_vec({ let x: Vec<u8> = [1u8]; x })
+            let h = std.bytes.Bytes.from_vec(Vec<u8> { items: move buf })
+            let _ = (a, b, c, e, f, g, h)
             d
         }
         """
@@ -370,6 +373,9 @@ test "BytesToVec rewrites qualified calls, nested edits, identities, leading-dot
     assert fv_out.contains("let c = Vec.new<u8>()")
     assert fv_out.contains("let d = Vec.new<u8>().len()")
     assert fv_out.contains("let e: Vec<u8> = [9u8]")
+    assert fv_out.contains("let f = v.clone()")
+    assert fv_out.contains("let g = { let x: Vec<u8> = [1u8]; x }")
+    assert fv_out.contains("let h = Vec<u8> { items: move buf }")
     for bad in [
         "namespace app\npub fn f() -> [u8] { std.bytes.Bytes.from_vec([255u8, '9']).view_of() }\n",
         "namespace app\npub fn f() { let b = std.bytes.Bytes.from_vec([65, 66, 67, 68]); let _ = b }\n",
@@ -381,8 +387,19 @@ test "BytesToVec rewrites qualified calls, nested edits, identities, leading-dot
         "namespace app\npub fn f() { let b = std.bytes.Bytes.from_vec(.new()); let _ = b }\n",
         "namespace app\npub fn f(c: bool, move v: Vec<u8>) { let b = std.bytes.Bytes.from_vec(if c { [1u8] } else { move v }); let _ = b }\n",
         "namespace app\npub fn f<u8>() -> u64 { std.bytes.Bytes.from_vec([]).len() }\n",
+        "namespace app\npub fn f() -> u64 { let b = std.bytes.Bytes.from_vec(loop { break [1u8, 2u8] }); b.len() }\n",
+        "namespace app\npub fn f(c: bool) -> u64 { let b = std.bytes.Bytes.from_vec(loop { if c { break [1u8, 2u8] }; continue }); b.len() }\n",
+        "namespace app\npub fn f(xs: [bool]) -> u64 { let b = std.bytes.Bytes.from_vec(for x in xs { if x { break [1u8, 2u8] } } else { return 0 }); b.len() }\n",
+        "namespace app\npub fn f() -> u64 { let b = std.bytes.Bytes.from_vec(move race { [1u8, 2u8], [3u8, 4u8] }); b.len() }\n",
+        "namespace app\npub fn f() -> u64 { let b = std.bytes.Bytes.from_vec(move race_ok { [1u8, 2u8] }); b.len() }\n",
+        "namespace app\npub fn f() -> u64 fails { app.State } { let b = std.bytes.Bytes.from_vec(Vec.from_fn(4, { _ => 0 })?); b.len() }\n",
+        "namespace app\npub fn f() -> u64 { let b = std.bytes.Bytes.from_vec([1u8, 2u8].clone()); b.len() }\n",
+        "namespace app\npub fn f() -> u64 { let b = std.bytes.Bytes.from_vec({ let x = [1u8, 2u8]; x }); b.len() }\n",
+        "namespace app\npub fn f(move buf: u64) { let b = std.bytes.Bytes.from_vec(Vec { items: move buf }); let _ = b }\n",
     ] {
-        assert_blocked_at(plan_bytes_to_vec(bad, names, planner)?, bad, "std.bytes.Bytes.from_vec")
+        let fp = plan_bytes_to_vec(bad, names, planner)?
+        assert_blocked_at(fp, bad, "std.bytes.Bytes.from_vec")
+        assert fp.blocked.any({ n => n.message.contains("expected type") })
     }
 }
 

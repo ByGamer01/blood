@@ -12,9 +12,11 @@
 /// namespaces via `BytesToVec` and `BytesToVec.FileFacts`, and **must** re-check the full spliced
 /// workspace against the baseline before writing. In particular, callers must reject new type or
 /// resolve errors (including wrapped `impl` collisions and generic calls losing inference),
-/// call-target flips, and any changed definition (selected, outside `--in`, or derived) whose
-/// baseline or candidate `CheckCore` carries a `cli.Value` or unselected non-equivalent `Bytes`
-/// trait witness.
+/// call-target or call type-argument flips beyond `std.bytes.Bytes` -> `std.Vec<u8>` (including
+/// generic calls inside stripped `from_vec` whose open type parameter depended on the `Vec<u8>`
+/// expected type), and any changed definition (selected, outside `--in`, or derived) whose baseline
+/// or candidate `CheckCore` carries a `cli.Value` or unselected non-equivalent `Bytes` trait
+/// witness.
 /// Every site this planner itself cannot rewrite or prove unambiguous fails closed into
 /// `BytesToVec.FilePlan.blocked` with an exact byte offset (`at: .Some(offset)`).
 namespace blood.rewrite
@@ -384,7 +386,8 @@ priv fn PlanState.block(mut st: PlanState, at: u64, symbol: str, message: str) {
 /// type-check the full spliced workspace and reject `CheckCore`-resolved `cli.Value` or unselected
 /// `Bytes` trait witnesses (such as `cli.Value.read<Bytes>`, `Bytes.read`, `Option<Bytes>`,
 /// inferred or generic `T: cli.Value` calls, and derived `impl`s), wrapped `impl` collisions, and
-/// call-target flips before writing.
+/// call-target or call type-argument flips beyond `std.bytes.Bytes` -> `std.Vec<u8>` (such as
+/// `from_vec(id([1u8, 2u8]))` synthesizing `[u8; 2]`) before writing.
 ///
 /// Returns an empty `FilePlan` when `unit.scope` is `.ObserveOnly`. When any blocker is recorded,
 /// `edits` is emptied so callers never splice partial output.
