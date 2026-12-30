@@ -185,19 +185,6 @@ priv fn cft_count_raise(g: blood.cfg.Cfg, want: blood.cfg.Trace) -> u64 {
     n
 }
 
-priv fn cft_follow_raise(g: blood.cfg.Cfg, start: blood.cfg.BlockId) -> Option<blood.cfg.Trace> {
-    let cur = start
-    for _ in 0..g.blocks.rows.len() {
-        let idx = blood.Ordinal.index(cur)
-        if idx >= g.blocks.rows.len() { return .None }
-        match g.blocks.rows[idx].term {
-            .Goto { to } => cur = to
-            .Raise { trace, .. } => return .Some(trace)
-            _ => return .None
-        }
-    }
-    .None
-}
 
 test "typed catch arms bind or discard whole error types, track coverage, and keep pass-on traces" {
     let hdr = """
@@ -262,41 +249,41 @@ test "typed catch arms bind or discard whole error types, track coverage, and ke
     )?
     assert cft_count_raise(new_c.cfg, .New) == 1 && cft_count_raise(new_c.cfg, .PassOn) == 0
 
-    // Mixed payload and whole-error alternatives keep distinct trace provenance.
+    // Same-error mixed payload and whole-error bindings are rejected before checking the arm body
+    // (preserving trace provenance without duplicating nested arm bodies).
     let mix_hdr = "${hdr}enum Rec { End, Wrap(Rec) }\nenum BoxS { Wrap(S) }\nfn fr() -> u64 fails { Rec } { fail Rec.End }\nfn fbs(b: bool) -> u64 fails { BoxS, S } { if b { fail BoxS.Wrap(S { code: 1 }) } else { fail S { code: 2 } } }\n"
-    let wrap_c = ct_check_program_at(
-        "${mix_hdr}fn h() -> u64 fails { Rec } { try { fr()? } catch { Rec.Wrap(e) | e: Rec => fail e } }\n",
-        "t.h", "src/main.blood",
-    )?
-    assert cft_count_raise(wrap_c.cfg, .PassOn) == 1 && cft_count_raise(wrap_c.cfg, .New) == 1
-    let wrap_routed = for blk in wrap_c.cfg.blocks.rows {
-        if blk.term is blood.cfg.Term.Switch { arms, default, .. } {
-            let wrap_new = for a in arms {
-                if a.tag == 1 { break cft_follow_raise(wrap_c.cfg, a.to) is .Some(.New) }
-            } else { false }
-            let end_pass = match default {
-                .Some(d) => cft_follow_raise(wrap_c.cfg, d) is .Some(.PassOn)
-                .None => for a in arms {
-                    if a.tag == 0 { break cft_follow_raise(wrap_c.cfg, a.to) is .Some(.PassOn) }
-                } else { false }
-            }
-            if wrap_new && end_pass { break true }
-        }
-    } else { false }
-    assert wrap_routed
-    for mix_body in [
-        "fn h(keep: bool) -> u64 fails { Rec } { try { fr()? } catch { e: Rec | Rec.Wrap(e) if keep => fail e, _: Rec => 0 } }",
-        "fn h() -> u64 fails { S } { try { fbs(true)? } catch { BoxS.Wrap(e) | e: S => fail e } }",
-    ] {
-        let mc = ct_check_program_at("$mix_hdr$mix_body\n", "t.h", "src/main.blood")?
-        assert cft_count_raise(mc.cfg, .PassOn) == 1 && cft_count_raise(mc.cfg, .New) == 1
+    let nested = "0"
+    for depth in 0..20 {
+        nested = "try { fr()? } catch { Rec.Wrap(e$depth) | e$depth: Rec => $nested }"
     }
-    // Unguarded `e: Rec | Rec.Wrap(e)` keeps one coverage arm and prunes the shadowed branch.
-    let rev_c = ct_check_program_at(
-        "${mix_hdr}fn h() -> u64 fails { Rec } { try { fr()? } catch { e: Rec | Rec.Wrap(e) => fail e } }\n",
+    let mix_bad: Vec<str> = [
+        "fn h() -> u64 fails { Rec } { try { fr()? } catch { Rec.Wrap(e) | e: Rec => fail e } }",
+        "fn h() -> u64 fails { Rec } { try { fr()? } catch { e: Rec | Rec.Wrap(e) => fail e } }",
+        "fn h(keep: bool) -> u64 fails { Rec } { try { fr()? } catch { e: Rec | Rec.Wrap(e) if keep => fail e, _: Rec => 0 } }",
+        "fn h() -> u64 { $nested }",
+    ]
+    for bad in mix_bad {
+        let msg = try { let _ = ct_check_program_at("$mix_hdr$bad\n", "t.h", "src/main.blood")?; "" } catch {
+            blood.Rejected { diags } => if diags[0].code is .UnsupportedPattern { fs_last_word(diags[0]) } else { "" }
+            _ => ?
+        }
+        assert msg.contains("cannot mix a whole-error binding")
+    }
+    // Same-provenance and binding-free same-error alternatives stay allowed, as does cross-type Or.
+    let same_c = ct_check_program_at(
+        "${mix_hdr}fn h() -> u64 fails { Rec } { try { fr()? } catch { e: Rec | e: Rec => fail e } }\n",
         "t.h", "src/main.blood",
     )?
-    assert cft_count_raise(rev_c.cfg, .PassOn) == 1 && cft_count_raise(rev_c.cfg, .New) == 0
+    assert cft_count_raise(same_c.cfg, .PassOn) == 1 && cft_count_raise(same_c.cfg, .New) == 0
+    let _ = ct_check_program_at(
+        "${mix_hdr}fn h() -> u64 { try { fr()? } catch { Rec.End | _: Rec => 0 } }\n",
+        "t.h", "src/main.blood",
+    )?
+    let cross_c = ct_check_program_at(
+        "${mix_hdr}fn h() -> u64 fails { S } { try { fbs(true)? } catch { BoxS.Wrap(e) | e: S => fail e } }\n",
+        "t.h", "src/main.blood",
+    )?
+    assert cft_count_raise(cross_c.cfg, .PassOn) == 1 && cft_count_raise(cross_c.cfg, .New) == 1
 
     // Reachability, exhaustiveness, Or-type mismatch, and open-row rejection.
     let bad_codes: [(str, str)] = [

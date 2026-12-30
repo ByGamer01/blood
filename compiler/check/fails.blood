@@ -326,16 +326,21 @@ priv fn catch_alts_walk(env: Env, p: std.meta.Pat, at: blood.Site, trail: PatTra
     }
 }
 
-priv fn catch_slot(slots: Vec<PatSlot>, name: str, at: blood.Site) -> blood.TyId fails { blood.Rejected } {
-    for b in slots { if b.name == name { break b.place.t } } else { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: name.clone() }]) }
+priv fn catch_slot(slots: Vec<PatSlot>, name: str, at: blood.Site) -> (blood.TyId, bool) fails { blood.Rejected } {
+    for b in slots { if b.name == name { break (b.place.t, b.place.path.len() == 0) } } else { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: name.clone() }]) }
 }
 
-/// Every branch of a `catch` alternative pattern must bind the exact same names with identical types.
-priv fn catch_check_slots(env: Env, s: State, expected: Vec<PatSlot>, got: Vec<PatSlot>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+/// Every branch of a `catch` alternative pattern must bind the exact same names with identical
+/// types. Within one error group (`same_group`), all rows share one body and one `s.caught` trace
+/// decision, so mixing a whole-error (`e: T`) binding with a payload binding is rejected.
+priv fn catch_check_slots(env: Env, s: State, expected: Vec<PatSlot>, got: Vec<PatSlot>, same_group: bool, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
     if expected.len() != got.len() { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "every alternative in a `catch` arm must bind the same names" }]) }
     for b in got {
-        let first_ty = catch_slot(expected, b.name, at)?
+        let (first_ty, first_whole) = catch_slot(expected, b.name, at)?
         expect_same(env, s.b.g.types, first_ty, b.place.t, Rel.Exact, at)?
+        if same_group && first_whole != (b.place.path.len() == 0) {
+            fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a `catch` arm cannot mix a whole-error binding (`e: T`) with a payload binding for the same error type: write separate arms" }])
+        }
     }
 }
 
@@ -375,8 +380,8 @@ priv fn catch_branch_plan(
         for ri in 0..part_rows.len() {
             let n = rows.len() + ri
             if n != 0 {
-                if rows.len() != 0 { catch_check_slots(env, s, rows[0].slots, part_rows[ri].slots, at)? }
-                else { catch_check_slots(env, s, part_rows[0].slots, part_rows[ri].slots, at)? }
+                if rows.len() != 0 { catch_check_slots(env, s, rows[0].slots, part_rows[ri].slots, true, at)? }
+                else { catch_check_slots(env, s, part_rows[0].slots, part_rows[ri].slots, true, at)? }
             }
             if n >= 1024 { fail gap(at, blood.Feature.Budget) }
         }
@@ -445,7 +450,7 @@ priv fn catch_arm(
         let g = groups[br.index]
         let plan = catch_branch_plan(env, mut s, br.pats, g.error, g.t, catch_all, a)?
         if !wildcard && !union_bind && plans.len() != 0 {
-            for row in plan.rows { catch_check_slots(env, s, plans[0].rows[0].slots, row.slots, a)? }
+            for row in plan.rows { catch_check_slots(env, s, plans[0].rows[0].slots, row.slots, false, a)? }
         }
         plans.push(plan)
     }
@@ -525,26 +530,8 @@ priv fn catch_arm(
             let entry = s.pat_guards[g.id.to_u64()].entry
             for ri in 0..rows.len() { rows[ri].guard = Option.Some(RowGuard { id: g.id, views: pat_leaf(plans[bi].rows[ri], g.views, entry, a)? }) }
         }
-        let norm = std.mem.replace(mut plans[bi].normalized, Pat.Wild)
-        let same_arm_group = for prev in 0..bi {
-            if branches[prev].index == i { break true }
-        } else { false }
-        if same_arm_group {
-            let last = groups[i].checked.len() - 1
-            let prev_pat = std.mem.replace(mut groups[i].checked[last].pattern, Pat.Wild)
-            let merged: Vec<Pat> = match move prev_pat {
-                Pat.Or { alts } => alts
-                other => [other]
-            }
-            match move norm {
-                Pat.Or { alts } => merged.append_move(move alts)
-                other => merged.push(move other)
-            }
-            groups[i].checked[last].pattern = Pat.Or { alts: merged }
-        } else {
-            groups[i].checked.push(Arm { pattern: norm, guarded: arm.has_guard })
-            groups[i].sites.push(a)
-        }
+        groups[i].checked.push(Arm { pattern: std.mem.replace(mut plans[bi].normalized, Pat.Wild), guarded: arm.has_guard })
+        groups[i].sites.push(a)
         groups[i].rows.append_move(move rows)
     }
 }
@@ -555,10 +542,6 @@ priv fn catch_unknown_error(env: Env, error: blood.SlotPath, reaching: Vec<blood
     let known = ["`$name`" for p in reaching if call_slot_display(env, p) is .Some(name)]
     let list = if known.len() != 0 && known.len() == reaching.len() { " (known failure types: ${std.text.join(known, ", ")})" } else { "" }
     reject(at, blood.Code.UnreachableCatchArm, [blood.DiagArg.Def { slot: error.clone() }, blood.DiagArg.Word { text: "$wanted is not known to reach this `catch`$list" }])
-}
-
-priv fn catch_pat_binds_whole(d: blood.Def, p: std.meta.Pat) -> bool {
-    p.id < d.pats.len() && d.pats[p.id] is std.meta.PatNode.Typed { name: .Some(_), .. }
 }
 
 @derive(Copy)
@@ -586,17 +569,10 @@ pub fn catch_branches(env: Env, arms: Vec<std.meta.MatchArm>, k: u64, groups: Ve
         let branches: Vec<CatchBranch> = Vec.with_capacity(alts.len())
         for alt in alts {
             let idx: u64 = for i in 0..groups.len() { if same_effect(env, alt.error, groups[i].error, a)? { break i } } else { fail catch_unknown_error(env, alt.error, [g.error.clone() for g in groups], a) }
-            // Keep whole-error (`e: T`) and payload alternatives in separate ordered runs so
-            // `catch_arm` specializes `s.caught` (`Trace.PassOn` vs `Trace.New`) per alternative.
-            let whole = catch_pat_binds_whole(env.d, alt.pat)
-            let last_for_idx: Option<u64> = .None
-            for bi in 0..branches.len() {
-                if branches[bi].index == idx { last_for_idx = .Some(bi) }
-            }
-            if last_for_idx is .Some(bi) && catch_pat_binds_whole(env.d, branches[bi].pats[0]) == whole {
-                branches[bi].pats.push(alt.pat)
-            } else {
-                branches.push(CatchBranch { index: idx, pats: [alt.pat] })
+            let found: Option<u64> = for bi in 0..branches.len() { if branches[bi].index == idx { break Option<u64>.Some(bi) } } else { Option<u64>.None }
+            match found {
+                .Some(bi) => branches[bi].pats.push(alt.pat)
+                .None => branches.push(CatchBranch { index: idx, pats: [alt.pat] })
             }
         }
         branches
