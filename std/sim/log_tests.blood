@@ -1,11 +1,11 @@
-/// Tests for `std.Log.Test`, `std.Log.TestControl`, and owned `std.log` record types.
-namespace std.r#test
+/// Tests for `std.Log.Sim`, `std.sim.Log`, and owned `std.log` record types.
+namespace std.sim
 
 @derive(Copy)
-priv struct LogTestBoom {}
+priv struct LogSimBoom {}
 
-priv fn count_captured() -> u64 needs { std.Log.TestControl } {
-    std.Log.Test.len()
+priv fn count_captured() -> u64 needs { std.sim.Log } {
+    std.sim.Log.len()
 }
 
 test "std.log owned fields and records preserve values and IEEE float equality" {
@@ -24,7 +24,9 @@ test "std.log owned fields and records preserve values and IEEE float equality" 
         std.log.OwnedField.bool("b", true),
     ]
     assert std.log.own_fields(borrowed) == built
-    assert borrowed[0].to_owned() == std.log.OwnedField.str("s", "hi")
+    assert std.log.OwnedField.from_field(borrowed[0]) == std.log.OwnedField.str("s", "hi")
+    let fv: view std.log.Field = borrowed[1]
+    assert std.log.OwnedField.from_field(fv) == std.log.OwnedField.int("i", -3)
     let nan_val = std.log.Value.Float(0.0 / 0.0)
     assert !(nan_val == nan_val)
     let rec = std.log.Record {
@@ -42,20 +44,20 @@ test "std.log owned fields and records preserve values and IEEE float equality" 
     assert rec == rec.clone()
 }
 
-test "Log.Test captures events, nested spans, merged span fields, and failure status" {
-    provide { std.Log.Test } {
-        assert std.Log.Test.len() == 0
+test "Log.Sim captures events, nested spans, merged span fields, and failure status" {
+    provide { std.Log.Sim } {
+        assert std.sim.Log.len() == 0
         std.Log.trace("outside")
         let outer = std.Log.span_at(.Info, "svc", .None, "outer", [.Str("k", "begin"), .Int("n", 1)])
         let outer_ctx = outer.context()
         let failed: bool = try {
             let _: u64 = std.Log.with_span("inner", [.Bool("retry", false)], || -> u64 {
                 std.Log.info("inside", [.Uint("step", 2)])
-                fail LogTestBoom {}
+                fail LogSimBoom {}
             })?
             false
         } catch {
-            LogTestBoom => true
+            LogSimBoom => true
         }
         assert failed
         std.Log.warn("after-inner")
@@ -69,7 +71,7 @@ test "Log.Test captures events, nested spans, merged span fields, and failure st
         assert !octx.is_remote
 
         assert count_captured() == 7
-        let raw = std.Log.Test.records()
+        let raw = std.sim.Log.records()
         assert raw.len() == 7
         assert raw[0].kind == .Event
         assert raw[0].ctx is .None
@@ -81,7 +83,7 @@ test "Log.Test captures events, nested spans, merged span fields, and failure st
         assert raw[6].ts_ns == 0
         assert raw[6].duration_ns == 0
 
-        let spans = std.Log.Test.spans()
+        let spans = std.sim.Log.spans()
         assert spans.len() == 2
         // Close order: inner finishes before outer.
         assert spans[0].msg == "inner"
@@ -104,7 +106,7 @@ test "Log.Test captures events, nested spans, merged span fields, and failure st
             std.log.OwnedField.float("ms", 1.5),
         ]
 
-        let evs = std.Log.Test.events()
+        let evs = std.sim.Log.events()
         assert evs.len() == 3
         assert evs[0].msg == "outside"
         assert evs[0].ctx is .None
@@ -115,8 +117,8 @@ test "Log.Test captures events, nested spans, merged span fields, and failure st
     }
 
     // Each provide starts fresh state and resets the ID counter.
-    provide { std.Log.Test } {
-        assert std.Log.Test.len() == 0
+    provide { std.Log.Sim } {
+        assert std.sim.Log.len() == 0
         let s = std.Log.span("fresh")
         let ctx = s.context()
         s.end()
@@ -124,14 +126,14 @@ test "Log.Test captures events, nested spans, merged span fields, and failure st
     }
 }
 
-test "Log.Test skips colliding parent span ID, filters levels, and keeps open spans across drain and clear" {
-    provide { std.Log.Test } {
+test "Log.Sim skips colliding parent span ID, filters levels, and keeps open spans across drain and clear" {
+    provide { std.Log.Sim } {
         let tid = std.log.TraceId.from_u64s(0, 99).get()?
         let pid = std.log.SpanId.from_u64(1).get()?
         let remote = std.log.SpanContext { trace_id: tid, span_id: pid, flags: 3, is_remote: true }
         let s = std.Log.span_at(.Info, "net", .Some(remote), "req", [.Str("a", "1")])
         let sctx = s.context()
-        std.Log.Test.set_min_level(.Some(.Warn))
+        std.sim.Log.set_min_level(.Some(.Warn))
         assert !std.Log.enabled(.Info, "net")
         assert std.Log.enabled(.Warn, "net")
         // Direct emit/begin_span below min_level are ignored too.
@@ -146,17 +148,17 @@ test "Log.Test skips colliding parent span ID, filters levels, and keeps open sp
         }
         std.Log.warn("kept")
 
-        let drained = std.Log.Test.drain()
+        let drained = std.sim.Log.drain()
         assert drained.len() == 2
         assert drained[0].kind == .SpanBegin
         assert drained[1].msg == "kept"
-        assert std.Log.Test.len() == 0
-        assert std.Log.Test.spans().is_empty()
+        assert std.sim.Log.len() == 0
+        assert std.sim.Log.spans().is_empty()
         // min_level survives drain.
         assert !std.Log.enabled(.Info, "net")
 
         // Disabling all levels still records end_span for the already-open span with begin fields.
-        std.Log.Test.set_min_level(.None)
+        std.sim.Log.set_min_level(.None)
         assert !std.Log.enabled(.Error, "net")
         std.Log.error("muted")
         std.log.Span.end_with(move s, .Ok, [.Str("b", "2")])
@@ -166,7 +168,7 @@ test "Log.Test skips colliding parent span ID, filters levels, and keeps open sp
         assert c.span_id.as_u64() == 2
         assert c.flags == 1
         assert !c.is_remote
-        let spans = std.Log.Test.spans()
+        let spans = std.sim.Log.spans()
         assert spans.len() == 1
         assert spans[0].parent_id == .Some(pid)
         assert spans[0].fields == [std.log.OwnedField.str("a", "1"), std.log.OwnedField.str("b", "2")]
@@ -175,30 +177,30 @@ test "Log.Test skips colliding parent span ID, filters levels, and keeps open sp
         let foreign_sid = std.log.SpanId.from_u64(777).get()?
         let foreign_ctx = std.log.SpanContext { trace_id: tid, span_id: foreign_sid, flags: 1 }
         std.Log.end_span(std.log.SpanOpen.new(foreign_ctx, .None, 0), .Error, [])
-        assert std.Log.Test.spans().len() == 1
+        assert std.sim.Log.spans().len() == 1
 
         // drain() also clears completed spans while returning the raw SpanEnd record.
-        let drained_end = std.Log.Test.drain()
+        let drained_end = std.sim.Log.drain()
         assert drained_end.len() == 1
         assert drained_end[0].kind == .SpanEnd
-        assert std.Log.Test.spans().is_empty()
+        assert std.sim.Log.spans().is_empty()
 
         // clear() drops both raw records and completed spans while keeping min_level.
-        std.Log.Test.set_min_level(.Some(.Error))
+        std.sim.Log.set_min_level(.Some(.Error))
         let err_span = std.Log.span_at(.Error, "net", .None, "boom")
         err_span.end()
-        assert std.Log.Test.len() == 2
-        assert std.Log.Test.spans().len() == 1
-        std.Log.Test.clear()
-        assert std.Log.Test.len() == 0
-        assert std.Log.Test.spans().is_empty()
+        assert std.sim.Log.len() == 2
+        assert std.sim.Log.spans().len() == 1
+        std.sim.Log.clear()
+        assert std.sim.Log.len() == 0
+        assert std.sim.Log.spans().is_empty()
         assert !std.Log.enabled(.Warn, "net")
         assert std.Log.enabled(.Error, "net")
     }
 }
 
-test "Log.Test isolates active spans across forked tasks" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Test } {
+test "Log.Sim isolates active spans across forked tasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Sim } {
         let parent = std.Log.span("parent")
         let pctx = parent.context()
         scope {
@@ -223,7 +225,7 @@ test "Log.Test isolates active spans across forked tasks" {
         parent.end()
 
         let pc = pctx.get()?
-        let evs = std.Log.Test.events()
+        let evs = std.sim.Log.events()
         assert evs.len() == 5
         for ev in evs {
             if ev.msg == "child-a" || ev.msg == "child-b" {
@@ -235,7 +237,7 @@ test "Log.Test isolates active spans across forked tasks" {
                 assert ec.trace_id != pc.trace_id
             }
         }
-        let spans = std.Log.Test.spans()
+        let spans = std.sim.Log.spans()
         assert spans.len() == 3
         for sp in spans {
             if sp.msg == "work-a" || sp.msg == "work-b" {

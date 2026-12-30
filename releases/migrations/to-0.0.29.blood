@@ -247,7 +247,7 @@ Migration {
         .Rename { from: "log.OwnedField", to: "std.log.OwnedField", origin: .Blood }
         .Rename { from: "log.OwnedField.bool", to: "std.log.OwnedField.bool", origin: .Blood }
         .Rename { from: "log.OwnedField.float", to: "std.log.OwnedField.float", origin: .Blood }
-        .Rename { from: "log.OwnedField.from_field", to: "std.log.Field.to_owned", origin: .Blood }
+        .Rename { from: "log.OwnedField.from_field", to: "std.log.OwnedField.from_field", origin: .Blood }
         .Rename { from: "log.OwnedField.int", to: "std.log.OwnedField.int", origin: .Blood }
         .Rename { from: "log.OwnedField.str", to: "std.log.OwnedField.str", origin: .Blood }
         .Rename { from: "log.OwnedField.uint", to: "std.log.OwnedField.uint", origin: .Blood }

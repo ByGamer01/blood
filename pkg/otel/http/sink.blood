@@ -312,7 +312,7 @@ priv fn enqueue_span(
     let max_i64: u64 = std.i64.MAX.to_u64()
     let clamped: u64 = if end_wall > max_i64 { max_i64 } else { end_wall }
     for i in 0u64..end_fields.len() {
-        merged.push(std.log.Field.to_owned(end_fields[i]))
+        merged.push(std.log.OwnedField.from_field(end_fields[i]))
     }
     queue_push(queue, .Span(QueuedSpan {
         record: std.log.Record {

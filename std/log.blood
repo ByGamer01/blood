@@ -67,7 +67,7 @@ pub fn OwnedField.float(key: str, value: f64) -> OwnedField { OwnedField { key: 
 pub fn OwnedField.bool(key: str, value: bool) -> OwnedField { OwnedField { key: key.clone(), value: .Bool(value) } }
 
 /// Copies a borrowed `Field` into an `OwnedField`.
-pub fn Field.to_owned(f: Field) -> OwnedField {
+pub fn OwnedField.from_field(f: Field) -> OwnedField {
     match f {
         .Str(k, s) => OwnedField { key: k.to_owned(), value: .Str(s.to_owned()) },
         .Int(k, x) => OwnedField { key: k.to_owned(), value: .Int(x) },
@@ -80,7 +80,7 @@ pub fn Field.to_owned(f: Field) -> OwnedField {
 /// Copies a slice of borrowed fields into an owned `Vec<OwnedField>`.
 pub fn own_fields(fields: [Field]) -> Vec<OwnedField> {
     let out: Vec<OwnedField> = Vec.with_capacity(fields.len())
-    for i in 0..fields.len() { out.push(fields[i].to_owned()) }
+    for i in 0..fields.len() { out.push(OwnedField.from_field(fields[i])) }
     out
 }
 
