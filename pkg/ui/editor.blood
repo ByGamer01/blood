@@ -183,7 +183,9 @@ priv fn declare_editor<Msg>(mut v: View<Msg>, key: str, label: str, s: SharedDoc
     mark_scene_editor(mut v.decl)
     if !right.enabled { v.describe(ui.DISABLED, "") }
     let link = ui.engine.EditorTarget { field: v.last_id(), document: s.owner, target: right.target }
-    v.fields[v.fields.len() - 1].editor = .Some(link)
+    let last = v.fields.len() - 1
+    v.fields[last].editor = .Some(link)
+    v.fields[last].scroll_y = pane.scroll_y
     if v.request is .Some(_) {
         return take_editor_change(mut v, s.doc.rev(), link, read_only)
     }
