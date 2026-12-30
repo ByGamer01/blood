@@ -507,6 +507,7 @@ test "count_cells memo keeps WAL snapshot isolation, warms hits, and bypasses un
 }
 
 test "wal reader pins slot 0 when fully backfilled and does not block FULL, RESTART, or TRUNCATE" {
+    if !shared_wal_supported() { return }
     provide { std.sys.MemFs } {
         let w = Database.open_writer("/slot0.db", "/")?
         defer Database.close(move w)
@@ -592,6 +593,53 @@ test "wal reader pins slot 0 when fully backfilled and does not block FULL, REST
         assert std.sys.Fs.read("/slot0.db-wal")?.len() == 0
         assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
         let _ = r.exec("COMMIT")?
+
+        // Whole-page trailing padding on main (as from SQLITE_FCNTL_CHUNK_SIZE)
+        // must still open and refresh on slot 0 with extent pinned to nPage,
+        // while a main file shorter than nPage fails Busy.
+        let _ = w.exec("INSERT INTO t VALUES(100, zeroblob(180))")?
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 42
+        let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+        let .Live(pad_src) = w.session.pager.lease.guard else { fail Error.Busy }
+        let want_pages = pad_src.published.pages
+        let orig_len = want_pages.to_u64() * 512
+        {
+            let mfd = std.sys.Fs.open("/slot0.db", .ReadWrite)?
+            defer std.sys.close_quiet(move mfd)
+            let pad = Vec.filled(4 * 512, 0u8)
+            guard_write_exact(mfd, orig_len, pad.view_of())?
+        }
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 42
+        assert !(r.session.pager.phase is .Poisoned)
+        let .Live(r_pad_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert r_pad_pin.slot is .Zero
+        assert r.session.pager.snap.head.extent == .Stored(want_pages)
+        {
+            let r_pad = Database.open("/slot0.db")?
+            defer Database.close(move r_pad)
+            let .Live(rp_pin) = r_pad.session.pager.lease.guard else { fail Error.Busy }
+            assert rp_pin.slot is .Zero
+            assert r_pad.session.pager.snap.head.extent == .Stored(want_pages)
+            assert connection_int(mut r_pad, "SELECT count(*) FROM t")? == 42
+        }
+        // Zero header page_count also keeps extent pinned to published nPage, not padded EOF.
+        {
+            let mfd = std.sys.Fs.open("/slot0.db", .ReadWrite)?
+            defer std.sys.close_quiet(move mfd)
+            guard_write_exact(mfd, 28, [0u8, 0u8, 0u8, 0u8])?
+        }
+        {
+            let r_zero_hdr = Database.open("/slot0.db")?
+            defer Database.close(move r_zero_hdr)
+            assert r_zero_hdr.session.pager.snap.head.extent == .Stored(want_pages)
+            assert connection_int(mut r_zero_hdr, "SELECT count(*) FROM t")? == 42
+        }
+        ww_resize_main(w.session.pager, orig_len - 512)?
+        match move (try Database.open("/slot0.db")) {
+            .Err(.Busy) => (),
+            .Err(e) => fail e,
+            .Ok(bad) => { Database.close(move bad); fail Error.Corrupt },
+        }
     }
 }
 

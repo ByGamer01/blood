@@ -175,7 +175,7 @@ priv fn pin_mode_for(access: Access) -> WalPinMode {
 
 priv fn pin_live(
     fd: std.os.Fd, rights: IndexRights, name: Option<str>,
-    mode: WalPinMode = .AllowBypass,
+    mode: WalPinMode = .RequireWal,
 ) -> LivePin needs { std.sys.Fs } fails { Error } {
     let before = std.bytes.Bytes.new()
     let after = std.bytes.Bytes.new()
@@ -196,7 +196,7 @@ priv fn pin_live(
 priv fn guard_pin_live_keep(
     fd: std.os.Fd, rights: IndexRights, keep: Option<u32>, maps: [ShmMap],
     mut before: std.bytes.Bytes, mut after: std.bytes.Bytes, name: Option<str>,
-    mode: WalPinMode = .AllowBypass,
+    mode: WalPinMode = .RequireWal,
 ) -> SlotPin needs { std.sys.Fs } fails { Error } {
     let writable: bool = rights is .ReadWrite
     // A commit can separate the two header copies at any read. Retry only the

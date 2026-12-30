@@ -1126,12 +1126,17 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.lease.guard is .Watch { settle_guard(mut p, h, wal_bytes)? }
     if p.lease.guard is .Live(live) {
         let pubhead = live.published
-        let main_only = pubhead.end == 0 || wal_bypassed
         if !(journal_mode(h) is .Wal) || (pubhead.size != 0 && pubhead.size != g.size) ||
-            (main_only && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) ||
-            (wal_bypassed && (pubhead.pages == 0 || (h.page_count != 0 && h.page_count != pubhead.pages.to_u64()))) {
+            (pubhead.end == 0 && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) ||
+            (wal_bypassed && (pubhead.pages == 0 || pubhead.pages == GUARD_MARK_UNUSED ||
+                bytes / g.size < pubhead.pages.to_u64() ||
+                (h.page_count != 0 && h.page_count != pubhead.pages.to_u64()))) {
             fail Error.Busy
         }
+        // Main may carry whole-page trailing padding (e.g. SQLITE_FCNTL_CHUNK_SIZE);
+        // pin the logical extent to the published count so a zero header count
+        // cannot expose padding pages.
+        if wal_bypassed { p.snap.head.extent = .Stored(pubhead.pages) }
     }
     if header_only { install_log(mut p, WAL_HEADER_LEN, .None)? }
     if wal_bytes >= WAL_HEADER_LEN {

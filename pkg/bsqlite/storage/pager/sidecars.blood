@@ -446,7 +446,7 @@ priv fn refresh_pager_in(mut p: Pager, maps: [ShmMap]) -> bool needs { std.sys.F
     let old_token = p.wal_token
     // Pin a live read mark at the current header. A missing/torn header makes
     // this retry and then fail closed Busy; it is never mistaken for unchanged.
-    repin_live_in(mut p, guard_deadline(p), maps)?
+    repin_live_in(mut p, guard_deadline(p), maps, pin_mode_for(access))?
     let (new_token, new_zero) = match p.lease.guard {
         .Live(pin) => (pin.published, pin.slot is .Zero),
         _ => fail Error.Busy,

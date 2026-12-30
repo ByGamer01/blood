@@ -305,6 +305,8 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
     let frames = log.committed.frames
     if frames == 0 {
         if mode is .Truncate {
+            // Slot 0 stays unlocked: readers skip -wal, and a SharedWriter at
+            // end == 0 maps a racing truncated header_only read to empty_log().
             acquire_wal_reader_span(mut p, mut span_held, deadline)?
             verify_writer_names(p)?
             let _ = reset_index_truncate(mut p)?
@@ -366,7 +368,7 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
         }
         mxSafe = safe
     } else {
-        // Holding read locks 1..4 exclusively excludes every reader; reclaim
+        // Holding read locks 1..4 exclusively excludes every WAL reader (slot-0 readers read main only); reclaim
         // idle marks exactly as SQLite's walCheckpoint mark loop does.
         for i in 1..GUARD_SHM_READERS {
             let y = read_shm_u32(mut p, GUARD_SHM_MARKS + i * 4)?
