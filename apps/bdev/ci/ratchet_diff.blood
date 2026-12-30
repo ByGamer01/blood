@@ -17,7 +17,9 @@
 ///     buckets whose count grew or shrank, and `changed_files == 0` fast-paths `0 -> 0`); `lint`
 ///     runs `blood lint --json` in a temporary detached worktree (reused across HEAD and BASE in
 ///     commit mode) or compares pre-computed `--head-json` / `--base-json` reports, never mutating
-///     the live working tree; `symbol` reuses `kaizen_count_symbols_in_text` (both production and
+///     the live working tree, and pools non-empty `def_name` findings per nearest enclosing
+///     `package.blood` via `ratchet_diff_findings` so intra-package sibling/subdir moves keep credit
+///     without crossing packages; `symbol` reuses `kaizen_count_symbols_in_text` (both production and
 ///     `*_tests.blood` files) and pools occurrences across touched files within the selected scope
 ///     via `ratchet_diff_findings` so intra-scope moves, renames, and drains never false-fail;
 ///     `pub-bytes` scans each touched production file's public signatures with `sig_scan_text` and
@@ -319,7 +321,6 @@ priv fn LintMetricSpec.match_bucket(
     mut base_mags: Vec<u64>,
     mut head_mags: Vec<(u64, u64)>,
     mut unmatched: Vec<bool>,
-    mut unused_base: Vec<u64>,
 ) -> u64 {
     base_mags.sort_by() { a, b => std.Ord.cmp(a, b) }
     head_mags.sort_by() { a, b =>
@@ -364,9 +365,6 @@ priv fn LintMetricSpec.match_bucket(
             added += 1u64
         }
         hi += 1u64
-    }
-    for i in 0u64..bn {
-        if !base_used[i] { unused_base.push(base_mags[i]) }
     }
     added
 }
@@ -447,18 +445,6 @@ priv fn HeadItem.bucket_key(rule: str, bucket_file: str, definition: str) -> str
     "${rule.len()}:${rule}|${bucket_file.len()}:${bucket_file}|${definition}"
 }
 
-priv fn HeadItem.def_key(rule: str, definition: str) -> str {
-    "${rule.len()}:${rule}|${definition}"
-}
-
-/// Whether leftover findings may be credited across touched files by `(rule, definition)` after
-/// same-bucket (including Git rename and ancestor-split) matching completes.
-@derive(std.Eq, Copy)
-priv enum MoveCredit {
-    SameBucketOnly,
-    AcrossTouchedFiles,
-}
-
 priv fn HeadItem.msg_key(bucket_key: str, message: str) -> str {
     "${bucket_key.len()}:${bucket_key}|${message}"
 }
@@ -499,22 +485,6 @@ pub fn ratchet_diff_findings(
     renames: [PathRewrite],
     splits: [PathRewrite],
 ) -> RatchetDiffReport {
-    ratchet_diff_findings_with(base, head, renames, splits, .SameBucketOnly)
-}
-
-/// Shared implementation of [[ratchet_diff_findings]]. When `move_credit` is
-/// `.AcrossTouchedFiles`, leftover HEAD findings with a non-empty `definition` are matched once
-/// against leftover BASE findings sharing `(rule, definition)` from other touched buckets whose
-/// count strictly shrank (`bc > hc`), preserving monotonic magnitude matching for count-bearing
-/// lint rules. Only callers whose `definition` names are namespace-qualified (such as `blood lint`
-/// `def_name`) should enable `.AcrossTouchedFiles`.
-priv fn ratchet_diff_findings_with(
-    base: [RatchetFinding],
-    head: [RatchetFinding],
-    renames: [PathRewrite],
-    splits: [PathRewrite],
-    move_credit: MoveCredit,
-) -> RatchetDiffReport {
     let rename_map: std.BTreeMap<str, str> = std.BTreeMap.new()
     for r in renames {
         rename_map.insert(HeadItem.norm_path(r.from), HeadItem.norm_path(r.to))
@@ -529,15 +499,10 @@ priv fn ratchet_diff_findings_with(
     let base_mags: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
     let metric_keys: std.BTreeSet<str> = std.BTreeSet.new()
     let metric_invalid: std.BTreeSet<str> = std.BTreeSet.new()
-    let base_def_keys: std.BTreeMap<str, str> = std.BTreeMap.new()
-    let cross_move: bool = move_credit == .AcrossTouchedFiles
     for bf in base {
         let raw: str = HeadItem.norm_path(bf.file)
         let bucket: str = rename_map.get_cloned(raw) ?? raw
         let k: str = HeadItem.bucket_key(bf.rule, bucket, bf.definition)
-        if cross_move && bf.definition.len() > 0u64 && !base_def_keys.contains(k) {
-            base_def_keys.insert(k.clone(), HeadItem.def_key(bf.rule, bf.definition))
-        }
         HeadItem.inc_count(mut base_counts, k)
         match LintMetricSpec.parse(bf.rule, bf.message) {
             .Ok(.Some(m)) => {
@@ -606,16 +571,11 @@ priv fn ratchet_diff_findings_with(
             head_mags.insert(item.key.clone(), move list)
         }
     }
-    let leftover_metric_base: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
     for k in unique_head {
         if metric_keys.contains(k) && !metric_invalid.contains(k) {
             let bm: Vec<u64> = base_mags.remove(k) ?? []
             let hm: Vec<(u64, u64)> = head_mags.remove(k) ?? []
-            let unused: Vec<u64> = []
-            added += LintMetricSpec.match_bucket(mut bm, mut hm, mut metric_unmatched, mut unused)
-            if cross_move && unused.len() > 0u64 {
-                leftover_metric_base.insert(k.clone(), move unused)
-            }
+            added += LintMetricSpec.match_bucket(mut bm, mut hm, mut metric_unmatched)
             continue
         }
         let hc: u64 = head_counts.get_cloned(k) ?? 0u64
@@ -630,38 +590,11 @@ priv fn ratchet_diff_findings_with(
     let unique_base: Vec<str> = base_keys.clone()
     ci_sort_dedup(mut unique_base)
     let resolved: u64 = 0u64
-    let move_base_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let move_base_mags: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
-    let move_metric_invalid: std.BTreeSet<str> = std.BTreeSet.new()
     for k in unique_base {
         let bc: u64 = base_counts.get_cloned(k) ?? 0u64
         let hc: u64 = head_counts.get_cloned(k) ?? 0u64
-        if bc <= hc { continue }
-        let rem: u64 = bc - hc
-        resolved += rem
-        if !cross_move { continue }
-        let .Some(dk) = base_def_keys.get_cloned(k) else { continue }
-        if metric_invalid.contains(k) {
-            let _ = move_metric_invalid.insert(dk)
-        } else if metric_keys.contains(k) {
-            let unused: Vec<u64> = if hc == 0u64 {
-                let all: Vec<u64> = base_mags.remove(k) ?? []
-                all.sort_by() { a, b => std.Ord.cmp(a, b) }
-                all
-            } else {
-                leftover_metric_base.remove(k) ?? []
-            }
-            // Export at most `bc - hc` (smallest unused magnitudes) so an in-place metric growth
-            // cannot donate its replaced baseline to a duplicate elsewhere, and `resolved` stays >= 0.
-            let take: u64 = std.num.min<u64>(rem, unused.len())
-            if take > 0u64 {
-                let pool: Vec<u64> = move_base_mags.remove(dk) ?? []
-                for i in 0u64..take { pool.push(unused[i]) }
-                move_base_mags.insert(dk, move pool)
-            }
-        } else {
-            let prev: u64 = move_base_counts.get_cloned(dk) ?? 0u64
-            move_base_counts.insert(dk, prev + rem)
+        if bc > hc {
+            resolved += bc - hc
         }
     }
 
@@ -678,17 +611,12 @@ priv fn ratchet_diff_findings_with(
     }
 
     let seen_occ: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let occs: Vec<u64> = [0u64 for _ in 0u64..head_items.len()]
-    let emit_flags: Vec<bool> = [false for _ in 0u64..head_items.len()]
+    let regressions: Vec<RatchetRegression> = Vec.with_capacity(added)
     for idx in 0u64..head_items.len() {
         let item: HeadItem = head_items[idx]
         let occ: u64 = (seen_occ.get_cloned(item.key) ?? 0u64) + 1u64
         seen_occ.insert(item.key.clone(), occ)
-        occs[idx] = occ
-        if cross_move && item.definition.len() > 0u64 && metric_invalid.contains(item.key) {
-            let _ = move_metric_invalid.insert(HeadItem.def_key(item.rule, item.definition))
-        }
-        emit_flags[idx] = if metric_keys.contains(item.key) && !metric_invalid.contains(item.key) {
+        let emit: bool = if metric_keys.contains(item.key) && !metric_invalid.contains(item.key) {
             metric_unmatched[idx]
         } else {
             let rem: u64 = excess.get_cloned(item.key) ?? 0u64
@@ -706,61 +634,16 @@ priv fn ratchet_diff_findings_with(
                 }
             }
         }
-    }
-
-    if cross_move && added > 0u64 && resolved > 0u64 {
-        let move_head_mags: std.BTreeMap<str, Vec<(u64, u64)>> = std.BTreeMap.new()
-        let move_head_keys: Vec<str> = []
-        for idx in 0u64..head_items.len() {
-            if !emit_flags[idx] { continue }
-            let item: HeadItem = head_items[idx]
-            if item.definition.len() == 0u64 { continue }
-            let dk: str = HeadItem.def_key(item.rule, item.definition)
-            if metric_invalid.contains(item.key) || move_metric_invalid.contains(dk) { continue }
-            if metric_keys.contains(item.key) {
-                if item.mag is .Some(m) {
-                    let list: Vec<(u64, u64)> = move_head_mags.remove(dk) ?? []
-                    if list.len() == 0u64 { move_head_keys.push(dk.clone()) }
-                    list.push((m, idx))
-                    move_head_mags.insert(dk, move list)
-                }
-            } else {
-                let avail: u64 = move_base_counts.get_cloned(dk) ?? 0u64
-                if avail > 0u64 {
-                    move_base_counts.insert(dk, avail - 1u64)
-                    emit_flags[idx] = false
-                    added -= 1u64
-                    resolved -= 1u64
-                }
-            }
+        if emit {
+            regressions.push(RatchetRegression {
+                rule: item.rule.clone(),
+                file: item.raw_file.clone(),
+                definition: item.definition.clone(),
+                occurrence: occ,
+                line: item.line,
+                message: item.message.clone(),
+            })
         }
-        ci_sort_dedup(mut move_head_keys)
-        for dk in move_head_keys {
-            let .Some(bm) = move_base_mags.remove(dk) else { continue }
-            if bm.len() == 0u64 { continue }
-            let hm: Vec<(u64, u64)> = move_head_mags.remove(dk) ?? []
-            let hm_len: u64 = hm.len()
-            for pair in hm { emit_flags[pair.1] = false }
-            let ignored: Vec<u64> = []
-            let still: u64 = LintMetricSpec.match_bucket(mut bm, mut hm, mut emit_flags, mut ignored)
-            let credited: u64 = hm_len - still
-            added -= credited
-            resolved -= credited
-        }
-    }
-
-    let regressions: Vec<RatchetRegression> = Vec.with_capacity(added)
-    for idx in 0u64..head_items.len() {
-        if !emit_flags[idx] { continue }
-        let item: HeadItem = head_items[idx]
-        regressions.push(RatchetRegression {
-            rule: item.rule.clone(),
-            file: item.raw_file.clone(),
-            definition: item.definition.clone(),
-            occurrence: occs[idx],
-            line: item.line,
-            message: item.message.clone(),
-        })
     }
 
     RatchetDiffReport {
@@ -1301,32 +1184,13 @@ priv fn ResolvedDiff.finish(
     base_findings: [RatchetFinding],
     head_findings: [RatchetFinding],
 ) -> RatchetDiffReport {
-    resolved.finish_with(rule, base_findings, head_findings, .SameBucketOnly)
-}
-
-priv fn ResolvedDiff.finish_with(
-    resolved: ResolvedDiff,
-    rule: str,
-    base_findings: [RatchetFinding],
-    head_findings: [RatchetFinding],
-    move_credit: MoveCredit,
-) -> RatchetDiffReport {
     let changed_files: u64 = resolved.changed_file_count()
-    let report: RatchetDiffReport = match move_credit {
-        .SameBucketOnly => ratchet_diff_findings(
-            base_findings,
-            head_findings,
-            resolved.plan.renames.view_of(),
-            resolved.splits.view_of(),
-        ),
-        .AcrossTouchedFiles => ratchet_diff_findings_with(
-            base_findings,
-            head_findings,
-            resolved.plan.renames.view_of(),
-            resolved.splits.view_of(),
-            .AcrossTouchedFiles,
-        ),
-    }
+    let report: RatchetDiffReport = ratchet_diff_findings(
+        base_findings,
+        head_findings,
+        resolved.plan.renames.view_of(),
+        resolved.splits.view_of(),
+    )
     report.rule = rule.clone()
     report.base_sha = resolved.base_sha.clone()
     report.head_label = resolved.head_label.clone()
@@ -2402,6 +2266,149 @@ priv fn LintOptions.run_json(
     .Ok((base_findings, head_findings))
 }
 
+/// Lists every directory containing a regular `package.blood` manifest at `oid` (one `git ls-tree`
+/// call), returning `(subdir_roots, has_root_manifest)`.
+priv fn LintOptions.commit_pkg_roots(
+    root: str,
+    oid: str,
+) -> Result<(std.BTreeSet<str>, bool), str> needs { std.sys.Process } {
+    let run: CiBytesRun = ci_git_exec_bytes(
+        ["-c", "core.quotepath=false", "ls-tree", "-r", "--full-tree", "-z", oid.clone()],
+        root,
+        .None,
+    )
+    if !run.spawned || run.truncated || run.code != 0u64 {
+        return .Err("git ls-tree package.blood failed at ${oid}: ${ci_first_output(run.stderr, "")}")
+    }
+    let recs: Vec<str> = match ci_split_nul_strings(run.stdout.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git ls-tree parse error at ${oid}: ${e}"),
+    }
+    let files: std.BTreeSet<str> = std.BTreeSet.new()
+    let has_root: bool = false
+    for rec in recs {
+        // `git ls-tree -r -z` emits `<mode> <type> <oid>\t<path>`; keep only regular blobs.
+        if !(rec.starts_with("100644 blob ") || rec.starts_with("100755 blob ")) { continue }
+        if !(rec.ends_with("\tpackage.blood") || rec.ends_with("/package.blood")) { continue }
+        let tab: u64 = 0u64
+        while tab < rec.len() && rec.byte(tab) != '\t' { tab += 1u64 }
+        if tab >= rec.len() { continue }
+        let entry: str = rec[(tab + 1u64)..rec.len()].clone()
+        if entry == "package.blood" {
+            has_root = true
+        } else {
+            let _ = files.insert(move entry)
+        }
+    }
+    .Ok((ci_select_package_roots(files), has_root))
+}
+
+/// Resolves the nearest enclosing `package.blood` directory for `rel_path` in the live worktree,
+/// returning `""` when none exists (or `"."` for a repository-root `package.blood`).
+priv fn LintOptions.worktree_owning_pkg(
+    root: str,
+    rel_path: str,
+    mut cache: std.BTreeMap<str, bool>,
+) -> str needs { std.sys.Fs } {
+    let cur: str = ci_select_parent_dir(rel_path)
+    loop {
+        let manifest: str = if cur.len() == 0u64 {
+            "${root}/package.blood"
+        } else {
+            "${root}/${cur}/package.blood"
+        }
+        let exists: bool = match cache.get_cloned(cur) {
+            .Some(v) => v,
+            .None => {
+                let v: bool = kz_is_regular_file(manifest)
+                cache.insert(cur.clone(), v)
+                v
+            },
+        }
+        if exists {
+            return if cur.len() == 0u64 { "." } else { cur }
+        }
+        if cur.len() == 0u64 { return "" }
+        cur = ci_select_parent_dir(cur)
+    }
+}
+
+priv fn LintOptions.commit_owning_pkg(
+    rel_path: str,
+    roots: std.BTreeSet<str>,
+    has_root: bool,
+) -> str {
+    let found: str = ci_select_owning_pkg_root(rel_path, roots)
+    if found.len() > 0u64 { found } else if has_root { "." } else { "" }
+}
+
+/// Pools non-empty `def_name` lint findings into one `<pkg:DIR>` bucket per nearest enclosing
+/// `package.blood` (reusing `ratchet_diff_findings`'s existing `splits` bucket mechanism, like
+/// `ratchet_diff_symbol`). Findings without a `def_name`, without a file span, without an
+/// enclosing `package.blood`, or on a file renamed across package boundaries stay unpooled so
+/// existing rename/ancestor-split rules apply and unrelated packages never share `priv` credit.
+/// Note: `blood lint --json` emits `LintFinding.label()` (`vis_label`), which is unique per
+/// `(package, namespace, name)` for package-scoped `priv` items; two separate files declaring the
+/// same `priv` label inside one package namespace share a bucket.
+priv fn LintOptions.pool_by_package(
+    root: str,
+    mut resolved: ResolvedDiff,
+    mut base_findings: Vec<RatchetFinding>,
+    head_findings: [RatchetFinding],
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if base_findings.len() == 0u64 || head_findings.len() == 0u64 { return .Ok(()) }
+    let (base_roots, base_has_root): (std.BTreeSet<str>, bool) =
+        match LintOptions.commit_pkg_roots(root, resolved.base_sha) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    let head_commit_roots: Option<(std.BTreeSet<str>, bool)> = match resolved.head {
+        .Commit { rev } => match LintOptions.commit_pkg_roots(root, rev) {
+            .Ok(v) => .Some(v),
+            .Err(e) => return .Err(e),
+        },
+        .Worktree => .None,
+    }
+    let wt_cache: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let cross_pkg_base: std.BTreeSet<str> = std.BTreeSet.new()
+    let cross_pkg_head: std.BTreeSet<str> = std.BTreeSet.new()
+    for ren in resolved.plan.renames {
+        let bp: str = LintOptions.commit_owning_pkg(ren.from, base_roots, base_has_root)
+        let hp: str = match head_commit_roots {
+            .Some((hr, hroot)) => LintOptions.commit_owning_pkg(ren.to, hr, hroot),
+            .None => LintOptions.worktree_owning_pkg(root, ren.to, mut wt_cache),
+        }
+        if bp != hp {
+            let _ = cross_pkg_base.insert(HeadItem.norm_path(ren.from))
+            let _ = cross_pkg_head.insert(HeadItem.norm_path(ren.to))
+        }
+    }
+    for i in 0u64..base_findings.len() {
+        if base_findings[i].definition.len() == 0u64 || base_findings[i].file.len() == 0u64 { continue }
+        let raw: str = HeadItem.norm_path(base_findings[i].file)
+        if cross_pkg_base.contains(raw) { continue }
+        let pkg: str = LintOptions.commit_owning_pkg(raw, base_roots, base_has_root)
+        if pkg.len() > 0u64 {
+            base_findings[i].file = "<pkg:${pkg}>"
+        }
+    }
+    let seen_head: std.BTreeSet<str> = std.BTreeSet.new()
+    for hf in head_findings {
+        if hf.definition.len() == 0u64 || hf.file.len() == 0u64 { continue }
+        let raw: str = HeadItem.norm_path(hf.file)
+        if cross_pkg_head.contains(raw) || seen_head.contains(raw) { continue }
+        let _ = seen_head.insert(raw.clone())
+        let pkg: str = match head_commit_roots {
+            .Some((hr, hroot)) => LintOptions.commit_owning_pkg(raw, hr, hroot),
+            .None => LintOptions.worktree_owning_pkg(root, raw, mut wt_cache),
+        }
+        if pkg.len() > 0u64 {
+            resolved.splits.push(PathRewrite { from: raw, to: "<pkg:${pkg}>" })
+        }
+    }
+    .Ok(())
+}
+
 priv fn LintOptions.run(
     options: LintOptions,
     req: RatchetDiffRequest,
@@ -2430,12 +2437,10 @@ priv fn LintOptions.run(
                 .Err(e) => return .Err(e),
             },
         }
-    .Ok(resolved.finish_with(
-        LINT_RATCHET_RULE,
-        base_findings.view_of(),
-        head_findings.view_of(),
-        .AcrossTouchedFiles,
-    ))
+    if LintOptions.pool_by_package(req.root, mut resolved, mut base_findings, head_findings.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(resolved.finish(LINT_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
 }
 
 /// Renders `report` as human-readable text or pretty JSON, paired with its process exit code.

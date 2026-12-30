@@ -1,21 +1,30 @@
-/// Regression tests for cross-file moved-definition credit in `bdev ci ratchet-diff --ratchet lint`.
+/// Regression tests for intra-package moved-definition credit in `bdev ci ratchet-diff --ratchet lint`.
 namespace bdev
 
-fn rd_move_git(cwd: str, args: [str]) needs { std.sys.Process } {
-    let r: CiRun = ci_git_exec(args, cwd, .None)
+fn rd_move_git(cwd: str, args: [str]) needs { std.sys.Process, std.sys.Env } {
+    let env: Vec<str> = ci_test_git_env()
+    let r: CiRun = ci_exec("git", args, cwd, .Some(env.view_of()))
     assert r.spawned && r.code == 0u64
+}
+
+fn rd_move_commit(cwd: str, msg: str) needs { std.sys.Process, std.sys.Env } {
+    rd_move_git(cwd, [
+        "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+        "commit", "-qm", msg.clone(),
+    ])
 }
 
 fn rd_move_write(root: str, rel: str, body: str) needs { std.sys.Fs } {
     let full: str = "${root}/${rel}"
     let dir: str = std.path.parent(full) ?? ""
-    if dir.len() > 0u64 {
+    if dir.len() > 0u64 && dir != "." {
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
     }
     assert release_write(full, body) is .Ok(_)
 }
 
-test "ratchet-diff --ratchet lint: credits moved definitions across sibling and non-descendant splits" {
+test "ratchet-diff --ratchet lint: credits intra-package moves and isolates distinct packages" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
         let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bdevrdmv")?
         defer std.r#test.TempDir.close_quiet(move d)
@@ -23,6 +32,7 @@ test "ratchet-diff --ratchet lint: credits moved definitions across sibling and 
         let repo_dir: str = "${root}/repo"
         std.sys.Fs.create_dir(repo_dir)?
         rd_move_git(repo_dir, ["init", "-q", "--object-format=sha1", "--template="])
+        rd_move_write(repo_dir, "compiler/package.blood", "Package { name: \"compiler\" src: \".\" }\n")
         rd_move_write(repo_dir, "compiler/prove/verify_bir_own.blood", std.text.join([
             "namespace blood.prove",
             "priv fn keep() -> u64 { 1 }",
@@ -31,16 +41,26 @@ test "ratchet-diff --ratchet lint: credits moved definitions across sibling and 
             "priv fn big_fn() -> u64 { 4 }",
             "",
         ], "\n"))
+        rd_move_write(repo_dir, "pkg/a/package.blood", "Package { name: \"a\" src: \".\" }\n")
+        rd_move_write(repo_dir, "pkg/a/x.blood", "namespace p\npriv fn r() -> u64 { 1 }\n")
+        rd_move_write(repo_dir, "pkg/b/package.blood", "Package { name: \"b\" src: \".\" }\n")
+        rd_move_write(repo_dir, "pkg/b/y.blood", "namespace p\npriv fn r() -> u64 { 1 }\n")
+        rd_move_write(repo_dir, "loose/old.blood", "namespace l\npriv fn f() -> u64 { 1 }\n")
         rd_move_git(repo_dir, ["add", "."])
-        rd_move_git(repo_dir, ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"])
+        rd_move_commit(repo_dir, "base")
         rd_move_git(repo_dir, ["branch", "-f", "base"])
 
-        // Split into a differently named subdirectory (own/) and a sibling file (not verify_bir_own/*).
+        // Split compiler/prove/verify_bir_own.blood into non-descendant own/ and sibling.blood;
+        // also touch pkg/a, pkg/b (same priv label p.r in distinct packages), and loose/ (no manifest).
         rd_move_write(repo_dir, "compiler/prove/verify_bir_own.blood", "namespace blood.prove\npriv fn keep() -> u64 { 1 }\n")
         rd_move_write(repo_dir, "compiler/prove/own/liveness.blood", "namespace blood.prove\npriv fn own_build_leaf_map() -> u64 { 2 }\n")
         rd_move_write(repo_dir, "compiler/prove/sibling.blood", "namespace blood.prove\npriv fn k2_legacy() -> u64 { 3 }\npriv fn big_fn() -> u64 { 4 }\n")
+        rd_move_write(repo_dir, "pkg/a/x.blood", "namespace p\npriv fn r() -> u64 { 2 }\n")
+        rd_move_write(repo_dir, "pkg/b/y.blood", "namespace p\npriv fn r() -> u64 { 2 }\n")
+        rd_move_write(repo_dir, "loose/old.blood", "namespace l\npriv fn keep() -> u64 { 1 }\n")
+        rd_move_write(repo_dir, "loose/new.blood", "namespace l\npriv fn f() -> u64 { 1 }\n")
         rd_move_git(repo_dir, ["add", "."])
-        rd_move_git(repo_dir, ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "head"])
+        rd_move_commit(repo_dir, "head")
 
         let base_j: str = "${root}/base.json"
         let head_j: str = "${root}/head.json"
@@ -53,7 +73,7 @@ test "ratchet-diff --ratchet lint: credits moved definitions across sibling and 
         ], "\n")
         assert release_write(base_j, base_body) is .Ok(_)
 
-        // 1. Verbatim move (and metric shrink 13 -> 12) across non-descendant subdir + sibling is clean.
+        // 1. Verbatim intra-package move (and metric shrink 13 -> 12) is clean in commit and worktree mode.
         let head_clean: str = std.text.join([
             "{\"count\":3,\"warnings\":0,\"advice\":3,\"findings\":[",
             "{\"rule\":\"bool_param_flag\",\"severity\":\"advice\",\"def_name\":\"blood.prove.own_build_leaf_map\",\"span\":{\"file\":\"compiler/prove/own/liveness.blood\",\"line\":2},\"message\":\"function `blood.prove.own_build_leaf_map` takes 2 `bool` parameters; multiple boolean flags are easy to transpose at call sites\"},",
@@ -62,31 +82,51 @@ test "ratchet-diff --ratchet lint: credits moved definitions across sibling and 
             "]}\n",
         ], "\n")
         assert release_write(head_j, head_clean) is .Ok(_)
-        std.sys.Stdio.Capture.clear_stdout()
-        assert run_ci_ratchet_diff([
-            "--ratchet", "lint", "--base", "base", "--head", "HEAD", "--root", repo_dir.clone(),
-            "--include-advice", "--json",
-            "--enforce-rule", "bool_param_flag",
-            "--enforce-rule", "retired_codename_prefix",
-            "--enforce-rule", "too_many_params",
-            "--head-json", head_j.clone(), "--base-json", base_j.clone(),
-        ]) == 0u8
-        let out_clean: str = std.sys.Stdio.Capture.stdout_text()?
-        assert out_clean.contains("\"status\": \"pass\"")
-        assert out_clean.contains("\"added\": 0")
-        assert out_clean.contains("\"resolved\": 0")
+        for use_head in [true, false] {
+            let args: Vec<str> = [
+                "--ratchet", "lint", "--base", "base", "--root", repo_dir.clone(),
+                "--include-advice", "--json",
+                "--enforce-rule", "bool_param_flag",
+                "--enforce-rule", "retired_codename_prefix",
+                "--enforce-rule", "too_many_params",
+                "--head-json", head_j.clone(), "--base-json", base_j.clone(),
+            ]
+            if use_head { args.push("--head"); args.push("HEAD") }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_ci_ratchet_diff(args.view_of()) == 0u8
+            let out_clean: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out_clean.contains("\"status\": \"pass\"")
+            assert out_clean.contains("\"added\": 0")
+            assert out_clean.contains("\"resolved\": 0")
+        }
 
-        // 2. Move + genuinely new finding + duplicate of moved def + metric growth (13 -> 14) all fail.
-        let head_bad: str = std.text.join([
-            "{\"count\":5,\"warnings\":0,\"advice\":5,\"findings\":[",
+        // 2. Same input mixes a valid move (own_build_leaf_map) with: duplicate (k2_legacy),
+        //    brand-new (k2_brand_new), metric growth 13 -> 14 (big_fn), cross-package same-label
+        //    priv swap (pkg/a p.r -> pkg/b p.r), empty def_name, and manifest-less loose/ move.
+        let base_mix: str = std.text.join([
+            "{\"count\":6,\"warnings\":0,\"advice\":6,\"findings\":[",
+            "{\"rule\":\"bool_param_flag\",\"severity\":\"advice\",\"def_name\":\"blood.prove.own_build_leaf_map\",\"span\":{\"file\":\"compiler/prove/verify_bir_own.blood\",\"line\":3},\"message\":\"function `blood.prove.own_build_leaf_map` takes 2 `bool` parameters; multiple boolean flags are easy to transpose at call sites\"},",
+            "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"blood.prove.k2_legacy\",\"span\":{\"file\":\"compiler/prove/verify_bir_own.blood\",\"line\":4},\"message\":\"starts with k2_\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"blood.prove.big_fn\",\"span\":{\"file\":\"compiler/prove/verify_bir_own.blood\",\"line\":5},\"message\":\"function `blood.prove.big_fn` takes 13 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.r\",\"span\":{\"file\":\"pkg/a/x.blood\",\"line\":2},\"message\":\"function `p.r` takes 13 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"\",\"span\":{\"file\":\"compiler/prove/verify_bir_own.blood\",\"line\":1},\"message\":\"empty def\"},",
+            "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"l.f\",\"span\":{\"file\":\"loose/old.blood\",\"line\":2},\"message\":\"no pkg\"}",
+            "]}\n",
+        ], "\n")
+        let head_mix: str = std.text.join([
+            "{\"count\":8,\"warnings\":0,\"advice\":8,\"findings\":[",
             "{\"rule\":\"bool_param_flag\",\"severity\":\"advice\",\"def_name\":\"blood.prove.own_build_leaf_map\",\"span\":{\"file\":\"compiler/prove/own/liveness.blood\",\"line\":2},\"message\":\"function `blood.prove.own_build_leaf_map` takes 2 `bool` parameters; multiple boolean flags are easy to transpose at call sites\"},",
             "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"blood.prove.k2_legacy\",\"span\":{\"file\":\"compiler/prove/verify_bir_own.blood\",\"line\":2},\"message\":\"starts with k2_\"},",
             "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"blood.prove.k2_legacy\",\"span\":{\"file\":\"compiler/prove/sibling.blood\",\"line\":2},\"message\":\"starts with k2_\"},",
             "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"blood.prove.k2_brand_new\",\"span\":{\"file\":\"compiler/prove/sibling.blood\",\"line\":3},\"message\":\"starts with k2_\"},",
-            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"blood.prove.big_fn\",\"span\":{\"file\":\"compiler/prove/sibling.blood\",\"line\":3},\"message\":\"function `blood.prove.big_fn` takes 14 parameters (advice threshold is 12)\"}",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"blood.prove.big_fn\",\"span\":{\"file\":\"compiler/prove/sibling.blood\",\"line\":3},\"message\":\"function `blood.prove.big_fn` takes 14 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"p.r\",\"span\":{\"file\":\"pkg/b/y.blood\",\"line\":2},\"message\":\"function `p.r` takes 13 parameters (advice threshold is 12)\"},",
+            "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"\",\"span\":{\"file\":\"compiler/prove/sibling.blood\",\"line\":1},\"message\":\"empty def\"},",
+            "{\"rule\":\"retired_codename_prefix\",\"severity\":\"advice\",\"def_name\":\"l.f\",\"span\":{\"file\":\"loose/new.blood\",\"line\":2},\"message\":\"no pkg\"}",
             "]}\n",
         ], "\n")
-        assert release_write(head_j, head_bad) is .Ok(_)
+        assert release_write(base_j, base_mix) is .Ok(_)
+        assert release_write(head_j, head_mix) is .Ok(_)
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "lint", "--base", "base", "--head", "HEAD", "--root", repo_dir.clone(),
@@ -94,46 +134,17 @@ test "ratchet-diff --ratchet lint: credits moved definitions across sibling and 
             "--enforce-rule", "bool_param_flag",
             "--enforce-rule", "retired_codename_prefix",
             "--enforce-rule", "too_many_params",
-            "--head-json", head_j.clone(), "--base-json", base_j.clone(),
+            "--head-json", head_j, "--base-json", base_j,
         ]) == 1u8
-        let out_bad: str = std.sys.Stdio.Capture.stdout_text()?
-        assert out_bad.contains("\"added\": 3")
-        assert out_bad.contains("\"enforced_added\": 3")
-        assert !out_bad.contains("own_build_leaf_map")
-        assert out_bad.contains("blood.prove.k2_legacy")
-        assert out_bad.contains("blood.prove.k2_brand_new")
-        assert out_bad.contains("blood.prove.big_fn")
+        let out_mix: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_mix.contains("\"added\": 6")
+        assert out_mix.contains("\"enforced_added\": 6")
+        assert !out_mix.contains("own_build_leaf_map")
+        assert out_mix.contains("blood.prove.k2_legacy")
+        assert out_mix.contains("blood.prove.k2_brand_new")
+        assert out_mix.contains("blood.prove.big_fn")
+        assert out_mix.contains("pkg/b/y.blood")
+        assert out_mix.contains("empty def")
+        assert out_mix.contains("loose/new.blood")
     }
-}
-
-test "ratchet_diff_findings_with: empty definition and in-place metric growth never donate credit" {
-    let empty_b: RatchetFinding = rd_mk_finding("r", "a.blood", "", 1u64, "m")
-    let empty_h: RatchetFinding = rd_mk_finding("r", "b.blood", "", 1u64, "m")
-    let r_empty: RatchetDiffReport = ratchet_diff_findings_with([empty_b], [empty_h], [], [], .AcrossTouchedFiles)
-    assert r_empty.added == 1u64 && r_empty.resolved == 1u64
-
-    // In-place growth (12 -> 13 in a.blood) must not donate its 12 to a new copy in b.blood.
-    let m12_a: RatchetFinding = rd_mk_finding(
-        "too_many_params", "a.blood", "ns.f", 1u64,
-        "function `ns.f` takes 12 parameters (advice threshold is 12)",
-    )
-    let m13_a: RatchetFinding = rd_mk_finding(
-        "too_many_params", "a.blood", "ns.f", 1u64,
-        "function `ns.f` takes 13 parameters (advice threshold is 12)",
-    )
-    let m12_b: RatchetFinding = rd_mk_finding(
-        "too_many_params", "b.blood", "ns.f", 1u64,
-        "function `ns.f` takes 12 parameters (advice threshold is 12)",
-    )
-    let r_grow: RatchetDiffReport = ratchet_diff_findings_with([m12_a], [m13_a, m12_b], [], [], .AcrossTouchedFiles)
-    assert r_grow.added == 2u64 && r_grow.resolved == 0u64
-
-    // Unparseable metric message stays fail-closed (no cross-file credit).
-    let bad_b: RatchetFinding = rd_mk_finding("too_many_params", "a.blood", "ns.g", 1u64, "malformed")
-    let ok_h: RatchetFinding = rd_mk_finding(
-        "too_many_params", "b.blood", "ns.g", 1u64,
-        "function `ns.g` takes 12 parameters (advice threshold is 12)",
-    )
-    let r_bad: RatchetDiffReport = ratchet_diff_findings_with([bad_b], [ok_h], [], [], .AcrossTouchedFiles)
-    assert r_bad.added == 1u64 && r_bad.resolved == 1u64
 }
