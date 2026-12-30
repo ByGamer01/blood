@@ -159,6 +159,51 @@ Migration {
         .Note { symbol: "otel.http.LogSink.Config.from_env", message: "now takes no arguments (drops default_service) and loads resource via otel.resource_from_env() from OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, defaulting service.name to \"unknown_service\"; call cfg.resource = cfg.resource.merge(otel.Resource.with_service_name(\"app\")) to override in code", origin: .Blood }
         .Note { symbol: "parquet.ColStatsResult", message: "replaces has_int/min_int/max_int, has_uint/min_uint/max_uint, has_bytes/min_bytes/max_bytes, and has_float/min_float/max_float with defaulted inclusive (min, max) Option fields: int_bounds, uint_bounds, bytes_bounds, and float_bounds", origin: .Blood }
         .Note { symbol: "parquet.FilterSumResult", message: "replaces parallel sums: Vec<I128> and has_val: Vec<bool> with sums: Vec<Option<I128>> (.None when no non-null row matched)", origin: .Blood }
+        .Note {
+            symbol: "std.ffi.CFn.from_raw"
+            message: "now returns Option<CFn<F>> (.None on 0); unwrap or propagate the Option"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.CFn.is_null"
+            message: "removed (CFn<F> is non-null); use Option<CFn<F>> or check .raw() == 0"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.CFn.null"
+            message: "removed (CFn<F> is non-null); use Option<CFn<F>>.None (incl. @repr(C))"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.MutPtr.from_raw"
+            message: "now returns Option<MutPtr<T>> (.None on 0); unwrap or propagate the Option"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.MutPtr.is_null"
+            message: "removed (MutPtr<T> is non-null); use Option<MutPtr<T>> or check .raw() == 0"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.MutPtr.null"
+            message: "removed (MutPtr<T> is non-null); use Option<MutPtr<T>>.None (incl. @repr(C))"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.Ptr.from_raw"
+            message: "now returns Option<Ptr<T>> (.None on 0); unwrap or propagate the Option"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.Ptr.is_null"
+            message: "removed (Ptr<T> is non-null); use Option<Ptr<T>> or check .raw() == 0"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.Ptr.null"
+            message: "removed (Ptr<T> is non-null); use Option<Ptr<T>>.None (incl. @repr(C))"
+            origin: .Std
+        }
         .Note { symbol: "trie.IpNet.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv4Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv6Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
