@@ -517,45 +517,36 @@ test "PKG_CATALOG_KEYWORDS is sorted, unique, lowercase ASCII, and matches live 
     }
 }
 
-test "pkg_catalog_top_symbols ranks tiers, excludes child packages and members, and caps at 12" {
+test "sig_render_tree emits # package markers for pkg/ and ignores them in api-diff" {
     provide { std.sys.MemFs } {
-        pkg_test_write("/r/pkg/README.md", "## Core\n\n- `alpha`: Alpha.\n- `alpha.child`: Child.\n- `alias`: Alias.\n")?
         pkg_test_write_pkg("/r/pkg/alpha", "alpha", "    caps: []\n")?
         pkg_test_write_pkg("/r/pkg/alpha/child", "alpha.child", "    caps: []\n")?
-        pkg_test_write_pkg("/r/pkg/alias", "alias", "    caps: []\n")?
-        let src: str = "namespace alpha\n"
-        src.push("pub const MAX: u64 = 1u64\n")
-        src.push("pub service Svc { fn ping() -> u64 }\n")
-        src.push("pub trait Sink { fn push(x: u64) }\n")
-        src.push("pub struct Boxed { pub v: u64 }\n")
-        src.push("pub fn Boxed.new(v: u64) -> Boxed { Boxed { v } }\n")
-        src.push("pub enum Kind { A, B }\n")
-        src.push("pub type Id = u64\n")
-        src.push("pub layer Live: Svc { fn ping() -> u64 { 0u64 } }\n")
-        src.push("impl Sink for Boxed { fn push(x: u64) {} }\n")
-        for i in 0u64..10u64 {
-            src.push("pub fn f${i}() -> u64 { ${i}u64 }\n")
-        }
-        pkg_test_write("/r/pkg/alpha/lib.blood", src)?
-        pkg_test_write("/r/pkg/alpha/child/lib.blood", "namespace alpha.child\npub service ChildSvc { fn go() }\n")?
-        pkg_test_write("/r/pkg/alias/lib.blood", "namespace other_ns\npub struct Item {}\n")?
+        pkg_test_write("/r/pkg/alpha/a.blood", "namespace alpha\npub trait Render {}\nimpl Render for () {}\n")?
+        pkg_test_write("/r/pkg/alpha/child/m.blood", "namespace alpha.demo\npub fn main() -> u8 { 0u8 }\n")?
+        pkg_test_write("/r/pkg/alpha/empty.blood", "namespace alpha\npriv fn hidden() {}\n")?
+        pkg_test_write("/r/pkg/alpha/z.blood", "namespace alpha\npub const Z: u64 = 1u64\n")?
+        pkg_test_write("/r/pkg/orphan/o.blood", "namespace orphan\npub fn loose() {}\n")?
 
-        let assert .Ok(rows) = pkg_catalog_load("/r")
-        assert rows.len() == 3u64
-        let alpha_syms: Vec<str> = rows[0u64].symbols.split(",")
-        assert alpha_syms.len() == PKG_CATALOG_MAX_SYMBOLS
-        assert alpha_syms[0u64] == "Svc"
-        assert alpha_syms[1u64] == "Sink"
-        assert alpha_syms[2u64] == "Boxed"
-        assert alpha_syms[3u64] == "Id"
-        assert alpha_syms[4u64] == "Kind"
-        assert alpha_syms[5u64] == "Live"
-        assert alpha_syms[6u64] == "f0"
-        assert alpha_syms[11u64] == "f5"
-        assert !rows[0u64].symbols.contains("ChildSvc")
-        assert !rows[0u64].symbols.contains("MAX")
-        assert !rows[0u64].symbols.contains("Boxed.new")
-        assert rows[1u64].symbols == "ChildSvc"
-        assert rows[2u64].symbols == "other_ns.Item"
+        let assert .Ok(out) = sig_render_tree("/r", "pkg", [])
+        assert out.has_entries
+        assert out.errs.len() == 0u64
+        let body: str = out.text
+        assert body.contains("# package alpha\ntrait alpha.Render\nimpl alpha.Render for ()\n# package alpha.child\nfn alpha.demo.main() -> u8\n# package alpha\nconst alpha.Z: u64 = 1u64\n# package\nfn orphan.loose()\n")
+        assert ci_api_validate_snapshot("pkg.sig", body) is .Ok(())
+        assert diff_signatures([body.clone()], [body]) == "# api-diff: 0 removed, 0 changed, 0 added\n"
+
+        // Empty-only pkg tree does not emit markers or set has_entries.
+        pkg_test_write_pkg("/e/pkg/only", "only", "    caps: []\n")?
+        pkg_test_write("/e/pkg/only/p.blood", "namespace only\npriv fn x() {}\n")?
+        let assert .Ok(empty_out) = sig_render_tree("/e", "pkg", [])
+        assert !empty_out.has_entries
+        assert !empty_out.text.contains("# package")
+
+        // Malformed enclosing package.blood fails closed.
+        pkg_test_write("/b/pkg/bad/package.blood", "Package { name: \"bad/name\" }\n")?
+        pkg_test_write("/b/pkg/bad/a.blood", "namespace bad\npub fn f() {}\n")?
+        assert sig_render_tree("/b", "pkg", []) is .Err(_)
     }
+    // `html` is not a sanitizer and must never advertise `sanitize`.
+    assert !pkg_catalog_keywords_for("html").contains("sanitize")
 }

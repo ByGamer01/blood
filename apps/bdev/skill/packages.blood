@@ -30,13 +30,10 @@ priv const PKG_WALK_MAX_DEPTH: u64 = 16u64
 /// Maximum byte size accepted for `pkg/README.md` and each `pkg/**/package.blood`.
 priv const PKG_FILE_MAX_BYTES: u64 = 1_048_576u64
 
-/// Maximum top-level public symbol names embedded per package in `catalog_data.blood`.
-priv const PKG_CATALOG_MAX_SYMBOLS: u64 = 12u64
-
 /// Curated, sorted, lowercase ASCII search synonyms keyed by package name (sorted by key).
 priv const PKG_CATALOG_KEYWORDS: [(str, str); 68] = [
     ("ansi", "csi,escape,sgr,strip"),
-    ("arrow", "columnar,dataframe,ipc"),
+    ("arrow", "columnar,ipc"),
     ("audio", "dsp,midi,pcm,synth,wav"),
     ("bibtex", "bibliography,citation"),
     ("binfmt", "binary,dwarf,elf,macho,object,pe"),
@@ -45,7 +42,7 @@ priv const PKG_CATALOG_KEYWORDS: [(str, str); 68] = [
     ("bsqlite", "database,embedded,sqlite,sqlite3"),
     ("cache", "eviction,lru,memoize,tinylfu,ttl"),
     ("cbor", "binary,rfc8949"),
-    ("color", "hsl,lab,oklch,rgb,srgb"),
+    ("color", "lab,oklch,rgb,srgb"),
     ("config", "env,environment,secret,settings"),
     ("crypto", "aead,aes,argon2,cipher,ed25519,encrypt,hmac,kdf,pbkdf2,sign"),
     ("csv", "delimited,rfc4180,spreadsheet,tsv"),
@@ -56,7 +53,7 @@ priv const PKG_CATALOG_KEYWORDS: [(str, str); 68] = [
     ("git", "commit,repo,repository,vcs"),
     ("graph", "bfs,dag,dfs,dijkstra,toposort"),
     ("grpc", "protobuf,rpc"),
-    ("html", "entity,escape,sanitize,unescape"),
+    ("html", "entity,escape,unescape"),
     ("http", "client,fetch,rest,router,server,sse,webhook,websocket,ws"),
     ("http.tls", "https,ssl"),
     ("image", "bmp,gif,jpeg,jpg,png,ppm,qoi,resize,tga,thumbnail,tiff,webp"),
@@ -99,7 +96,7 @@ priv const PKG_CATALOG_KEYWORDS: [(str, str); 68] = [
     ("verify", "fuzz,model-check,property,simulation"),
     ("walk", "dir,directory,find,gitignore,glob,traverse"),
     ("watch", "fsevents,inotify,watcher"),
-    ("xml", "markup,sax"),
+    ("xml", "markup"),
     ("xz", "compress,lzma,lzma2"),
     ("yaml", "config,yml"),
     ("zip", "archive,unzip"),
@@ -115,7 +112,6 @@ priv struct PkgCatalogRow {
     priv has_ffi: bool,
     priv external: bool,
     priv keywords: str = "",
-    priv symbols: str = "",
 }
 
 /// One parsed entry from a `- `a`, `b` (early): summary` line in `pkg/README.md`.
@@ -430,7 +426,7 @@ priv fn pkg_catalog_load(root: str) -> Result<Vec<PkgCatalogRow>, Vec<str>> need
 
     let errs: Vec<str> = []
     let readme_entries: Vec<PkgReadmeEntry> = pkg_parse_readme_rows(readme_text, true, mut errs)
-    let (manifests, all_dirs): (Vec<PkgManifestEntry>, Vec<str>) = pkg_collect_manifests("gen-packages", root, mut errs)
+    let (manifests, _): (Vec<PkgManifestEntry>, Vec<str>) = pkg_collect_manifests("gen-packages", root, mut errs)
     let by_name: Map<str, u64> = Map.new<str, u64>()
     for i in 0u64..manifests.len() {
         by_name.insert_str_view(manifests[i].name.clone(), i)
@@ -440,7 +436,6 @@ priv fn pkg_catalog_load(root: str) -> Result<Vec<PkgCatalogRow>, Vec<str>> need
     for _ in 0u64..manifests.len() { matched.push(false) }
 
     let rows: Vec<PkgCatalogRow> = []
-    let row_dirs: Vec<str> = []
     for re in readme_entries {
         if pkg_catalog_is_excluded(re.name) {
             errs.push("gen-packages: ${PKG_README_REL}: lists excluded package '${re.name}'")
@@ -475,7 +470,6 @@ priv fn pkg_catalog_load(root: str) -> Result<Vec<PkgCatalogRow>, Vec<str>> need
                     external,
                     keywords: pkg_catalog_keywords_for(me.name),
                 })
-                row_dirs.push(me.rel_dir.clone())
             },
         }
     }
@@ -489,13 +483,6 @@ priv fn pkg_catalog_load(root: str) -> Result<Vec<PkgCatalogRow>, Vec<str>> need
     }
 
     if errs.len() > 0u64 { return .Err(errs) }
-    for i in 0u64..rows.len() {
-        match pkg_catalog_top_symbols(root, rows[i].name, row_dirs[i], all_dirs.view_of()) {
-            .Ok(syms) => rows[i].symbols = syms,
-            .Err(e) => errs.push(e),
-        }
-    }
-    if errs.len() > 0u64 { return .Err(errs) }
     .Ok(rows)
 }
 
@@ -505,95 +492,6 @@ priv fn pkg_catalog_keywords_for(name: str) -> str {
         if k == name { return v.clone() }
     }
     ""
-}
-
-priv struct PkgSymbolCand {
-    priv tier: u8,
-    priv name: str,
-}
-
-/// Priority tier for top catalog symbols: `service` > `trait` > `struct`/`enum`/`type` > `layer` > `fn`.
-priv fn pkg_symbol_tier(kind: str) -> Option<u8> {
-    match kind {
-        "service" => .Some(0u8),
-        "trait" => .Some(1u8),
-        "struct" | "enum" | "type" => .Some(2u8),
-        "layer" => .Some(3u8),
-        "fn" => .Some(4u8),
-        _ => .None,
-    }
-}
-
-/// Whether `short` is a member or nested item under a PascalCase owner (such as `Type.method`).
-priv fn pkg_symbol_is_member(short: str) -> bool {
-    let parts: Vec<str> = short.split(".")
-    if parts.len() <= 1u64 { return false }
-    for i in 0u64..(parts.len() - 1u64) {
-        let seg: str = parts[i]
-        if seg.len() > 0u64 && std.text.is_ascii_upper(seg.byte(0u64)) { return true }
-    }
-    false
-}
-
-/// Extracts up to `PKG_CATALOG_MAX_SYMBOLS` top-level `pub` symbol names from `root/rel_dir`,
-/// excluding nested child package directories in `all_dirs` and reusing `sig.blood` / `sig_line_key`.
-priv fn pkg_catalog_top_symbols(
-    root: str,
-    pkg_name: str,
-    rel_dir: str,
-    all_dirs: [str],
-) -> Result<str, str> needs { std.sys.Fs } {
-    let dir_prefix: str = "${rel_dir}/"
-    let excludes: Vec<SigExclude> = []
-    for d in all_dirs {
-        if d.starts_with(dir_prefix) {
-            excludes.push(SigExclude { pattern: d.clone(), anchored: true, dir_only: true })
-        }
-    }
-    let files: Vec<str> = try { sig_files(root, rel_dir, excludes.view_of())? } catch {
-        std.sys.IoError { kind, path } => return .Err("gen-packages: ${bdev_escape_path(path)}: ${kind}"),
-    }
-    if files.len() == 0u64 { return .Ok("") }
-    let sc: SigScan = sig_scan_new()
-    for f in files {
-        let text: str = try { bdev_read_regular_utf8_nofollow(f, SIG_FILE_MAX_BYTES)? } catch {
-            BdevReadUtf8Error.Io { kind } => return .Err("gen-packages: ${bdev_escape_path(f)}: ${kind}"),
-            BdevReadUtf8Error.NotUtf8 { .. } => return .Err("gen-packages: ${bdev_escape_path(f)}: not UTF-8"),
-        }
-        sig_scan_text(mut sc, f, text)
-    }
-    sig_finish_file(mut sc)
-    let ns_prefix: str = "${pkg_name}."
-    let best: std.BTreeMap<str, u8> = std.BTreeMap.new()
-    for raw in std.text.lines(sc.out) {
-        if raw.len() == 0u64 || raw.byte(0u64) == '#' { continue }
-        let key: str = sig_line_key(raw)
-        let sp: u64 = std.text.find(key, " ") ?? continue
-        let .Some(tier) = pkg_symbol_tier(key[0u64..sp]) else { continue }
-        let qname: str = key[sp + 1u64..key.len()]
-        if qname.len() == 0u64 { continue }
-        let short: str = if qname.starts_with(ns_prefix) {
-            qname[ns_prefix.len()..qname.len()].clone()
-        } else {
-            qname.clone()
-        }
-        if short.len() == 0u64 || short.contains(",") || pkg_symbol_is_member(short) { continue }
-        match best.get_cloned(short) {
-            .Some(prev) => if tier < prev { best.insert(short, tier) },
-            .None => best.insert(short, tier),
-        }
-    }
-    let cands: Vec<PkgSymbolCand> = []
-    for (name, tier) in best.entries_cloned() {
-        cands.push(PkgSymbolCand { tier, name: name.clone() })
-    }
-    cands.sort_by(|a: PkgSymbolCand, b: PkgSymbolCand| -> std.Ordering {
-        if a.tier != b.tier { a.tier.cmp(b.tier) } else { std.text.cmp(a.name, b.name) }
-    })
-    let limit: u64 = if cands.len() < PKG_CATALOG_MAX_SYMBOLS { cands.len() } else { PKG_CATALOG_MAX_SYMBOLS }
-    let out: Vec<str> = []
-    for i in 0u64..limit { out.push(cands[i].name.clone()) }
-    .Ok(std.text.join(out, ","))
 }
 
 /// Escapes unescaped `|` bytes for a Markdown table cell without double-escaping `\|`.
@@ -714,7 +612,7 @@ priv fn pkg_catalog_render_md(rows: [PkgCatalogRow]) -> str {
 /// Renders `rows` into `compiler/drive/packages/catalog_data.blood`.
 priv fn pkg_catalog_render_data(rows: [PkgCatalogRow]) -> str {
     let out: str = ""
-    out.push("// Generated by `blood-dev gen-packages` from `pkg/README.md` and `pkg/**/package.blood`.\n")
+    out.push("// Generated by `blood-dev gen-packages` from `pkg/README.md`, `pkg/**/package.blood`, and `PKG_CATALOG_KEYWORDS`.\n")
     out.push("// Do not edit by hand; regenerate with:\n")
     out.push("//   blood-dev gen-packages --data-out compiler/drive/packages/catalog_data.blood\n")
     out.push("namespace blood.drive\n\n")
@@ -733,8 +631,6 @@ priv fn pkg_catalog_render_data(rows: [PkgCatalogRow]) -> str {
     out.push("    priv ffi: CatalogFfi,\n")
     out.push("    /// Sorted, comma-separated lowercase ASCII search synonyms (empty when none).\n")
     out.push("    priv keywords: str,\n")
-    out.push("    /// Comma-separated top-level public symbol names (empty when none).\n")
-    out.push("    priv symbols: str,\n")
     out.push("}\n\n")
     out.push("/// Public first-party packages in `pkg/README.md` category and row order.\n")
     out.push("priv const PKG_CATALOG: [PkgCatalogEntry; ${rows.len()}] = [\n")
@@ -744,7 +640,6 @@ priv fn pkg_catalog_render_data(rows: [PkgCatalogRow]) -> str {
         let sum: str = guide_raw_str(row.summary)
         let caps: str = guide_raw_str(std.text.join(row.caps, ","))
         let kw: str = guide_raw_str(row.keywords)
-        let sym: str = guide_raw_str(row.symbols)
         let early: str = if row.early { "true" } else { "false" }
         let ext: str = if row.external { "true" } else { "false" }
         let ffi: str = match pkg_catalog_ffi(row) {
@@ -752,7 +647,7 @@ priv fn pkg_catalog_render_data(rows: [PkgCatalogRow]) -> str {
             .Own => ".Own",
             .ViaDep => ".ViaDep",
         }
-        out.push("    PkgCatalogEntry { name: ${name}, category: ${cat}, summary: ${sum}, caps: ${caps}, early: ${early}, external: ${ext}, ffi: ${ffi}, keywords: ${kw}, symbols: ${sym} },\n")
+        out.push("    PkgCatalogEntry { name: ${name}, category: ${cat}, summary: ${sum}, caps: ${caps}, early: ${early}, external: ${ext}, ffi: ${ffi}, keywords: ${kw} },\n")
     }
     out.push("]\n")
     out

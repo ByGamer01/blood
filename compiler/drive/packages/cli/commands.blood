@@ -1073,7 +1073,7 @@ priv fn exec_pkg_cli_from(start_dir: str, req: PkgRequest, frozen: bool, offline
         PkgRequest.Update { req: r } => exec_pkg_update(start_dir, r, frozen, offline, fmt)
         PkgRequest.Why { name } => exec_pkg_why(start_dir, name, fmt)
         PkgRequest.Info { name } => exec_pkg_info(start_dir, name, fmt)
-        PkgRequest.Search { query, sig } => exec_pkg_search(query, fmt, sig)
+        PkgRequest.Search { query, sig } => exec_pkg_search_cli(query, fmt, if sig { .Sig } else { .Summary })
         PkgRequest.Show { name } => exec_pkg_show(name, fmt)
         PkgRequest.Graph => exec_pkg_graph(start_dir, fmt)
         PkgRequest.Lock | PkgRequest.Fetch => exec_pkg_from_with_opts(start_dir, req, frozen, offline, fmt)
