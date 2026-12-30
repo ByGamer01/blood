@@ -106,6 +106,7 @@ priv fn write_synthetic_bytes_std(ws: str) needs { std.sys.Fs } {
             fn name() -> str
         }
         impl Value for u8 { fn tag() -> u64 { 1 } fn make() -> u8 { 0u8 } }
+        impl<T: Value> Value for std.Option<T> { fn tag() -> u64 { 4 + T.tag() } fn make() -> std.Option<T> { .None } }
         impl<T: Value> Value for std.Vec<T> { fn tag() -> u64 { 2 } fn make() -> std.Vec<T> { std.Vec.new<T>() } }
         impl Value for std.bytes.Bytes { fn tag() -> u64 { 3 } fn make() -> std.bytes.Bytes { std.bytes.Bytes.new() } }
         pub fn parse_val<T: Value>() -> u64 { T.tag() }
@@ -310,11 +311,15 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         b2b_put(ws2, "app/direct.blood", "namespace app\npub fn d() -> u64 { cli.parse_val<std.bytes.Bytes>() }\n")
         b2b_put(ws2, "app/dot.blood", "namespace app\npub fn m(x: cli.Matches) -> u64 { x.get_val<std.bytes.Bytes>() }\n")
         b2b_put(ws2, "app/hdr.blood", "namespace app\npub struct H { pub b: cli.CliBox<std.bytes.Bytes> }\n")
+        b2b_put(ws2, "app/op.blood", "namespace app\npub fn o() -> u64 { cli.Value.tag<std.bytes.Bytes>() }\n")
+        b2b_put(ws2, "app/opt.blood", "namespace app\npub fn p() -> u64 { cli.Value.tag<Option<std.bytes.Bytes>>() }\n")
+        b2b_put(ws2, "app/recv.blood", "namespace app\npub fn r() -> u64 { std.bytes.Bytes.tag() }\n")
+        b2b_put(ws2, "app/inf.blood", "namespace app\npub fn i() { let b: std.bytes.Bytes = cli.Value.make(); let _ = b }\n")
         let r2 = run_bytes_to_vec_pass(mut disk, ws2, db, .Commit, ["app"], .Compact)
         assert r2.code == 1
-        assert r2.text.contains("app/direct.blood:")
-        assert r2.text.contains("app/dot.blood:")
-        assert r2.text.contains("app/hdr.blood:")
+        for want in ["app/direct.blood:", "app/dot.blood:", "app/hdr.blood:", "app/op.blood:", "app/opt.blood:", "app/recv.blood:", "app/inf.blood:"] {
+            if !r2.text.contains(want) { assert "ws2 missing $want in: ${r2.text}" == "" }
+        }
         assert std.sys.Fs.read_text("$ws2/app/ok.blood")? == ok_src
 
         // 3. `impl` collisions: `Vec<u8>`, `Vec<T>`, and `priv` trait.
@@ -445,6 +450,11 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         assert r10.code == 1 && r10.text.contains("app/infer.blood:")
         assert std.sys.Fs.read_text("$ws10/app/ok.blood")? == ok_src
         assert std.sys.Fs.read_text("$ws10/app/infer.blood")? == infer_src
+        let gen_src = "namespace app\npub fn mk_vec<T>() -> Vec<T> { Vec.new<T>() }\npub fn f() -> u64 { let v = std.bytes.Bytes.from_vec(mk_vec()); v.len() }\n"
+        b2b_put(ws10, "app/infer.blood", gen_src)
+        let r10g = run_bytes_to_vec_pass(mut disk, ws10, db, .Commit, ["app"], .Compact)
+        assert r10g.code == 1 && r10g.text.contains("app/infer.blood:")
+        assert std.sys.Fs.read_text("$ws10/app/infer.blood")? == gen_src
 
         let ws11 = "${tmp.path}/ws11"
         write_synthetic_bytes_std(ws11)
@@ -835,11 +845,45 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         let r21_body = run_bytes_to_vec_pass(mut disk, ws21, db, .Commit, ["app/api"], .Compact)
         assert r21_body.code == 0 && std.sys.Fs.read_text("$ws21/app/api/lib.blood")?.contains("Vec.new<u8>()")
 
-        // 14. Forward-only line cursor matches `byte_to_line_col` (BOM, double-BOM, CRLF, UTF-8).
-        let sample = "\u{FEFF}\u{FEFF}a\r\n\u{00E9}x\n\u{1F600}z"
-        let lc_cur = RewriteLineCursor {}
-        for off in 0..(sample.len() + 2) {
-            assert line_cursor_advance(mut lc_cur, sample, off) == blood.drive_core.byte_to_line_col(sample, off)
+        // 14. Inverse-direction guarded evidence: removing `.into_vec()` on an unselected `Bytes`
+        //     producer must not silently flip `cli.Value` or an unselected trait `impl` from
+        //     `Vec<u8>` back to `Bytes`.
+        let ws27 = "${tmp.path}/ws27"
+        write_synthetic_bytes_std(ws27)
+        b2b_put(ws27, "app/other/prod.blood", api15)
+        let inv_cli = "namespace app\npub fn classify<T: cli.Value>(x: T) -> u64 { let _ = x; T.tag() }\npub fn run() -> u64 { classify(app.mk().into_vec()) }\n"
+        let inv_cli_off = inv_cli.find_sub_in(0, inv_cli.len(), "classify(app.mk().into_vec())") ?? 0
+        assert inv_cli_off > 0
+        b2b_put(ws27, "app/api/use.blood", inv_cli)
+        let ws27_base = workspace_issues(mut disk, ws27, db)
+        if ws27_base != "" { assert "ws27 baseline issues: $ws27_base" == "" }
+        let r27 = run_bytes_to_vec_pass(mut disk, ws27, db, .Commit, ["app/api"], .Compact)
+        if !(r27.code == 1 && r27.text.contains("app/api/use.blood:3:") && r27.text.contains("cli.Value") && r27.text.contains("(offset $inv_cli_off)")) {
+            assert "ws27 cli want=$inv_cli_off code=${r27.code}: ${r27.text}" == ""
         }
+        assert std.sys.Fs.read_text("$ws27/app/api/use.blood")? == inv_cli
+        b2b_put(ws27, "app/other/tag.blood", tag_impls)
+        let inv_tag = "namespace app\npub fn run() -> u64 { app.mk().into_vec().mark() }\n"
+        b2b_put(ws27, "app/api/use.blood", inv_tag)
+        let r27_tag = run_bytes_to_vec_pass(mut disk, ws27, db, .Commit, ["app/api"], .Compact)
+        if !(r27_tag.code == 1 && r27_tag.text.contains("app/api/use.blood:2:") && r27_tag.text.contains("app.Tag")) {
+            assert "ws27 tag code=${r27_tag.code}: ${r27_tag.text}" == ""
+        }
+        assert std.sys.Fs.read_text("$ws27/app/api/use.blood")? == inv_tag
+
+        // 15. Existing workspace store (`.RequireExisting`) supports holding the baseline read open
+        //     while preparing the candidate read.
+        let ws28 = "${tmp.path}/ws28"
+        let warm_db = "${tmp.path}/warm_db"
+        write_synthetic_bytes_std(ws28)
+        b2b_put(ws28, "app/lib.blood", "namespace app\npub fn mk() -> std.bytes.Bytes { std.bytes.Bytes.new() }\n")
+        let .Ok(wid) = resolve_rewrite_identity(.ReadOnly) else { assert false; return }
+        let wslib = QueryStd {}
+        let wsprof = blood.drive_core.RunProfile.off()
+        assert qv2_run(b2b_inv(warm_db, .Check { names: [] }), ws28, mut wslib, wid, mut wsprof)?.code == 0u8
+        assert admit_has_head(k2_store_dir(warm_db)) is .Ok(true)
+        let r28 = run_bytes_to_vec_pass(mut disk, ws28, warm_db, .Commit, ["app"], .Compact)
+        if r28.code != 0 { assert "ws28 warm code=${r28.code}: ${r28.text}" == "" }
+        assert std.sys.Fs.read_text("$ws28/app/lib.blood")?.contains("Vec.new<u8>()")
     }
 }
