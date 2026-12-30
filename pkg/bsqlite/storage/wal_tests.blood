@@ -505,3 +505,131 @@ test "count_cells memo keeps WAL snapshot isolation, warms hits, and bypasses un
         assert connection_int(mut a, "SELECT count(*) FROM t")? == 161
     }
 }
+
+test "wal reader pins slot 0 when fully backfilled and does not block FULL, RESTART, or TRUNCATE" {
+    provide { std.sys.MemFs } {
+        let w = Database.open_writer("/slot0.db", "/")?
+        defer Database.close(move w)
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB); BEGIN;"
+        for i in 0..40u64 { seed.push(" INSERT INTO t VALUES(${i}, zeroblob(180));") }
+        seed.push(" COMMIT")
+        let _ = w.exec(seed)?
+
+        // Before checkpoint (backfill < end), a reader takes a positive slot.
+        let r = Database.open("/slot0.db")?
+        defer Database.close(move r)
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+        let .Live(pre_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert pre_pin.slot is .Positive
+        assert pre_pin.published.end > 0
+        assert pre_pin.backfill < pre_pin.published.end
+
+        // A complete PASSIVE checkpoint sets nBackfill == mxFrame without resetting mxFrame.
+        let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+
+        // A SharedWriter keeps a positive slot (RequireWal) so its WalState stays populated.
+        let w2 = Database.open_writer("/slot0.db", "/")?
+        defer Database.close(move w2)
+        let .Live(w2_pin) = w2.session.pager.lease.guard else { fail Error.Busy }
+        assert w2_pin.slot is .Positive
+        assert w2_pin.backfill == w2_pin.published.end
+        assert connection_int(mut w2, "SELECT count(*) FROM t")? == 40
+
+        // Refreshing the existing reader on the same published header transitions from
+        // .Positive to .Zero and drops its WAL frame map so it reads main only.
+        let _ = r.exec("BEGIN")?
+        let .Live(r_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert r_pin.slot is .Zero
+        assert r_pin.published == pre_pin.published
+        assert r_pin.backfill == r_pin.published.end
+        let .Wal(r_log) = r.session.pager.snap.base else { fail Error.Corrupt }
+        assert r_log.committed.frames == 0
+
+        // A freshly opened reader also pins slot 0 and bypasses the WAL.
+        let r_fresh = Database.open("/slot0.db")?
+        defer Database.close(move r_fresh)
+        let _ = r_fresh.exec("BEGIN")?
+        let .Live(rf_pin) = r_fresh.session.pager.lease.guard else { fail Error.Busy }
+        assert rf_pin.slot is .Zero
+        assert rf_pin.published.end == pre_pin.published.end
+
+        // FULL, RESTART, and TRUNCATE do not wait on slot-0 readers once fully backfilled.
+        let _ = w.exec("PRAGMA wal_checkpoint(FULL)")?
+        let _ = w.exec("PRAGMA wal_checkpoint(RESTART)")?
+        let _ = w.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert std.sys.Fs.read("/slot0.db-wal")?.len() == 0
+
+        // Both slot-0 readers still scan all uncached pages cleanly from main after TRUNCATE.
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+        assert connection_int(mut r_fresh, "SELECT sum(k) FROM t")? == 780
+
+        // New commits still cannot be backfilled into main while slot 0 is held.
+        let _ = w.exec("INSERT INTO t VALUES(99, zeroblob(180))")?
+        assert (try w.exec("PRAGMA wal_checkpoint(FULL)")) is .Err(.Busy)
+        assert (try w.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+        let p_res = w.query("PRAGMA wal_checkpoint(PASSIVE)")?
+        assert p_res.cell(0, 2) is .Some(.Int(0))
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+
+        // Releasing both readers lets the next read observe row 99 on a positive slot.
+        let _ = r.exec("COMMIT")?
+        let _ = r_fresh.exec("COMMIT")?
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
+        let .Live(post_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert post_pin.slot is .Positive
+
+        // Direct TRUNCATE on a non-empty backfilled WAL (frames > 0, no prior RESTART)
+        // also succeeds while a reader holds slot 0, and repeated reads keep slot 0 warm.
+        let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
+        let snap_before = r.session.pager.snap.id
+        let _ = r.exec("BEGIN")?
+        assert r.session.pager.snap.id == snap_before
+        let .Live(re_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert re_pin.slot is .Zero
+        assert re_pin.published.end > 0
+        let _ = w.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert std.sys.Fs.read("/slot0.db-wal")?.len() == 0
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
+        let _ = r.exec("COMMIT")?
+    }
+}
+
+test "wal pin_live falls back to positive slot when slot 0 is busy on a backfilled WAL" {
+    provide { std.sys.MemFs } {
+        let b = published_three()
+        b.put_u32_le(GUARD_SHM_BACKFILL, 3)
+        b.put_u32_le(GUARD_SHM_ATTEMPTED, 3)
+        std.sys.Fs.write("/bf-shm", test_bytes(b.view_of()))?
+
+        let fd = std.sys.Fs.open("/bf-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        let peer = std.sys.Fs.open("/bf-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move peer)
+
+        // Read-only rights can still pin slot 0 when fully backfilled without writing a mark.
+        let p0 = pin_live(fd, .ReadOnly, .None, .AllowBypass)?
+        assert p0.slot is .Zero
+        assert p0.published.end == 3
+        assert p0.backfill == 3
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK, len: 1 })?
+
+        // RequireWal stays on a positive slot even when nBackfill == mxFrame.
+        let pw = pin_live(fd, .ReadWrite, .None, .RequireWal)?
+        assert pw.slot == .Positive(1, 3)
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+
+        // When slot 0 is exclusively held, AllowBypass falls through to a positive slot.
+        assert guard_try_lock(peer, .RangeExclusive { start: GUARD_WAL_READ_LOCK, len: 1 })?
+        let pf = pin_live(fd, .ReadWrite, .None, .AllowBypass)?
+        assert pf.slot == .Positive(1, 3)
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+        std.sys.Fs.lock(peer, .RangeUnlock { start: GUARD_WAL_READ_LOCK, len: 1 })?
+
+        // Partial backfill (2 < 3) must never bypass onto slot 0.
+        guard_write_u32(peer, GUARD_SHM_BACKFILL, 2)?
+        let pp = pin_live(fd, .ReadWrite, .None, .AllowBypass)?
+        assert pp.slot == .Positive(1, 3)
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+    }
+}
