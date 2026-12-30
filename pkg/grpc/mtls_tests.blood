@@ -62,8 +62,8 @@ priv fn test_pki(hosts: [str]) -> TestPki needs { std.sys.Clock } fails { tls.Ce
 @derive(Copy)
 priv enum TlsCase { Required, Optional, ServerOnly, Http1, Stalled, Entropy }
 
-priv fn TestPki.server_config(p: TestPki, which: TlsCase) -> tls.TlsServer
-    fails { tls.CertWriteError, tls.ServerConfigError } {
+priv fn TestPki.server_config(p: TestPki, which: TlsCase) -> tls.Server needs { tls.Tls }
+    fails { tls.CertWriteError, tls.ServerConfigError, tls.Error } {
     let client_auth: Option<tls.ClientAuth> = match which {
         .ServerOnly => .None,
         .Optional => .Some(.Optional { roots: p.roots.clone() }),
@@ -73,7 +73,7 @@ priv fn TestPki.server_config(p: TestPki, which: TlsCase) -> tls.TlsServer
     defer std.crypto.Wipe.wipe_in_place(mut key)
     let names: Vec<str> = if which is .ServerOnly { [SVC_NAME] } else { [] }
     let id = tls.ServerIdentity.from_pem(p.server, key, move names)?
-    tls.TlsServer.from_config(tls.ServerConfig {
+    tls.Tls.open_server(tls.ServerConfig {
         identities: [id], client_auth,
         fallback: if which is .ServerOnly { .None } else { .Some(0) },
         alpn: if which is .Http1 { ["http/1.1", "h2"] } else { ["h2"] },
@@ -123,7 +123,7 @@ priv layer PeerApp(leaf: Vec<u8>): App needs { std.sys.Fs } {
 }
 
 priv fn mtls_echo(p: TestPki, port: u16, routed: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let config = p.channel(port)?.with_expected_uri_sans([SVC_URI])?
     let target = if routed { config.with_authority("svc.virtual:9090")? } else { move config }
     let ch = Channel.open_mtls(move target, p.identity()?)?
@@ -141,7 +141,7 @@ priv enum BadPeer { Absent, Untrusted, WrongUri }
 
 // TLS 1.3 may report a client-auth failure only on the first RPC, after the client Finished.
 priv fn rejected_peer(p: TestPki, port: u16, which: BadPeer)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let uri = if which is .WrongUri { "spiffe://example.internal/ns/app/sa/SVC" } else { SVC_URI }
     let config = p.channel(port)?.with_expected_uri_sans([uri])?
     let result = match which {
@@ -160,7 +160,7 @@ priv fn rejected_peer(p: TestPki, port: u16, which: BadPeer)
 }
 
 priv fn anonymous_echo(p: TestPki, port: u16, dns: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let config = p.channel(port)?
     let target = if dns { move config } else { config.with_expected_uri_sans([SVC_URI])? }
     let ch = Channel.open(move target)?
@@ -174,7 +174,7 @@ priv fn test_tcp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Status } 
 }
 
 priv fn stalled_peer(p: TestPki, port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let start = std.sys.Clock.now()
     let idle = http.Socket.from_fd(test_tcp(port)?) ?? fail Status.internal("idle socket")
     defer idle.close()
@@ -186,7 +186,7 @@ priv fn stalled_peer(p: TestPki, port: u16)
 }
 
 priv fn http1_client(p: TestPki, port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Status } {
     let deadline = http.read_deadline(std.sys.Clock.now(), 4_000)
     let identity = p.identity()?
     let fd = test_tcp(port) catch { err => { identity.wipe(); fail err } }
@@ -197,7 +197,7 @@ priv fn http1_client(p: TestPki, port: u16)
         server_name: .Dns { name: SVC_NAME }, roots: p.roots.clone(), alpn: ["http/1.1", "h2"],
         expected_uri_sans: [SVC_URI], client_identity: .Some(identity),
     }
-    let hs = tls.io.Handshake.client_manual(move settings, move fd, test_key(8), std.sys.Clock.wall())
+    let hs = tls.io.Handshake.client_manual(move settings, move fd, test_key(8), std.sys.Clock.wall()) ?? fail Status.internal("TLS client")
     let socket = http.Socket.handshake(move hs, deadline) ?? fail Status.internal("handshake")
     defer socket.close()
     tt_check(socket.alpn() == .Some("http/1.1") && socket.peer_cert_der() is .None)?
@@ -206,7 +206,7 @@ priv fn http1_client(p: TestPki, port: u16)
 }
 
 priv fn reject_mixed_alpn(p: TestPki, port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let config = p.channel(port)?.with_expected_uri_sans([SVC_URI])?
     let settings = channel_tls_config(config, .Some(p.identity()?)) ?? fail Status.internal("client settings")
     settings.alpn = ["http/1.1", "h2"]
@@ -233,7 +233,7 @@ priv layer SeedFailure: std.sys.Random {
 }
 
 priv fn entropy_recovery(p: TestPki, port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let config = p.channel(port)?.with_expected_uri_sans([SVC_URI])?
     let ch = Channel.open_mtls(move config, p.identity()?)?
     defer ch.close()
@@ -252,7 +252,7 @@ priv fn entropy_recovery(p: TestPki, port: u16)
 }
 
 priv fn tls_cases(p: TestPki, port: u16, which: TlsCase)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     match which {
         .Required => {
             rejected_peer(p, port, .Absent)?
@@ -278,15 +278,15 @@ priv fn tls_cases(p: TestPki, port: u16, which: TlsCase)
 }
 
 priv fn managed_tls(which: TlsCase)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs }
-    fails { tls.CertWriteError, tls.CertRejected, tls.ServerConfigError, std.sys.IoError, Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, tls.Tls }
+    fails { tls.Error, tls.CertWriteError, tls.CertRejected, tls.ServerConfigError, std.sys.IoError, Status } {
     let hosts: Vec<str> = if which is .ServerOnly { [SVC_NAME] } else { [] }
     let p = test_pki(hosts)?
     let server = p.server_config(which)?
     let config = ServerConfig {
         handshake_timeout_ms: if which is .Stalled { 500 } else { 5_000 }, poll_slice_ms: 5_000,
     }
-    let (bound, handle) = BoundServer.bind(move config) catch { err => { server.close(); fail err } }
+    let (bound, handle) = BoundServer.bind(move config) catch { err => { tls.Tls.close_server(move server); fail err } }
     defer handle.release()
     let control = handle.share()
     defer control.release()
@@ -310,35 +310,35 @@ priv fn managed_tls(which: TlsCase)
 }
 
 test "mTLS required rejects absent, untrusted and wrong URI peers before origin and routed RPCs" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         managed_tls(.Required)?
     }
 }
 
 test "mTLS optional distinguishes absent, untrusted and verified client certificates" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         managed_tls(.Optional)?
     }
 }
 
 test "server-only TLS checks the SNI override against a DNS SAN instead of the dial IP" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         managed_tls(.ServerOnly)?
     }
 }
 
 test "mixed ALPN selecting HTTP/1.1 fails on managed TLS and h2 dial but h2 still works" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         managed_tls(.Http1)?
     }
 }
 
 test "a silent handshake expires independently of live mTLS traffic and the poll slice" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         managed_tls(.Stalled)?
     }
@@ -358,8 +358,8 @@ impl ServerHandler for PeerHandler {
 @derive(Copy)
 priv enum SocketCase { Service, Handler, RejectHttp1, AllowHttp1, Raw }
 
-priv fn accept_peer(listener: std.os.Fd, server: tls.TlsServer, leaf: [u8], which: SocketCase) -> bool
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn accept_peer(listener: std.os.Fd, server: tls.Server, leaf: [u8], which: SocketCase) -> bool
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let fd = std.sys.Net.accept(listener) ?? return false
     let end = http.read_deadline(std.sys.Clock.now(), 5_000)
     let now = std.sys.Clock.wall()
@@ -368,14 +368,14 @@ priv fn accept_peer(listener: std.os.Fd, server: tls.TlsServer, leaf: [u8], whic
         std.sys.Net.set_nonblocking(fd, true) catch {
             std.sys.IoError => { std.sys.Net.close_quiet(move fd); return false },
         }
-        let hs = tls.io.Handshake.server_manual_at(server, move fd, test_key(9), now)
+        let hs = tls.io.Handshake.server_manual(server, move fd, test_key(9), now) ?? return false
         let socket = http.Socket.handshake(move hs, end) ?? return false
         defer socket.close()
         let .Some(der) = socket.peer_cert_der() else { return false }
         return std.bytes.eq(der, leaf)
     }
     if which is .AllowHttp1 {
-        let peer = http.accept_tls_at(move fd, server, h2, now, end) ?? return false
+        let peer = http.accept_tls(move fd, server, h2, end) ?? return false
         match move peer {
             .Http1(socket) => {
                 defer socket.close()
@@ -385,7 +385,7 @@ priv fn accept_peer(listener: std.os.Fd, server: tls.TlsServer, leaf: [u8], whic
             .Http2(socket) => { socket.close(); return false },
         }
     }
-    let socket = match (try http.H2Socket.accept_tls(move fd, server, h2, now, end)) {
+    let socket = match (try http.H2Socket.accept_tls(move fd, server, h2, end)) {
         .Ok(socket) => socket,
         .Err(err) => return which is .RejectHttp1 && err is .Tls(.Protocol { rule: .NoApplicationProtocol, .. }),
     }
@@ -406,11 +406,11 @@ priv fn accept_peer(listener: std.os.Fd, server: tls.TlsServer, leaf: [u8], whic
 }
 
 test "accepted TLS sockets expose the verified leaf to both RPC drivers and split HTTP protocols" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         let p = test_pki([])?
         let server = p.server_config(.Http1)?
-        defer server.close()
+        defer tls.Tls.close_server(move server)
         let listener = http.listen_on(http.LOOPBACK, 0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -432,7 +432,7 @@ test "accepted TLS sockets expose the verified leaf to both RPC drivers and spli
 }
 
 test "TLS channel settings fail closed on h2c, invalid names and empty URI SANs" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let p = test_pki([])?
         let clear = ChannelConfig.cleartext("127.0.0.1", 80)?
         assert (try clear.with_sni(SVC_NAME)) is .Err(Status { code: .InvalidArgument, .. })
@@ -462,7 +462,7 @@ priv layer MissingEntropy: std.sys.Random {
 }
 
 test "TLS identity is consumed on nonce, policy, server name and ALPN refusals" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, WrongNonceLen(7) } {
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, WrongNonceLen(7) } {
         let p = test_pki([])?
         match try Channel.open_mtls(p.channel(443)?, p.identity()?) {
             .Err(status) => assert status.message == "random source unavailable",
@@ -503,12 +503,12 @@ test "TLS identity is consumed on nonce, policy, server name and ALPN refusals" 
 }
 
 test "run_tls releases the listener and TLS server on invalid buffered mode" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+    provide { tls.Unaudited, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
         std.sys.MemFs, PeerApp([]) } {
         let p = test_pki([])?
         let server = p.server_config(.Required)?
         let config = ServerConfig { h2: http.H2Config {} }
-        let (bound, handle) = BoundServer.bind(move config) catch { err => { server.close(); fail err } }
+        let (bound, handle) = BoundServer.bind(move config) catch { err => { tls.Tls.close_server(move server); fail err } }
         defer handle.release()
         assert (try bound.run_tls(move server)) is .Err(std.sys.IoError { kind: .Invalid, .. })
         assert handle.is_done()
@@ -516,13 +516,13 @@ test "run_tls releases the listener and TLS server on invalid buffered mode" {
 }
 
 test "a transient seed failure drops only the second peer and preserves an active mTLS RPC" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Unaudited, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         managed_tls(.Entropy)?
     }
 }
 
-priv fn check_handshake_timer(move hs: tls.io.Handshake, end: u64, start: u64) needs { std.sys.Net } {
+priv fn check_handshake_timer(move hs: tls.io.Handshake, end: u64, start: u64) needs { std.sys.Net, tls.Tls, std.test.Asserts } {
     let pending = if end == start { move hs } else {
         match handshake_until(move hs, end, end - 1) {
             .Some(.Waiting(next)) => next,
@@ -538,10 +538,10 @@ priv fn check_handshake_timer(move hs: tls.io.Handshake, end: u64, start: u64) n
 }
 
 test "handshake timers expire at the exact nanosecond and saturate for large budgets" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { tls.Unaudited, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let p = test_pki([])?
         let server = p.server_config(.Required)?
-        defer server.close()
+        defer tls.Tls.close_server(move server)
         provide { TlsAcceptor(server) } {
             let start: u64 = 900_000
             for timeout in [0u64, 1, std.u64.MAX] {

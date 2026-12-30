@@ -19,7 +19,7 @@ target/bproto check --grpc --proto-path schema --out src/generated v1/service.pr
 
 Operands are relative to `--proto-path`; `--out` gets deterministic `.pb.blood`, `.grpc.blood` and `bproto.manifest`. See [`apps/bproto/README.md`](../../apps/bproto/README.md) for CLI, safety and exit codes.
 
-**Deps.** Generated messages use `proto`; service sidecars use `grpc` and `proto`; methods carry `needs { std.sys.Net, std.sys.Poll, std.sys.Clock }`. Run `blood pkg add proto` and `blood pkg add grpc`. The second changes nothing at first and prints the `Dep` and `Grant` lines it needs. Paste those into the `deps` and `grants` lists in `package.blood` (in a workspace, `grants` go in `workspace.blood`), then run `blood pkg lock`. Packages in this repository use `Dep { name: "grpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }` and `Dep { name: "proto", caps: [] }`. A package that sets its own `caps` needs those six there too. Add `http`, `tls`, `tls.io` (pure Blood, no `allow_ffi: true`) only when wiring sockets/TLS; `ffi: Ffi {}` is only for native FFI. `bproto` is the generator, not a runtime dependency.
+**Deps.** Generated messages use `proto`; service sidecars also use `grpc` and `tls`. Methods that drive sockets carry `needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }`. Declare `Dep { name: "tls", source: .Blood, caps: [.Fs] }` alongside `grpc` and `proto`, remove any redundant transitive grant for `tls`, and run `blood pkg lock`. The generator is not a runtime dependency.
 
 ## Typed client
 
@@ -33,7 +33,7 @@ let client = buildlog.v1.BuildLogClient.new(move channel)
 defer buildlog.v1.BuildLogClient.close(move client)
 ```
 
-Functions using these calls declare the named services; the app wires host layers with `provide`.
+Functions using these calls declare the named services; the app wires host layers with `provide`. Cleartext-only apps provide `tls.Disabled`; TLS apps provide their TLS implementation.
 
 **Unary.** `<method>` returns reply; `<method>_with` takes `CallOptions`; `_reply`/`_reply_with` return `grpc.TypedUnary<T>` (`value`, `headers`, `trailers`). Exactly one response message; zero/multiple fail `Internal`; decode failure maps to `Internal("invalid response message")`; server/transport statuses propagate unchanged.
 
@@ -59,7 +59,7 @@ uncommitted reply when a hook returns late. Clean up state on finish or cancella
 let (server, handle) = grpc.BoundServer.bind(grpc.ServerConfig {})?
 defer handle.release()
 let port = handle.port()
-provide { Files } { server.run()? }
+provide { tls.Disabled, Files } { server.run()? }
 ```
 
 `grpc.ServerConfig` defaults to loopback and port zero (an ephemeral port). Configure
@@ -69,14 +69,16 @@ provide { Files } { server.run()? }
 on that loop. Key shared streaming state by `(call.conn_id(), call.id())`: connection
 IDs start at one, but stream IDs repeat across connections.
 
-For TLS 1.3, `server.run_tls(move tls_server)?` consumes both servers, requires ALPN
+For TLS 1.3, use one `tls.Tls` layer around both `tls.Tls.open_server(move config)`
+and `server.run_tls(move tls_server)?`. The latter consumes both servers, requires ALPN
 `h2` and applies `handshake_timeout_ms` (10,000 by default) per connection. Set
 `tls.ServerConfig.client_auth` to `.Some(.Required { roots })` for mTLS or
 `.Some(.Optional { roots })` to also allow anonymous clients. Both policies reject
 invalid client certificates. In either RPC driver, `call.peer_cert_der()` borrows the
 verified client leaf, if present. `peer_sans()` and `peer_uri_sans()` return owned
 RFC 5280 names in certificate order, or empty lists without a verified certificate.
-The application decides which identities are authorized.
+The application decides which identities are authorized. `run_tls` uses wall time to
+validate certificates, independently of the monotonic handshake budget.
 
 Borrow the `grpc.ServerHandle` from a sibling task or use `share()` and release each
 owned handle. `shutdown()` wakes the loop; `wait()` or `wait_timeout(ns)` waits for
@@ -87,7 +89,7 @@ For blocking effects, accept sockets yourself and drive one `grpc.ServiceConnect
 per `PoolTasks` task. Wrap an accepted streaming `http.H2Socket` with
 `grpc.ServiceConnection.new(move socket)` and provide the layer around `poll(until)`
 and `close()`. Poll until `is_closed()` and always close. Pass explicit limits and a
-unique third argument when sharing state across connections (default ID zero).
+unique third argument when sharing state across connections (default ID zero). `poll` and `close` declare `tls.Tls`; provide `tls.Disabled` for cleartext-only drivers.
 
 ## Server handlers and lifecycle
 
@@ -108,11 +110,11 @@ while !conn.is_closed() {
 conn.close()
 ```
 
-With the trait driver, the app owns the listener, accept loop, TLS identity and connection table. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.Tls.open_server(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.H2Socket.accept_tls(move fd, server, http.H2Config.streaming(), deadline)`; h2c uses `http.H2Socket.accept(fd, http.H2Config.streaming())`.
+With the trait driver, the app owns the listener, accept loop, TLS identity and connection table. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.Tls.open_server(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.H2Socket.accept_tls(move fd, server, http.H2Config.streaming(), deadline)` and `tls.Tls.close_server(move server)` after the last accept; h2c uses `http.H2Socket.accept(move fd, http.H2Config.streaming())`.
 
 ## Configuration
 
-`pkg/tls` is pre-alpha and unaudited. For mTLS, pass a `tls.ClientIdentity` at open,
+`pkg/tls` is pre-alpha and unaudited. For mTLS, provide `tls.Tls` and pass a `tls.ClientIdentity` at open,
 not to the configuration builder. The channel consumes it even on failure.
 
 ```blood

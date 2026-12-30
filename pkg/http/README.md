@@ -190,6 +190,17 @@ Call `socket.next(deadline)` until streams complete; match replies by stream ID.
 
 `H2Socket.accept(move fd, config)` serves clear listeners. For TLS open a `tls.Server` via `tls.Tls.open_server` with `alpn: ["h2", "http/1.1"]` and call `http.accept_tls(move fd, server, config, deadline)`: `Negotiated.Http1` owns an `H1Server` whose `serve(mut handler, config)` runs HTTP/1.1 and closes the peer; `Negotiated.Http2` owns an `H2Socket` whose `respond(stream, move reply)` plus flush answers requests.
 
+Use `H2Socket.accept_tls(move fd, server, config, deadline)` for h2 only. Both TLS
+acceptors use the current wall time to verify requested client certificates and the
+monotonic deadline for I/O. `Socket`, `H1Server` and `H2Socket` expose `peer_cert_der()`
+only for a verified client leaf. Keep the same `tls.Tls` provider around the listener
+and its peers; release the listener with `tls.Tls.close_server(move server)`.
+
+`H2Socket.connect_tls` consumes a `tls.ClientConfig` for HTTPS, including any client
+identity and expected URI SANs. A nonempty ALPN list must include `h2`. Before opening
+the first request, `set_authority` can select a virtual host without changing the dial
+address, SNI or certificate checks.
+
 ### Incremental full-duplex streaming is opt-in
 
 `H2Config { mode: .Streaming }` (or `H2Config.streaming()`: 4 MiB + 64 KiB stream window, 16 MiB connection window) switches from the default `.Buffered` mode. `H2Conn.receive_stream`/`H2Socket.next_stream` emit `H2StreamEvent` values. Both expose `open_stream`, `send_headers`, `send_continue`, `expects_continue`, `send_data`, `send_trailers`, `release_stream_capacity` and `reset`. Streaming servers using `receive_stream`, `H2Socket.poll_stream` or `H2Socket.next_stream` defer `Expect: 100-continue` until the caller sends `100 Continue`; `receive_grpc` retains automatic `100 Continue`. Received request content bytes or `END_STREAM` cancel the pending expectation and make `send_continue` fail, so a final response does not reset that request stream; empty or padding-only nonterminal `DATA` frames leave it pending. While it remains pending, committing a final response's `END_STREAM` without `100 Continue` reserves a `max_resets` slot before emitting (refunded if request content, peer completion or `RST_STREAM` arrives before a stalled `END_STREAM` drains) and appends `RST_STREAM(NO_ERROR)` after `END_STREAM`; exhaustion queues `GOAWAY(ENHANCE_YOUR_CALM)` and aborts the connection. Connection credit returns on frame acceptance; stream credit waits for `release_stream_capacity` to emit WINDOW_UPDATE. `poll_stream(deadline)` returns `H2Poll.Event`, `.Progress`, `.Timeout` or `.Eof`; a read `.Timeout` is non-terminal, write failures are terminal.

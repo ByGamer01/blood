@@ -317,7 +317,7 @@ pub fn ServiceConnection.is_closed(c: ServiceConnection) -> bool { c.wire.failed
 
 /// A stream fault resets just that RPC. A transport failure is terminal for the caller.
 priv fn ServiceConnection.step(mut c: ServiceConnection, until: u64) -> http.H2Poll
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError } {
     try { c.wire.socket.poll_stream(until)? } catch {
         http.H2Error { stream, code } => {
             if stream == 0 { return .Eof }
@@ -330,7 +330,7 @@ priv fn ServiceConnection.step(mut c: ServiceConnection, until: u64) -> http.H2P
 
 /// Advance one socket event. Allow a minimum 1 ms I/O budget to flush pending responses.
 pub fn ServiceConnection.poll(mut c: ServiceConnection, wait_until: u64)
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if c.is_closed() { return }
     let now = std.sys.Clock.now()
     let next = c.streams.sweep(mut c.wire, now)
@@ -367,7 +367,7 @@ pub fn ServiceConnection.poll(mut c: ServiceConnection, wait_until: u64)
 
 /// Notify any remaining calls before releasing the socket.
 pub fn ServiceConnection.close(move c: ServiceConnection)
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     c.streams.disconnect()
     let ServiceConnection { wire, .. } = move c
     let ServiceSocket { socket, .. } = move wire
@@ -521,13 +521,14 @@ priv layer ClearAcceptor: SvcAcceptor {
     fn start(move fd: std.os.Fd, now_ns: u64, timeout_ms: u64) -> SvcTransport { .Clear(move fd) }
 }
 
-priv layer TlsAcceptor(server: tls.TlsServer): SvcAcceptor needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv layer TlsAcceptor(server: tls.Server): SvcAcceptor needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
     fn start(move fd: std.os.Fd, now_ns: u64, timeout_ms: u64) -> SvcTransport fails { std.sys.IoError } {
         let seed = handshake_seed() catch {
             err => { std.sys.Net.close_quiet(move fd); fail err },
         }
-        let hs = tls.io.Handshake.server_manual_at(server, move fd, seed, std.sys.Clock.wall())
-        std.mem.volatile_zero(mut seed)
+        defer std.mem.volatile_zero(mut seed)
+        let hs = tls.io.Handshake.server_manual(server, move fd, seed, std.sys.Clock.wall())
+            ?? fail std.sys.io(.Invalid, "TLS accept")
         .Handshaking { hs, deadline_ns: now_ns.saturating_add(timeout_ms.saturating_mul(1_000_000)) }
     }
 }
@@ -548,7 +549,7 @@ priv struct ServiceSlot {
     want_write: bool,
 }
 
-priv fn SvcTransport.close(move t: SvcTransport) needs { std.sys.Net } {
+priv fn SvcTransport.close(move t: SvcTransport) needs { std.sys.Net, tls.Tls } {
     match move t {
         .Clear(fd) => std.sys.Net.close_quiet(move fd),
         .Handshaking { hs, .. } => hs.close(),
@@ -558,7 +559,7 @@ priv fn SvcTransport.close(move t: SvcTransport) needs { std.sys.Net } {
 }
 
 priv fn ServiceSlot.close(move s: ServiceSlot, mut poll: std.sys.Poller)
-    needs { App, std.sys.Net, std.sys.Poll } {
+    needs { App, std.sys.Net, std.sys.Poll, tls.Tls } {
     if !(s.transport is .Closed) { rc_deregister(mut poll, s.raw_fd) }
     s.streams.disconnect()
     let ServiceSlot { transport, .. } = move s
@@ -568,7 +569,7 @@ priv fn ServiceSlot.close(move s: ServiceSlot, mut poll: std.sys.Poller)
 /// Enforce only the slot's absolute deadline. Converting either time to milliseconds
 /// could expire a peer early. Both timeout and handshake failure consume the socket.
 priv fn handshake_until(move hs: tls.io.Handshake, deadline_ns: u64, now: u64) -> Option<tls.io.Drive>
-    needs { std.sys.Net } {
+    needs { std.sys.Net, tls.Tls } {
     if now >= deadline_ns { hs.close(); return .None }
     (try hs.advance()).ok()
 }
@@ -576,7 +577,7 @@ priv fn handshake_until(move hs: tls.io.Handshake, deadline_ns: u64, now: u64) -
 /// Advancing the handshake can close the descriptor. Detach first so no stale registration
 /// survives and only rearm while we still own the socket.
 priv fn ServiceSlot.handshake(mut s: ServiceSlot, mut poll: std.sys.Poller, now: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let current = move s.transport
     match move current {
         .Handshaking { hs, deadline_ns } => {
@@ -611,7 +612,7 @@ priv fn ServiceSlot.buffered(s: ServiceSlot) -> bool {
     false
 }
 
-priv fn ServiceSlot.read(mut s: ServiceSlot, buffered: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn ServiceSlot.read(mut s: ServiceSlot, buffered: bool) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let current = move s.transport
     match move current {
         .Clear(fd) => {
@@ -645,7 +646,7 @@ priv fn ServiceSlot.queued(s: ServiceSlot) -> u64 {
     plain
 }
 
-priv fn service_tls_flush(mut stream: tls.io.Stream, output: [u8], mut at: u64) -> RcFlush needs { std.sys.Net } {
+priv fn service_tls_flush(mut stream: tls.io.Stream, output: [u8], mut at: u64) -> RcFlush needs { std.sys.Net, tls.Tls } {
     if stream.wants_write() {
         match stream.flush() {
             .Pending => return .Blocked,
@@ -665,7 +666,7 @@ priv fn service_tls_flush(mut stream: tls.io.Stream, output: [u8], mut at: u64) 
     if at < output.len() || stream.wants_write() { .Blocked } else { .Drained }
 }
 
-priv fn ServiceSlot.flush(mut s: ServiceSlot) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn ServiceSlot.flush(mut s: ServiceSlot) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let before = s.queued()
     let current = move s.transport
     let flushed: RcFlush = match move current {
@@ -730,7 +731,7 @@ priv fn ServiceSlot.next(s: ServiceSlot, idle_ns: u64) -> u64 {
 /// Also run without an I/O event on timer expiry or to resume decoding buffered frames.
 priv fn ServiceSlot.advance(
     mut s: ServiceSlot, mut poll: std.sys.Poller, handle: ServerHandle, idle_ns: u64, readable: bool,
-) -> bool needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let now = std.sys.Clock.now()
     if now >= s.close_at || now >= s.stall_at { return false }
     let handshaking = s.transport is .Handshaking
@@ -772,13 +773,13 @@ priv struct ServiceLoop {
     idle_ns: u64,
 }
 
-priv fn ServiceLoop.close(move server: ServiceLoop) needs { App, std.sys.Net, std.sys.Poll } {
+priv fn ServiceLoop.close(move server: ServiceLoop) needs { App, std.sys.Net, std.sys.Poll, tls.Tls } {
     let ServiceLoop { poll, slots, .. } = move server
     for slot in move slots { slot.close(mut poll) }
     std.sys.Poll.close(mut poll) ?? ()
 }
 
-priv fn ServiceLoop.remove(mut server: ServiceLoop, i: u64) needs { App, std.sys.Net, std.sys.Poll } {
+priv fn ServiceLoop.remove(mut server: ServiceLoop, i: u64) needs { App, std.sys.Net, std.sys.Poll, tls.Tls } {
     let slot = server.slots.swap_remove(i) ?? return
     let _ = server.index.remove(slot.streams.conn_id)
     if i < server.slots.len() { server.index.insert(server.slots[i].streams.conn_id, i) }
@@ -786,7 +787,7 @@ priv fn ServiceLoop.remove(mut server: ServiceLoop, i: u64) needs { App, std.sys
 }
 
 priv fn ServiceLoop.accept_ready(mut server: ServiceLoop, listener: std.os.Fd, config: ServerConfig)
-    needs { SvcAcceptor, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { SvcAcceptor, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
     let retries: u64 = 0
     for _ in 0..RC_ACCEPT_BUDGET {
         let peer = match (try std.sys.Net.accept_nonblocking(listener)) {
@@ -835,7 +836,7 @@ priv fn ServiceLoop.accept_ready(mut server: ServiceLoop, listener: std.os.Fd, c
 }
 
 priv fn ServiceLoop.timers(mut server: ServiceLoop, handle: ServerHandle) -> u64
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let next = std.u64.MAX
     let i = server.slots.len()
     while i > 0 {
@@ -852,7 +853,7 @@ priv fn ServiceLoop.timers(mut server: ServiceLoop, handle: ServerHandle) -> u64
 }
 
 priv fn ServiceLoop.serve(mut server: ServiceLoop, listener: std.os.Fd, config: ServerConfig, handle: ServerHandle)
-    needs { SvcAcceptor, App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { SvcAcceptor, App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let slice = std.num.max(config.poll_slice_ms, 1u64).saturating_mul(1_000_000)
     let wake = http.OffloadWake.from_waker(server.poll.waker(std.sys.WAKE_TOKEN)?)
@@ -895,22 +896,22 @@ priv fn ServiceLoop.serve(mut server: ServiceLoop, listener: std.os.Fd, config: 
 /// Multiplex cleartext HTTP/2 on the caller's thread. Keep hooks short: blocking work stalls
 /// every connection on this loop. Use [[ServiceConnection]] for one task per connection.
 pub fn BoundServer.run(move s: BoundServer)
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
     defer s.close()
     provide { ClearAcceptor } { s.serve()? }
 }
 
 /// Multiplex TLS 1.3 connections with ALPN h2 and the supplied client authentication policy.
 /// Consumes the listener and TLS server even if configuration or startup fails.
-pub fn BoundServer.run_tls(move s: BoundServer, move server: tls.TlsServer)
-    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+pub fn BoundServer.run_tls(move s: BoundServer, move server: tls.Server)
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
     defer s.close()
-    defer server.close()
+    defer tls.Tls.close_server(move server)
     provide { TlsAcceptor(server) } { s.serve()? }
 }
 
 priv fn BoundServer.serve(s: BoundServer)
-    needs { SvcAcceptor, App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { SvcAcceptor, App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
     if !(s.config.h2.mode is .Streaming) { fail std.sys.io(.Invalid, "gRPC requires streaming HTTP/2") }
     std.sys.Net.set_nonblocking(s.listener, true)?
     let server = ServiceLoop {

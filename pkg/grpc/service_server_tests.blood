@@ -77,7 +77,7 @@ priv layer FileApp: App needs { std.sys.Fs, std.sys.Clock } {
 }
 
 priv fn exercise_unary(port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let ch = tt_channel(port)?
     defer ch.close()
     let metadata = Metadata.new()
@@ -90,7 +90,7 @@ priv fn exercise_unary(port: u16)
 }
 
 priv fn exercise_streams(port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let a = tt_channel(port)?
     defer a.close()
     let b = tt_channel(port)?
@@ -127,7 +127,7 @@ priv fn exercise_streams(port: u16)
 priv enum ServiceCase { Unary, Streams, Timeouts, Capacity, Shutdown, Window, Failure }
 
 priv fn run_service_case(which: ServiceCase, move config: ServerConfig)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, tls.Tls }
     fails { std.sys.IoError, Status } {
     let (server, handle) = BoundServer.bind(move config)?
     defer handle.release()
@@ -163,14 +163,14 @@ priv fn run_service_case(which: ServiceCase, move config: ServerConfig)
 }
 
 test "service bound port, effectful unary metadata, compression and linear cleanup" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         run_service_case(.Unary, ServerConfig { port: 0 })?
     }
 }
 
 test "service streams key state by connection and stream and isolate a reset" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         run_service_case(.Streams, ServerConfig {})?
         assert std.sys.Fs.read_text("/cancel-5")? == "reset"
@@ -189,7 +189,7 @@ test "channel authority accepts only a host with optional decimal port" {
 }
 
 priv fn check_deadlines(mut sock: http.H2Socket, port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError, http.H2Error, Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error, Status } {
     for path in ["/test/zero", "/test/open", "/test/slow"] {
         let headers = tt_request_headers(port, path, .None)
         headers.push(http.H2Field.new("grpc-timeout", if path == "/test/zero" { "0S" } else { "40m" }))
@@ -210,7 +210,7 @@ priv fn check_deadlines(mut sock: http.H2Socket, port: u16)
 }
 
 priv fn exercise_deadlines(port: u16) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     let url = http.parse_url("http://127.0.0.1:$port/") ?? return false
     let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
     let sock = http.H2Socket.connect(url, policy, tls.TrustStore.new(), http.H2Config.streaming(),
@@ -221,7 +221,7 @@ priv fn exercise_deadlines(port: u16) -> bool
 }
 
 test "service expires zero and open deadlines and replaces a slow hook's queued finish" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         run_service_case(.Timeouts, ServerConfig { poll_slice_ms: 5_000 })?
         assert !std.sys.Fs.exists("/cancel-1")?
@@ -231,7 +231,7 @@ test "service expires zero and open deadlines and replaces a slow hook's queued 
 }
 
 priv fn exercise_capacity(port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let first = tt_channel(port)?
     defer first.close()
     let (tx, rx) = first.bidi_stream("/test/live", CallOptions.default())?
@@ -250,14 +250,14 @@ priv fn exercise_capacity(port: u16)
 }
 
 test "service limits connections and expires idle sockets but not live calls" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         run_service_case(.Capacity, ServerConfig { max_connections: 1, idle_timeout_ms: 80 })?
     }
 }
 
 test "service connection drives effectful hooks on one accepted socket" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         let listener = http.listen_on(http.LOOPBACK, 0)?
         defer std.sys.Net.close_quiet(move listener)
@@ -273,7 +273,7 @@ test "service connection drives effectful hooks on one accepted socket" {
 }
 
 test "channel sends the virtual authority while dialing the configured loopback port" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let listener = http.listen_on(http.LOOPBACK, 0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -293,7 +293,7 @@ test "channel sends the virtual authority while dialing the configured loopback 
     }
 }
 
-priv fn serve_socket_once(listener: std.os.Fd) -> bool needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn serve_socket_once(listener: std.os.Fd) -> bool needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let peer = std.sys.Net.accept(listener) ?? return false
     let socket = http.H2Socket.accept(move peer, http.H2Config.streaming()) ?? return false
     let connection = ServiceConnection.new(move socket)
@@ -305,7 +305,7 @@ priv fn serve_socket_once(listener: std.os.Fd) -> bool needs { App, std.sys.Net,
 }
 
 priv fn exercise_shutdown(handle: ServerHandle)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let channel = tt_channel(handle.port())?
     defer channel.close()
     let (tx, rx) = channel.bidi_stream("/test/live", CallOptions.default())?
@@ -316,7 +316,7 @@ priv fn exercise_shutdown(handle: ServerHandle)
 }
 
 test "service shutdown wakes a long poll and cancels a live stream once" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         run_service_case(.Shutdown, ServerConfig { poll_slice_ms: 10_000 })?
         assert std.sys.Fs.read_text("/cancel-1")? == "closed"
@@ -324,7 +324,7 @@ test "service shutdown wakes a long poll and cancels a live stream once" {
 }
 
 test "service scope cancellation stops a server without connections" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, FileApp } {
         let (server, handle) = BoundServer.bind(ServerConfig { poll_slice_ms: 0 })?
         defer handle.release()
@@ -337,7 +337,7 @@ test "service scope cancellation stops a server without connections" {
 }
 
 test "service connection close cancels an unfinished request exactly once" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.MemFs } {
         let listener = http.listen(0)?
         defer std.sys.Net.close_quiet(move listener)
@@ -360,7 +360,7 @@ test "service connection close cancels an unfinished request exactly once" {
 }
 
 priv fn exercise_routed_deadline(port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Clock.TestControl }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Clock.TestControl, tls.Tls }
     fails { Status } {
     let config = ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips().with_authority("service.test")?
     let channel = Channel.open(move config)?
@@ -369,7 +369,7 @@ priv fn exercise_routed_deadline(port: u16)
 }
 
 test "channel authority keeps expired request DATA off the wire and preserves sibling credit" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live,
         std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Clock.Test.reset()
         let listener = http.listen(0)?
@@ -388,7 +388,7 @@ test "channel authority keeps expired request DATA off the wire and preserves si
 }
 
 priv fn exercise_hook_failure(port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { Status } {
     let ch = tt_channel(port)?
     defer ch.close()
     let result = try ch.unary("/test/fail", b"echo", CallOptions.default())
@@ -396,14 +396,14 @@ priv fn exercise_hook_failure(port: u16)
 }
 
 test "a hook failure replaces queued OK trailers after a committed message" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         run_service_case(.Failure, ServerConfig {})?
     }
 }
 
 priv fn service_client(port: u16, move config: http.H2Config) -> http.H2Socket
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { http.FetchError, http.BadUrl } {
     let url = http.parse_url("http://127.0.0.1:$port/")?
     let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
@@ -411,7 +411,7 @@ priv fn service_client(port: u16, move config: http.H2Config) -> http.H2Socket
 }
 
 priv fn exercise_window(port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
     fails { http.FetchError, http.BadUrl, http.H2Error, Status } {
     let config = http.H2Config.streaming()
     config.initial_stream_window = 10
@@ -450,7 +450,7 @@ priv fn exercise_window(port: u16)
 }
 
 test "idle timeout leaves a half-closed request alive while its response waits for credit" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         run_service_case(.Window, ServerConfig { idle_timeout_ms: 80 })?
     }
@@ -468,7 +468,7 @@ priv layer DeadlineApp: App needs { std.sys.Clock.TestControl } {
 }
 
 test "cancel crossing a sibling deadline expires both calls without losing the connection" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test,
         std.sys.Random.Live, DeadlineApp } {
         std.sys.Clock.Test.reset()
         let listener = http.listen(0)?
@@ -502,7 +502,7 @@ test "cancel crossing a sibling deadline expires both calls without losing the c
 }
 
 test "a terminal response error flushes GOAWAY before service disconnect" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.MemFs, FileApp } {
         let listener = http.listen(0)?
         defer std.sys.Net.close_quiet(move listener)
@@ -531,7 +531,7 @@ test "a terminal response error flushes GOAWAY before service disconnect" {
 }
 
 test "routed cancellation strips framed DATA but preserves sibling frames and reset" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let listener = http.listen(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -562,7 +562,7 @@ priv layer FallbackLookup: http.HostLookup {
 }
 
 test "authority override dials the next address after a refused connection" {
-    provide { FallbackLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { tls.Disabled, FallbackLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let listener = http.listen_on(http.LOOPBACK, 0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -580,7 +580,7 @@ test "authority override dials the next address after a refused connection" {
 }
 
 test "a cancelled scope stops an authority override dial" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
         std.tasks.Tasks = std.tasks.PoolTasks } {
         let url = http.Url { scheme: .Http, host: "127.0.0.1", port: 0, target: "/" }
         let config = ChannelConfig.cleartext_url(move url)?.with_private_ips().with_authority("service.test")?
@@ -595,7 +595,7 @@ test "a cancelled scope stops an authority override dial" {
 }
 
 test "a routed receive error flushes GOAWAY to the peer" {
-    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { tls.Disabled, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let listener = http.listen(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
