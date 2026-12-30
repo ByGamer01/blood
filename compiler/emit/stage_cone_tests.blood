@@ -380,6 +380,21 @@ test "stage_cone: stage_emit_owner covers emit and dev backends without matching
     let parent = compiler.symbol_hash(compiler.public_symbol("blood:blood.emit.dev_cold"))
     assert !stage_emit_owner(compiler.lifted_symbol(parent, 0))
     assert !stage_emit_owner(compiler.entry_symbol("main", [parent]))
+    assert stage_emit_owner(compiler.public_symbol("blood:blood.drive.k2_observe_batch_row"))
+    assert stage_emit_owner(compiler.public_symbol("blood:blood.drive.~priv:compiler/drive/test_run/exec/batch.blood:k2_observe_batch_row"))
+    assert stage_emit_owner(compiler.public_symbol("blood:blood.drive.~priv:compiler/drive/test_run/exec/batch.blood:k2_seed_ring_non_timeout_detail"))
+    assert !stage_emit_owner(compiler.public_symbol("blood:blood.drive.k2_fallback_bundle_batch"))
+    for nm in [
+        "k2_observe_batch_row", "k2_seed_batch_limit", "seed_ring_span_eligible",
+        "k2_seed_ring_args", "apply_seed_ring_cmd_args", "k2_seed_ring_non_timeout_detail",
+        "run_leased_window", "k2_seed_ring_reconcile_rerun", "observe_seed_ring_pass",
+        "try_observe_seed_ring_pass", "seed_ring_skip_rerun",
+    ] {
+        assert stage_emit_owner(compiler.public_symbol("blood:blood.drive.$nm"))
+        assert stage_emit_owner(compiler.private_symbol("compiler/drive/test_run/exec/batch.blood", nm))
+    }
+    assert !stage_emit_owner(compiler.private_symbol("compiler/drive/test_run/exec/batch.blood", "k2_fallback_bundle_batch"))
+    assert !stage_emit_owner(compiler.private_symbol("compiler/drive/test_run/exec/batch.blood", "k2_flush_native_batch"))
 }
 
 test "stage_cone: emit stage digest folds owned emit and dev units and ignores unrelated edits" {
@@ -468,7 +483,7 @@ test "stage_cone: stage_walk distinguishes equal-hash callees by walk-local ordi
     let root_id = sid_test_hash(200)
     let first_id = sid_test_hash(201)
     let second_id = sid_test_hash(202)
-    let domain = STAGE_LINT_BATCH_DOMAIN
+    let domain = blood.STAGE_LINT_BATCH_DOMAIN
 
     let bundle_ab = stage_cone_test_bundle(
         stage_cone_ordinal_units([.Some(first_id), .Some(second_id)]),

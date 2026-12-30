@@ -262,17 +262,74 @@ priv fn stage_query_owner(sym: compiler.SymbolName) -> bool {
 /// Walking from them reaches the std, `blood_core` and runtime code K2 calls,
 /// so an edit to any of it moves the `query` digest, while an edit no K2 unit reaches (a CLI verb
 /// outside K2, apps) leaves it alone.
-pub fn stage_query_roots(prog: blood.query.ClosedBundle, named: Vec<u64>) -> Vec<u64> {
-    let out = named.clone()
-    for i in 0..prog.units.len() {
-        if prog.units[i].unit.symbol is .Some(sym) && stage_query_owner(sym) { out.push(i) }
+/// Canonical `SymbolHash` sort key for one `FinalUnit` (`UnitId.Symbol`, falling back to
+/// [[compiler.symbol_hash]] for synthetic `UnitId.Content` fixtures, or `unit.hash` when unnamed)
+/// so stage-closure BFS visit order is independent of `prog.units` order and store-local lineages.
+priv fn stage_unit_sort_key(item: blood.query.FinalUnit) -> blood.Hash {
+    match item.id {
+        .Symbol { sym } => blood.Hash { a: sym.a, b: sym.b, c: sym.c, d: sym.d }
+        .Content => match item.unit.symbol {
+            .Some(sym) => {
+                let d = compiler.symbol_hash(sym)
+                blood.Hash { a: d.a, b: d.b, c: d.c, d: d.d }
+            }
+            .None => item.unit.unit.hash
+        }
     }
+}
+
+priv fn stage_sort_unit_pairs(mut pairs: Vec<(blood.Hash, u64)>) {
+    pairs.sort_by({ left, right =>
+        if blood.hash_before(left.0, right.0) { .Less }
+        else if blood.hash_before(right.0, left.0) { .Greater }
+        else { .Equal }
+    })
+}
+
+pub fn stage_query_roots(prog: blood.query.ClosedBundle, named: Vec<u64>) -> Vec<u64> {
+    let owned: Vec<(blood.Hash, u64)> = []
+    for i in 0..prog.units.len() {
+        let item = prog.units[i]
+        if item.unit.symbol is .Some(sym) && stage_query_owner(sym) {
+            owned.push((stage_unit_sort_key(item), i))
+        }
+    }
+    stage_sort_unit_pairs(mut owned)
+    let out = Vec.with_capacity<u64>(named.len() + owned.len())
+    out.append_copy(named)
+    for (_, index) in owned { out.push(index) }
     out
 }
 
 /// Whether a unit belongs to the emitter or a direct dev backend (`blood.emit`, `blood.dev`,
 /// `blood.dev_arm64`, `blood.dev_x64`). Lifted closures are reached through their parent unit's
 /// refs during `stage_walk`.
+/// Native batch dispatch, seed-range, rerun-reconciliation, and outcome-interpretation helpers in
+/// `compiler/drive/test_run/exec/batch.blood`. They depend only on `blood.runner`, `blood.query`
+/// (`TestTier`), and `std`, so seeding them into `Emit` invalidates native `emitter_key` digests
+/// when native batch dispatch or verdict interpretation changes without pulling the rest of
+/// `blood.drive` into the emitter closure.
+priv fn is_native_batch_observer_label(label: str) -> bool {
+    label == "k2_observe_batch_row" ||
+        label == "k2_seed_batch_limit" ||
+        label == "seed_ring_span_eligible" ||
+        label == "k2_seed_ring_args" ||
+        label == "apply_seed_ring_cmd_args" ||
+        label == "k2_seed_ring_non_timeout_detail" ||
+        label == "run_leased_window" ||
+        label == "k2_seed_ring_reconcile_rerun" ||
+        label == "observe_seed_ring_pass" ||
+        label == "try_observe_seed_ring_pass" ||
+        label == "seed_ring_skip_rerun"
+}
+
+priv fn is_native_batch_observer_name(name: str) -> bool {
+    if !name.starts_with("blood.drive.") { return false }
+    let tail = name[12..name.len()]
+    let label = if blood.ingest.vis_is_private(tail) { blood.ingest.vis_label(tail) } else { tail }
+    is_native_batch_observer_label(label)
+}
+
 priv fn stage_emit_owner(sym: compiler.SymbolName) -> bool {
     match sym {
         .Public { qualified, .. } => {
@@ -280,14 +337,16 @@ priv fn stage_emit_owner(sym: compiler.SymbolName) -> bool {
             name.starts_with("blood.emit.") ||
                 name.starts_with("blood.dev.") ||
                 name.starts_with("blood.dev_arm64.") ||
-                name.starts_with("blood.dev_x64.")
+                name.starts_with("blood.dev_x64.") ||
+                is_native_batch_observer_name(name)
         }
-        .Private { file, .. } => {
+        .Private { file, name, .. } => {
             file.starts_with("compiler/emit/") ||
                 file.starts_with("compiler/dev/") ||
                 file.starts_with("compiler/dev_arm64/") ||
                 file.starts_with("compiler/dev_x64/") ||
-                file == "compiler/drive_core/identity/stage_record.blood"
+                file == "compiler/drive_core/identity/stage_record.blood" ||
+                (file == "compiler/drive/test_run/exec/batch.blood" && is_native_batch_observer_label(name))
         }
         .Lifted | .Entry => false
     }
@@ -303,32 +362,34 @@ priv fn stage_emit_roots(prog: blood.query.ClosedBundle, named: Vec<u64>) -> Vec
     for index in 0..prog.units.len() {
         let item = prog.units[index]
         if item.unit.symbol is .Some(sym) && stage_emit_owner(sym) {
-            let digest = match item.id {
-                .Symbol { sym: symbol_id } => symbol_id
-                .Content => compiler.symbol_hash(sym)
-            }
-            owned.push((blood.Hash { a: digest.a, b: digest.b, c: digest.c, d: digest.d }, index))
+            owned.push((stage_unit_sort_key(item), index))
         }
     }
-    owned.sort_by({ left, right =>
-        if blood.hash_before(left.0, right.0) { .Less }
-        else if blood.hash_before(right.0, left.0) { .Greater }
-        else { .Equal }
-    })
+    stage_sort_unit_pairs(mut owned)
     let out = Vec.with_capacity<u64>(named.len() + owned.len())
     out.append_copy(named)
     for (_, index) in owned { out.push(index) }
     out
 }
 
-/// Each public unit of `prog` by the function it is, in unit order. A generic root
-/// (`blood.query.*<R: Reads>`) is closed only as instances (`close_symbol` names
+/// Each public unit of `prog` by the function it is, with multiple instances of a generic root
+/// sorted by canonical `SymbolHash` so BFS root order never depends on `prog.units` order.
+/// A generic root (`blood.query.*<R: Reads>`) is closed only as instances (`close_symbol` names
 /// `<pkg>:<name>#<hash>`, and `inst` carries any instantiation args); every instance is filed
 /// under `<name>` (`stage_root_name`), so indexing plain names alone would leave it unbound.
 pub fn stage_public_index(prog: blood.query.ClosedBundle) -> Map<str, Vec<u64>> {
-    let out: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
-    for i in 0..prog.units.len() { stage_index_unit(mut out, prog.units[i].unit.symbol, i) }
-    out
+    let raw: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    for i in 0..prog.units.len() { stage_index_unit(mut raw, prog.units[i].unit.symbol, i) }
+    let keys = raw.keys()
+    for k in keys {
+        let .Some(list) = raw.lookup(k) else { continue }
+        if list.len() <= 1u64 { continue }
+        let pairs: Vec<(blood.Hash, u64)> = [(stage_unit_sort_key(prog.units[i]), i) for i in list]
+        stage_sort_unit_pairs(mut pairs)
+        let sorted: Vec<u64> = [p.1 for p in pairs]
+        raw.insert(k.clone(), move sorted)
+    }
+    raw
 }
 
 /// Files unit `i` under the function it is when `symbol` is public, instance or not.
@@ -362,8 +423,8 @@ pub fn stage_graph(prog: blood.query.ClosedBundle) -> StageGraph {
 priv struct StageWalk {
     priv unit_ordinals: Map<u64, u64> = Map.new()
     work_u: Vec<u64> = []
-    seen_c: Set<u64> = Set.new<u64>()
-    seen_n: Set<blood.link.LayoutId> = Set.new<blood.link.LayoutId>()
+    priv const_ordinals: Map<u64, u64> = Map.new()
+    priv nom_ordinals: Map<blood.link.LayoutId, u64> = Map.new()
     nom_roots: Vec<blood.link.LayoutId> = []
     out: Vec<u8> = []
 }
@@ -382,17 +443,69 @@ priv fn stage_sorted_runtime(prog: blood.query.ClosedBundle) -> Vec<u64> {
     out
 }
 
-/// The closure bytes of one constant: its definition hash, its link slice (`UnitConstSlice`),
-/// and its baked payload (`ty`, `refs`, `nodes`, `root`), because `UnitConstSlice` only carries
-/// root scalars, root strings and `Array` lengths rather than composite `Array`, `Struct`,
-/// `Tuple` and `Enum` payloads, so a value edited in place moves them.
-pub fn stage_put_const(c: blood.query.FinalConst, mut out: buf<u8>) {
-    stage_put_hash(c.baked.def, mut out)
-    bind.Pack.pack(c.slice, mut out)
+/// Return `lh`'s walk-local nominal discovery ordinal, appending `lh` to `nom_roots` on first sight
+/// so constant and unit refs never encode store-local `LayoutId` hashes.
+priv fn stage_intern_nominal_in(
+    mut nom_ordinals: Map<blood.link.LayoutId, u64>,
+    mut nom_roots: Vec<blood.link.LayoutId>,
+    lh: blood.link.LayoutId,
+) -> u64 {
+    if nom_ordinals.lookup(lh) is .Some(ordinal) { return ordinal }
+    let ordinal = nom_roots.len()
+    nom_ordinals.insert(lh, ordinal)
+    nom_roots.push(lh)
+    ordinal
+}
+
+/// Store-independent closure bytes of one constant: its canonical `SymbolHash` (when named; never
+/// store-local `baked.def` or `UnitId.Content`), its `UnitConstSlice` fields with `slice.defs`
+/// mapped to walk-local nominal ordinals, and its baked payload (`ty`, `refs`, `nodes`, `root`).
+priv fn stage_put_const_in(
+    c: blood.query.FinalConst,
+    mut nom_ordinals: Map<blood.link.LayoutId, u64>,
+    mut nom_roots: Vec<blood.link.LayoutId>,
+    mut out: buf<u8>,
+) {
+    match c.id {
+        .Symbol { sym } => {
+            out.push(1u8)
+            stage_put_hash(blood.Hash { a: sym.a, b: sym.b, c: sym.c, d: sym.d }, mut out)
+        }
+        .Content => match c.baked.symbol {
+            .Some(sym) => {
+                let sh = compiler.symbol_hash(sym)
+                out.push(1u8)
+                stage_put_hash(blood.Hash { a: sh.a, b: sh.b, c: sh.c, d: sh.d }, mut out)
+            }
+            .None => out.push(0u8)
+        }
+    }
+    bind.Pack.pack(c.slice.ty, mut out)
+    bind.Pack.pack(c.slice.types, mut out)
+    bind.put_le(mut out, c.slice.defs.len(), 8)
+    for lh in c.slice.defs {
+        let ord = stage_intern_nominal_in(mut nom_ordinals, mut nom_roots, lh)
+        bind.put_le(mut out, ord, 8)
+    }
+    bind.Pack.pack(c.slice.static_text, mut out)
+    bind.Pack.pack(c.slice.baked_bufs, mut out)
+    bind.Pack.pack(c.slice.static_scalar, mut out)
+    bind.Pack.pack(c.slice.backing, mut out)
     bind.Pack.pack(c.baked.ty, mut out)
     bind.Pack.pack(c.baked.refs, mut out)
     bind.Pack.pack(c.baked.nodes, mut out)
     bind.put_le(mut out, c.baked.root.to_u64(), 4)
+}
+
+/// The closure bytes of one constant: its canonical symbol (when named), its link slice
+/// (`UnitConstSlice`, with `defs` encoded as local discovery ordinals), and its baked payload
+/// (`ty`, `refs`, `nodes`, `root`), because `UnitConstSlice` only carries root scalars, root
+/// strings and `Array` lengths rather than composite `Array`, `Struct`, `Tuple` and `Enum`
+/// payloads, so a value edited in place moves them.
+pub fn stage_put_const(c: blood.query.FinalConst, mut out: buf<u8>) {
+    let nom_ordinals: Map<blood.link.LayoutId, u64> = Map.new()
+    let nom_roots: Vec<blood.link.LayoutId> = []
+    stage_put_const_in(c, mut nom_ordinals, mut nom_roots, mut out)
 }
 
 /// One unit's closure bytes alone (`stage_visit_unit`: its solved `Unit.hash` and every ref it
@@ -442,20 +555,24 @@ priv fn stage_visit_unit(prog: blood.query.ClosedBundle, graph: StageGraph, idx:
                     bind.put_le(mut walk.out.items, ordinal, 8)
                     stage_put_hash(prog.units[cidx].unit.unit.hash, mut walk.out.items)
                 } else if graph.const_by_hash.lookup(h) is .Some(kidx) && kidx < prog.consts.len() {
-                    let fc = prog.consts[kidx]
-                    if walk.seen_c.insert(kidx) {
-                        walk.out.push(2u8)
-                        stage_put_const(fc, mut walk.out.items)
-                        for lh in fc.slice.defs { if walk.seen_n.insert(lh) { walk.nom_roots.push(lh) } }
-                    } else {
-                        walk.out.push(5u8)
-                        stage_put_hash(fc.baked.def, mut walk.out.items)
+                    match walk.const_ordinals.lookup(kidx) {
+                        .Some(cord) => {
+                            walk.out.push(5u8)
+                            bind.put_le(mut walk.out.items, cord, 8)
+                        }
+                        .None => {
+                            let cord = walk.const_ordinals.len()
+                            walk.const_ordinals.insert(kidx, cord)
+                            walk.out.push(2u8)
+                            bind.put_le(mut walk.out.items, cord, 8)
+                            stage_put_const_in(prog.consts[kidx], mut walk.nom_ordinals, mut walk.nom_roots, mut walk.out.items)
+                        }
                     }
                 } else {
                     let lh = blood.link.layout_id_content(h)
+                    let nord = stage_intern_nominal_in(mut walk.nom_ordinals, mut walk.nom_roots, lh)
                     walk.out.push(3u8)
-                    bind.Pack.pack(lh, mut walk.out.items)
-                    if walk.seen_n.insert(lh) { walk.nom_roots.push(lh) }
+                    bind.put_le(mut walk.out.items, nord, 8)
                 }
             }
         }

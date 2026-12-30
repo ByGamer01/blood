@@ -313,14 +313,16 @@ fn k2_seed_batch_limit(raw: str) -> u64 {
 /// command inside `k2_flush_native_batch` alongside sibling tests (mirroring the single-chunk fast
 /// path in `selected_test_exec.blood:635-640`). Any non-passing row falls back to `k2_observe` so
 /// `run_native_seed_ranges` bisects the exact first failing seed and `bt1_` replay token.
-fn k2_seed_ring_batch_eligible(
+/// Pure seed-ring batch-eligibility predicate (free of `K2Exec` so `stage_emit_owner` can seed it
+/// into `StageIds.emit` without pulling `blood.drive` layouts into the emitter closure).
+priv fn seed_ring_span_eligible(
     t: blood.runner.SelectedTest,
     tier: blood.query.TestTier,
     policy: blood.runner.TestPolicy,
-    exec: K2Exec,
+    is_binary: bool,
     seed_batch_raw: str,
 ) -> bool {
-    if !(exec is .Binary(_, _)) || !tier.cacheable() || t.process { return false }
+    if !is_binary || !tier.cacheable() || t.process { return false }
     if policy.output || !(policy.source is .Default | .Seeds) { return false }
     let seed_only = t.abi.kind is .SeedRing { widths, .. } && widths.len() == 0u64
     if !seed_only || t.span.count < 4u64 { return false }
@@ -329,8 +331,25 @@ fn k2_seed_ring_batch_eligible(
     limit > 1u64 && t.span.count <= limit
 }
 
+fn k2_seed_ring_batch_eligible(
+    t: blood.runner.SelectedTest,
+    tier: blood.query.TestTier,
+    policy: blood.runner.TestPolicy,
+    exec: K2Exec,
+    seed_batch_raw: str,
+) -> bool {
+    seed_ring_span_eligible(t, tier, policy, exec is .Binary(_, _), seed_batch_raw)
+}
+
 fn k2_seed_ring_args(dispatch: u32, start: u64, count: u64) -> Vec<str> {
     ["-r", "${dispatch}", "${start}", "${count}"]
+}
+
+/// Replace `cmd.args` with the batched `-r <dispatch> <start> <count>` range for a `SeedRing` test.
+priv fn apply_seed_ring_cmd_args(mut cmd: std.sys.Command, t: blood.runner.SelectedTest, dispatch: u32) {
+    if t.abi.kind is .SeedRing { .. } {
+        cmd.args = k2_seed_ring_args(dispatch, t.span.start, t.span.count)
+    }
 }
 
 /// Extract the initial non-timeout failure/crash detail from a `-r` `SeedRing` child row
@@ -482,6 +501,27 @@ priv fn observe_seed_ring_pass(
         obs.append_guard_warnings(std.sys.decode_utf8_lossy(row.stderr), guard)
     }
     obs
+}
+
+/// Recognize a clean batched `SeedRing` pass (no spawn error, no timeout, exit code 0, and
+/// `TestCompletion.Returned`) and build its `.Complete` observation.
+priv fn try_observe_seed_ring_pass(
+    t: blood.runner.SelectedTest,
+    row: std.sys.BytesOutput,
+    policy: blood.runner.TestPolicy,
+    completion: blood.runner.TestCompletion,
+) -> Option<blood.runner.TestObservation> {
+    if row.spawn is .None && !row.timed_out && (row.status is .Code { code: 0 }) && completion is .Returned {
+        .Some(observe_seed_ring_pass(t, row, policy))
+    } else {
+        .None
+    }
+}
+
+/// Whether a non-passing batched `SeedRing` row should be recorded directly without bisecting via
+/// an isolated rerun (spawn error, refused/gap outcome, or runtime skip).
+priv fn seed_ring_skip_rerun(row: std.sys.BytesOutput, initial_stop: blood.runner.TestStop) -> bool {
+    row.spawn is .Some || (initial_stop is .Gap | .Skipped)
 }
 
 priv fn k2_observe_batch_row(t: blood.runner.SelectedTest, row: std.sys.BytesOutput, policy: blood.runner.TestPolicy, completion: blood.runner.TestCompletion = .Missing, program: str = "") -> blood.runner.TestObservation {
@@ -712,9 +752,7 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
             let item_gib = blood.runner.test_jobserver_gib_per_worker(item_guard, item_san)
             if item_gib > group_gib { group_gib = item_gib }
             blood.runner.apply_selected_child_env(mut cmd, item_guard, item_san)
-            if item.t.abi.kind is .SeedRing { .. } {
-                cmd.args = k2_seed_ring_args(v.dispatch, item.t.span.start, item.t.span.count)
-            }
+            apply_seed_ring_cmd_args(mut cmd, item.t, v.dispatch)
             cmds.push(cmd)
         }
         if !isolated_ok {
@@ -861,14 +899,14 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                                     let row = out_rows[k]
                                     let completion = blood.runner.consume_test_done_slot(mut done_paths, boff + k)
                                     if item.t.abi.kind is .SeedRing { .. } {
-                                        if row.spawn is .None && !row.timed_out && (row.status is .Code { code: 0 }) && completion is .Returned {
+                                        if try_observe_seed_ring_pass(item.t, row, h.policy, completion) is .Some(pass_obs) {
                                             k2_record_obs_timing(mut h, item.t.name, .Complete, row_ms)
                                             k2_profile_batch_row(mut h, mut prof, item.t.name, row_ms, group.len())
-                                            r.choices[item.choice_idx].observation = .Some(observe_seed_ring_pass(item.t, row, h.policy))
+                                            r.choices[item.choice_idx].observation = .Some(pass_obs)
                                             k2_verdict_settle(mut h, item.remembered, r.choices[item.choice_idx])
                                         } else {
                                             let initial_obs = k2_observe_batch_row(item.t, row, h.policy, completion, cmds[boff + k].program)
-                                            if r.stopped || row.spawn is .Some || (initial_obs.stop is .Gap | .Skipped) {
+                                            if r.stopped || seed_ring_skip_rerun(row, initial_obs.stop) {
                                                 // Spawn error, refused outcome, runtime skip, or already stopped: record directly and
                                                 // settle without rerunning (`run_capture_batch` rejects non-native `Process` layers).
                                                 k2_record_obs_timing(mut h, item.t.name, initial_obs.stop, row_ms)

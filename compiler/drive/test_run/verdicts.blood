@@ -648,16 +648,30 @@ fn k2_cc_digest_with(path: str, write_memo: bool) -> Option<blood.Hash> needs { 
     .Some(content)
 }
 
+priv fn verdict_pack_policy(mut out: Vec<u8>, p: blood.runner.TestPolicy, direct: bool) {
+    let bits: Vec<bool> = [direct, p.prefer_vm, p.sanitized, p.trusted_tape, p.strict, p.jit, p.effective_release()]
+    for b in bits { out.push(if b { 1u8 } else { 0u8 }) }
+    out.push(p.effective_guard().code())
+    bind.Pack.pack(p.shrink_probes, mut out.items)
+}
+
 fn k2_verdict_pack_common(mut out: Vec<u8>, identity: blood.emit.BinaryIdentity, library: blood.Hash, p: blood.runner.TestPolicy, direct: bool) {
     bind.Pack.pack(identity.image, mut out.items)
     bind.Pack.pack(identity.stages, mut out.items)
     // The mounted standard library (`k2_run_library`): a swapped std store is a new context even
     // where a cone digest might not spell every std body it reaches.
     bind.Pack.pack(library, mut out.items)
-    let bits: Vec<bool> = [direct, p.prefer_vm, p.sanitized, p.trusted_tape, p.strict, p.jit, p.effective_release()]
-    for b in bits { out.push(if b { 1u8 } else { 0u8 }) }
-    out.push(p.effective_guard().code())
-    bind.Pack.pack(p.shrink_probes, mut out.items)
+    verdict_pack_policy(mut out, p, direct)
+}
+
+/// Emitter-scoped common context for native tests: binds `identity.emitter` (`StageIds.emit`,
+/// which also covers `k2_observe_batch_row` and `k2_seed_ring_non_timeout_detail`), the mounted
+/// standard library digest, and execution policy bits, omitting `identity.query` and
+/// `identity.image`. Never used for VM-executed tests (the BIR VM lives in `StageIds.body`).
+priv fn verdict_pack_emitter_common(mut out: Vec<u8>, identity: blood.emit.BinaryIdentity, library: blood.Hash, p: blood.runner.TestPolicy, direct: bool) {
+    bind.Pack.pack(identity.emitter, mut out.items)
+    bind.Pack.pack(library, mut out.items)
+    verdict_pack_policy(mut out, p, direct)
 }
 
 /// Target- and C-toolchain-free context half for `k2_verdict_is_pure` tests so pure VM passes stay
@@ -695,12 +709,20 @@ fn k2_host_crypto_hw_mask() -> u8 {
     mask
 }
 
+@derive(Copy, Eq)
+priv enum VerdictContextMode {
+    Local,
+    Portable,
+    Emitter,
+}
+
 /// Options for [[k2_verdict_context_with_hw]].
 @derive(Copy)
 struct K2VerdictContextOpts {
     direct: bool
     write_memo: bool
     host_crypto_hw: u8
+    priv mode: VerdictContextMode = .Local
 }
 
 /// Proved ELF linker identity for an executable link with empty per-package `ld_flags`: the
@@ -804,27 +826,48 @@ fn k2_verdict_context_with_hw(identity: blood.emit.BinaryIdentity, library: bloo
     let cc = blood.drive_core.cc_program_for(parsed_target)
     let .Some(resolved_cc) = k2_resolve_cc_path(cc) else { return .None }
     let .Some(cc_digest) = k2_cc_digest_with(resolved_cc, opts.write_memo) else { return .None }
+    let is_portable = !(opts.mode is .Local)
+    // `--release` emits and links native tests with `EmitPurpose.Release`
+    // (selected_test_exec / test_run/exec), which stays on the selected ELF linker (never mold).
+    let purpose: blood.drive_core.EmitPurpose = if p.effective_release() { .Release } else { .Test }
     let out: Vec<u8> = []
-    k2_verdict_pack_common(mut out, identity, library, p, opts.direct)
+    if opts.mode is .Emitter {
+        verdict_pack_emitter_common(mut out, identity, library, p, opts.direct)
+    } else {
+        k2_verdict_pack_common(mut out, identity, library, p, opts.direct)
+    }
     bind.Pack.pack(target, mut out.items)
     bind.Pack.pack(k2_verdict_env_for(.Native), mut out.items)
-    bind.Pack.pack(cc, mut out.items)
-    bind.Pack.pack(resolved_cc, mut out.items)
+    if !is_portable {
+        bind.Pack.pack(cc, mut out.items)
+        bind.Pack.pack(resolved_cc, mut out.items)
+    }
     bind.Pack.pack(cc_digest, mut out.items)
-    // When Test compiles in process with libLLVM (e.g. Linux default or BLOOD_TEST_CC=libllvm),
-    // fold the located library's bytes digest into the verdict context (failing closed if located
-    // but unreadable) so installing, upgrading or removing libLLVM never replays a stale pass.
-    // Note: when absent (.None), emit_cc_digest_for falls back cleanly to clang children.
-    let libllvm_digest: Option<blood.Hash> = if blood.emit.test_build_in_process_for(target) {
-        match blood.emit.libllvm_locate() {
-            .Some(loc) => {
-                let .Some(d) = k2_cc_digest_with(loc.path, opts.write_memo) else { return .None }
-                .Some(d)
+    if is_portable {
+        // Reuse the actual emission toolchain identity (covers `BLOOD_TEST_CC` and
+        // `BLOOD_RELEASE_CC`, installed libLLVM bytes + recipe, verified default clang config,
+        // LTO/PGO, CPU override, and effective flags, without host-local `cc_path`).
+        let .Some(cc_info) = (try blood.emit.emit_cc_digest_for_build(
+            cc, target, purpose, .Executable, p.sanitizer, blood.drive_core.BuildKnobs {},
+        )).ok() else { return .None }
+        if !(cc_info.trust is .Verified) { return .None }
+        bind.Pack.pack(cc_info.digest, mut out.items)
+    } else {
+        // When Test compiles in process with libLLVM (e.g. Linux default or BLOOD_TEST_CC=libllvm),
+        // fold the located library's bytes digest into the verdict context (failing closed if located
+        // but unreadable) so installing, upgrading or removing libLLVM never replays a stale pass.
+        // Note: when absent (.None), emit_cc_digest_for falls back cleanly to clang children.
+        let libllvm_digest: Option<blood.Hash> = if blood.emit.test_build_in_process_for(target) {
+            match blood.emit.libllvm_locate() {
+                .Some(loc) => {
+                    let .Some(d) = k2_cc_digest_with(loc.path, opts.write_memo) else { return .None }
+                    .Some(d)
+                }
+                .None => .None
             }
-            .None => .None
-        }
-    } else { .None }
-    bind.Pack.pack(libllvm_digest, mut out.items)
+        } else { .None }
+        bind.Pack.pack(libllvm_digest, mut out.items)
+    }
     // For ELF targets, fold the proved linker choice, selected spelling, canonical path, and
     // content digest (including `COMPILER_PATH` shadowing), failing closed when unprovable.
     // `ld_flags` is `[]` here because this context is request-wide; packages with native link
@@ -847,15 +890,17 @@ fn k2_verdict_context_with_hw(identity: blood.emit.BinaryIdentity, library: bloo
     } else {
         .None
     }
-    bind.Pack.pack(elf_linker, mut out.items)
+    if is_portable {
+        let elf_ld_digest: Option<blood.Hash> = match elf_linker { .Some(ld) => .Some(ld.digest), .None => .None }
+        bind.Pack.pack(elf_ld_digest, mut out.items)
+    } else {
+        bind.Pack.pack(elf_linker, mut out.items)
+    }
     // When native Test links may select mold on Linux, fold the resolved mold path and bytes
     // digest (failing closed if located but unreadable) so installing, upgrading, replacing,
     // or removing mold on PATH never replays a stale pass.
     let mold_path: Option<str> = .None
     let mold_digest: Option<blood.Hash> = .None
-    // `--release` emits and links native tests with `EmitPurpose.Release`
-    // (selected_test_exec / test_run/exec), which stays on the selected ELF linker (never mold).
-    let purpose: blood.drive_core.EmitPurpose = if p.effective_release() { .Release } else { .Test }
     let mold_mode = blood.drive_core.elf_mold_mode()
     let blood_ld = blood.drive_core.env_text("BLOOD_LD")
     let knobs = blood.drive_core.LinkKnobs { sanitizer: p.sanitizer, emit_relocs: blood.drive_core.link_emit_relocs() }
@@ -883,11 +928,16 @@ fn k2_verdict_context_with_hw(identity: blood.emit.BinaryIdentity, library: bloo
             }
         }
     }
-    bind.Pack.pack(mold_path, mut out.items)
+    if !is_portable { bind.Pack.pack(mold_path, mut out.items) }
     bind.Pack.pack(mold_digest, mut out.items)
     out.push(opts.host_crypto_hw)
-    if p.sanitizer.is_enabled() { out.push(p.sanitizer.code()) }
-    .Some(blood.digest(K2_VERDICT_CONTEXT_DOMAIN, out.view_of()))
+    if is_portable || p.sanitizer.is_enabled() { out.push(p.sanitizer.code()) }
+    let dom = match opts.mode {
+        .Local => K2_VERDICT_CONTEXT_DOMAIN
+        .Portable => blood.PORTABLE_VERDICT_CTX_DOMAIN
+        .Emitter => blood.PORTABLE_EMITTER_CTX_DOMAIN
+    }
+    .Some(blood.digest(dom, out.view_of()))
 }
 
 /// The remembered-pass policy for one run. Plain default requests get `ReadWrite`/`ReadOnly`/
@@ -938,6 +988,15 @@ fn k2_verdict_cone(t: blood.runner.SelectedTest) -> bool {
         !t.effective_release() && !t.effective_guard().enabled() && !t.sanitizer.is_enabled()
 }
 
+/// Host-aware local verdict cache eligibility. Under `--portable-keys` (`CloseTarget.portable_stamp`),
+/// `stage_unit.blood` normalizes quoted definition lineages to canonical names inside the cone
+/// digest, so a cone with `has_quoted_def` must neither read nor write the local verdict cache
+/// (its runtime `std.meta.Def.id` can change while keeping the same canonical name and cone digest).
+priv fn verdict_cone_for(h: K2TestHost, t: blood.runner.SelectedTest) -> bool {
+    if h.portable_keys is .Some(_) && t.abi.has_quoted_def { return false }
+    k2_verdict_cone(t)
+}
+
 fn k2_engine_code(e: blood.runner.TestEngine) -> u8 {
     match e { .Auto => 0u8, .Vm => 1u8, .Native => 2u8, .Release => 3u8, .Guarded => 4u8 }
 }
@@ -952,8 +1011,34 @@ fn k2_engine_of(code: u8) -> Option<blood.runner.TestEngine> {
 /// inputs. Any `.Native`-engine test, non-`Pure` tier (`TargetPure`, `Sandboxed`, `HostEffectful`,
 /// which covers all FFI/extern `UNIT_FLAG_CCALL` cones), process-reading test, or package with
 /// native link inputs stays bound to the native context (`resolved_cc`, `cc_digest`, `target`, `host_crypto_hw`).
+priv fn verdict_is_pure_with(t: blood.runner.SelectedTest, engine: blood.runner.TestEngine, native_empty: bool) -> bool {
+    t.cone.tier is .Pure && engine is .Vm && !t.process && !t.sanitizer.is_enabled() && native_empty
+}
+
 fn k2_verdict_is_pure(t: blood.runner.SelectedTest, native: blood.Hash) -> bool {
-    t.cone.tier is .Pure && t.engine is .Vm && !t.process && !t.sanitizer.is_enabled() && native == blood.zero_hash()
+    verdict_is_pure_with(t, t.engine, native == blood.zero_hash())
+}
+
+priv fn verdict_pack_test_tail(mut out: Vec<u8>, t: blood.runner.SelectedTest, engine: blood.runner.TestEngine, is_native: bool, native: Option<blood.Hash>) {
+    bind.Pack.pack(t.abi, mut out.items)
+    bind.Pack.pack(t.limit_ms, mut out.items)
+    bind.Pack.pack(t.span.start, mut out.items)
+    bind.Pack.pack(t.span.count, mut out.items)
+    out.push(k2_engine_code(engine))
+    out.push(if t.effective_release() { 1u8 } else { 0u8 })
+    out.push(t.effective_guard().code())
+    out.push(if is_native && t.process { 1u8 } else { 0u8 })
+    bind.Pack.pack(native, mut out.items)
+    // Always push the sanitizer byte (None = 0) so v6 framing is self-delimiting before t.prop.
+    out.push(t.sanitizer.code())
+    match t.prop {
+        .None => out.push(0u8)
+        .Some(pm) => {
+            out.push(1u8)
+            match pm.trials { .None => out.push(0u8), .Some(n) => { out.push(1u8); bind.Pack.pack(n, mut out.items) } }
+            match pm.seed { .None => out.push(0u8), .Some(s) => { out.push(1u8); bind.Pack.pack(s, mut out.items) } }
+        }
+    }
 }
 
 priv fn k2_verdict_key_encode(context: blood.Hash, id: blood_core.DefId, t: blood.runner.SelectedTest, native: Option<blood.Hash>) -> blood.Hash {
@@ -965,25 +1050,7 @@ priv fn k2_verdict_key_encode(context: blood.Hash, id: blood_core.DefId, t: bloo
     bind.Pack.pack(t.name, mut out.items)
     if is_native { bind.Pack.pack(t.target, mut out.items) }
     bind.Pack.pack(t.cone, mut out.items)
-    bind.Pack.pack(t.abi, mut out.items)
-    bind.Pack.pack(t.limit_ms, mut out.items)
-    bind.Pack.pack(t.span.start, mut out.items)
-    bind.Pack.pack(t.span.count, mut out.items)
-    out.push(k2_engine_code(t.engine))
-    out.push(if t.effective_release() { 1u8 } else { 0u8 })
-    out.push(t.effective_guard().code())
-    out.push(if is_native && t.process { 1u8 } else { 0u8 })
-    if native is .Some(n) { bind.Pack.pack(n, mut out.items) }
-    // Always push the sanitizer byte (None = 0) so v6 framing is self-delimiting before t.prop.
-    out.push(t.sanitizer.code())
-    match t.prop {
-        .None => out.push(0u8)
-        .Some(pm) => {
-            out.push(1u8)
-            match pm.trials { .None => out.push(0u8), .Some(n) => { out.push(1u8); bind.Pack.pack(n, mut out.items) } }
-            match pm.seed { .None => out.push(0u8), .Some(s) => { out.push(1u8); bind.Pack.pack(s, mut out.items) } }
-        }
-    }
+    verdict_pack_test_tail(mut out, t, t.engine, is_native, native)
     blood.digest(K2_VERDICT_KEY_DOMAIN, out.view_of())
 }
 
@@ -1774,7 +1841,7 @@ priv fn k2_verdict_probe(
     // `RevokeOnly` never reads cached passes, writes passes, or populates `c.recallable`/`store.rows`.
     // Returning an empty probe here avoids hashing FFI inputs or touching `ffi-symbols`/`native-memo`.
     if access is .RevokeOnly { return K2VerdictProbe {} }
-    if !k2_verdict_cone(t) { return K2VerdictProbe {} }
+    if !verdict_cone_for(h, t) { return K2VerdictProbe {} }
     // Without a proved native toolchain context, only pure VM tests with empty native link inputs
     // may read or record a verdict; skip FFI resolution and proof work for everything else.
     if !has_native_ctx && !k2_verdict_is_pure(t, blood.zero_hash()) { return K2VerdictProbe {} }
@@ -2333,7 +2400,7 @@ priv fn k2_verdicts_cohort_proof_capture(
             let cfg_key = k2_native_cfg_digest(native)
             if store.declined_cfgs.contains((cfg_key, route)) { return .Off }
             for i in 0..eligible_ids.len() {
-                if picked_ids.contains(eligible_ids[i]) && k2_verdict_cone(eligible_tests[i]) {
+                if picked_ids.contains(eligible_ids[i]) && verdict_cone_for(h, eligible_tests[i]) {
                     return .Record
                 }
             }
@@ -2630,6 +2697,7 @@ priv fn k2_verdict_settle_pending_native(
     }
     let post_checked = Map.new<((str, NativeCcRoute), NativeCcRoute), Option<(blood.Hash, NativeProofOutcome)>>()
     for pt in tests {
+        if !verdict_cone_for(h, pt.selected) { continue }
         let .Some(ci) = by_id.get_cloned(k2_def_id_text(pt.id)) else { continue }
         if r.choices[ci].cached { continue }
         let .Some(obs) = r.choices[ci].observation else { continue }
@@ -2706,4 +2774,214 @@ priv fn k2_verdict_settle_pending_native(
         }
         r.choices[ci].recallable = true
     }
+}
+
+/// Cross-machine portable verdict-key contexts computed for `blood test --list --portable-keys --json`.
+/// `emitter_native_ctx` applies to native-executed tests only; VM-executed tests never publish an
+/// `emitter_key` because the BIR VM lives in `StageIds.body`, outside `StageIds.emit`.
+priv struct PortableKeyCtx {
+    priv old_pure_ctx: blood.Hash
+    priv old_native_ctx: Option<blood.Hash>
+    priv portable_pure_ctx: blood.Hash
+    priv portable_native_ctx: Option<blood.Hash>
+    priv emitter_native_ctx: Option<blood.Hash>
+}
+
+/// Host options for [[portable_key_ctx_for]].
+@derive(Copy)
+priv struct PortableKeyOpts {
+    priv direct: bool
+    priv write_memo: bool
+}
+
+priv fn portable_key_ctx_for(
+    identity: blood.emit.BinaryIdentity,
+    lib: QueryStd,
+    target: str,
+    p: blood.runner.TestPolicy,
+    opts: PortableKeyOpts,
+) -> PortableKeyCtx needs { std.os.Libc } {
+    let old_lib = k2_run_library(lib)
+    let port_lib = portable_library(lib)
+    let hw = k2_host_crypto_hw_mask()
+    let old_pure_ctx = k2_verdict_pure_context(identity, old_lib, p, opts.direct)
+    let old_native_ctx = k2_verdict_context_with_hw(identity, old_lib, target, p, K2VerdictContextOpts { direct: opts.direct, write_memo: opts.write_memo, host_crypto_hw: hw, mode: .Local })
+    let pp: Vec<u8> = []
+    k2_verdict_pack_common(mut pp, identity, port_lib, p, opts.direct)
+    // cache-key: order-independent: environment variables are a map keyed by unique variable name
+    bind.Pack.pack(k2_verdict_env_for(.PureVm), mut pp.items)
+    pp.push(p.sanitizer.code())
+    let portable_pure_ctx = blood.digest(blood.PORTABLE_VERDICT_CTX_DOMAIN, pp.view_of())
+    let portable_native_ctx = k2_verdict_context_with_hw(identity, port_lib, target, p, K2VerdictContextOpts { direct: opts.direct, write_memo: opts.write_memo, host_crypto_hw: hw, mode: .Portable })
+    let emitter_native_ctx = k2_verdict_context_with_hw(identity, port_lib, target, p, K2VerdictContextOpts { direct: opts.direct, write_memo: opts.write_memo, host_crypto_hw: hw, mode: .Emitter })
+    PortableKeyCtx {
+        old_pure_ctx,
+        old_native_ctx,
+        portable_pure_ctx,
+        portable_native_ctx,
+        emitter_native_ctx,
+    }
+}
+
+priv fn portable_key_encode(
+    context: blood.Hash,
+    def_name: blood_core.DefName,
+    t: blood.runner.SelectedTest,
+    engine: blood.runner.TestEngine,
+    is_native: bool,
+) -> blood.Hash {
+    let out: Vec<u8> = []
+    out.push(if is_native { 1u8 } else { 0u8 })
+    bind.Pack.pack(context, mut out.items)
+    // Replaces store-local `DefId` and `TestConeSpec.test_def: Lineage`.
+    bind.Pack.pack(def_name.pkg, mut out.items)
+    bind.Pack.pack(def_name.ns, mut out.items)
+    bind.Pack.pack(def_name.label, mut out.items)
+    bind.Pack.pack(t.name, mut out.items)
+    // Always include target, even for Pure VM tests.
+    bind.Pack.pack(t.target, mut out.items)
+    // Every field of `TestConeSpec` except `test_def: Lineage`.
+    bind.Pack.pack(t.cone.purity, mut out.items)
+    bind.Pack.pack(t.cone.cone_obj_digest, mut out.items)
+    bind.Pack.pack(t.cone.tier, mut out.items)
+    bind.Pack.pack(t.cone.target, mut out.items)
+    bind.Pack.pack(t.cone.native, mut out.items)
+    verdict_pack_test_tail(mut out, t, engine, is_native, .None)
+    blood.digest(blood.PORTABLE_VERDICT_KEY_DOMAIN, out.view_of())
+}
+
+/// Returns `.Some(true)` if the owning package has FFI authority (direct, `deps`, or `test_deps`),
+/// `.Some(false)` if owned by a non-FFI package, or `.None` when package ownership is unknown
+/// (callers fail closed).
+priv fn portable_pkg_allows_ffi(h: K2TestHost, path: str) -> Option<bool> {
+    let .Some(prog) = h.program else { return .None }
+    let skip = host_pkg_skip(h, prog)
+    let .Some(i) = pkg_home_index(prog.pkgs, skip, path) else { return .None }
+    let pkg = prog.pkgs[i]
+    if pkg.allow_ffi || pkg.allow_ffi_deps.len() > 0u64 { return .Some(true) }
+    for (owner, _) in prog.allow_ffi_test_deps {
+        if owner == pkg.id { return .Some(true) }
+    }
+    .Some(false)
+}
+
+priv fn portable_clear_keys(mut c: K2Choice, reason: str) {
+    c.eligible = false
+    c.key_reason = reason.clone()
+    c.portable_key = ""
+    c.emitter_key = ""
+}
+
+priv fn portable_assign_engine_keys(
+    ctx: PortableKeyCtx,
+    dn: blood_core.DefName,
+    t: blood.runner.SelectedTest,
+    engine: blood.runner.TestEngine,
+    mut c: K2Choice,
+) {
+    c.portable_key = ""
+    c.emitter_key = ""
+    if !(engine is .Vm | .Native | .Release) {
+        portable_clear_keys(mut c, "engine")
+        return
+    }
+    let is_pure_vm = !t.effective_release() && verdict_is_pure_with(t, engine, true)
+    if is_pure_vm {
+        c.eligible = true
+        c.key_reason = "ok"
+        c.portable_key = portable_key_encode(ctx.portable_pure_ctx, dn, t, engine, false).hex()
+        // No `emitter_key` for VM execution: the BIR VM sits in `StageIds.body`, not `StageIds.emit`.
+        return
+    }
+    let .Some(pnc) = ctx.portable_native_ctx else {
+        portable_clear_keys(mut c, "no_native_ctx")
+        return
+    }
+    c.eligible = true
+    c.key_reason = "ok"
+    c.portable_key = portable_key_encode(pnc, dn, t, engine, true).hex()
+    if !(engine is .Vm) && ctx.emitter_native_ctx is .Some(enc) {
+        c.emitter_key = portable_key_encode(enc, dn, t, engine, true).hex()
+    }
+}
+
+priv fn fill_portable_choice_keys(
+    mut disk: blood.drive_core.Disk,
+    mut h: K2TestHost,
+    mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>,
+    id: blood_core.DefId,
+    def_name: Option<blood_core.DefName>,
+    t: blood.runner.SelectedTest,
+    path: str,
+    bypass: VerdictBypass,
+    mut c: K2Choice,
+) needs { std.os.Libc } {
+    let .Some(ctx) = h.portable_keys.clone() else { return }
+    c.old_key = ""
+    c.portable_key = ""
+    c.emitter_key = ""
+    c.eligible = false
+    let ffi_state = portable_pkg_allows_ffi(h, path)
+    let allow_ffi = match ffi_state { .Some(v) => v, .None => true }
+    c.allow_ffi = allow_ffi
+    c.old_eligible = k2_verdict_cone(t)
+    let native_empty = match (try k2_native_inputs_cached(mut disk, mut h, t.target, path, mut native_memo)).ok() {
+        .Some(spec) => k2_native_spec_is_empty(spec)
+        .None => false
+    }
+    let is_pure_vm = !t.effective_release() && verdict_is_pure_with(t, t.engine, native_empty)
+    if is_pure_vm {
+        c.old_key = k2_verdict_key_pure(ctx.old_pure_ctx, id, t).hex()
+    } else if ctx.old_native_ctx is .Some(onc) {
+        c.old_key = k2_verdict_key_native(onc, id, t, t.cone.native).hex()
+    }
+    let .Some(dn) = def_name else {
+        portable_clear_keys(mut c, "missing_def_name")
+        return
+    }
+    c.def_name = "${dn.pkg}|${dn.ns}|${dn.label}"
+    let reason: str = if ffi_state is .None { "unknown_package" }
+        else if allow_ffi { "allow_ffi" }
+        else if !native_empty { "native_link" }
+        else if !(h.policy.source is .Default) || !(bypass is .None) || c.implicit_replay { "replay_input" }
+        else if t.cone.tier is .HostEffectful { "tier:host_effectful" }
+        else if t.cone.tier is .RunDependent { "tier:run_dependent" }
+        else if t.cone.tier is .Sandboxed { "tier:sandboxed" }
+        else if t.process { "process" }
+        else if t.abi.uses_fibers { "uses_fibers" }
+        else if t.abi.has_quoted_def { "quoted_def_id" }
+        else if t.span.count == 0u64 { "empty_span" }
+        else if !(t.engine is .Vm | .Native | .Release) { "engine" }
+        else if t.effective_guard().enabled() { "guard" }
+        else if t.sanitizer.is_enabled() { "sanitizer" }
+        else { "ok" }
+    if reason != "ok" {
+        portable_clear_keys(mut c, reason)
+        return
+    }
+    portable_assign_engine_keys(ctx, dn, t, t.engine, mut c)
+}
+
+/// Re-settle an eligible choice's portable keys onto the actual executed engine (e.g. after a
+/// VM-to-native cutover or a cached cutover hit), and clear keys if an implicit replay ran.
+priv fn settle_portable_choice_keys(
+    h: K2TestHost,
+    def_name: Option<blood_core.DefName>,
+    t: blood.runner.SelectedTest,
+    bypass: VerdictBypass,
+    mut c: K2Choice,
+) {
+    let .Some(ctx) = h.portable_keys else { return }
+    if !c.eligible { return }
+    if !(h.policy.source is .Default) || !(bypass is .None) || c.implicit_replay {
+        portable_clear_keys(mut c, "replay_input")
+        return
+    }
+    let .Some(obs) = c.observation else { return }
+    if obs.engine == t.engine { return }
+    let .Some(dn) = def_name else {
+        portable_clear_keys(mut c, "missing_def_name")
+        return
+    }
+    portable_assign_engine_keys(ctx, dn, t, obs.engine, mut c)
 }
