@@ -439,6 +439,22 @@ priv fn is_regex_budget_refusal(why: str) -> bool {
         || why.contains("needs more than ")
 }
 
+/// Parses `pat` with `regex.parse_unicode` first to preserve `ConstBounded`
+/// quantifier semantics (rejecting `a**` and keeping `a*+` possessive), falling
+/// back to `regex.parse_runtime` only on a budget refusal (such as `> 4,096`
+/// bytes or `{5000}`).
+priv fn parse_regex(pat: str) -> regex.Parsed fails { regex.Refused } {
+    regex.parse_unicode(pat) catch {
+        regex.Refused { from, to, why } => {
+            if is_regex_budget_refusal(why) {
+                regex.parse_runtime(pat)?
+            } else {
+                fail regex.Refused { from, to, why }
+            }
+        },
+    }
+}
+
 priv fn regex_refused_err(c: Compiler, ptr_id: u32, why: str) -> Error {
     if is_regex_budget_refusal(why) {
         cerr_at(c, .LimitExceeded, ptr_id, "regex pattern exceeds budget: ${why}")
@@ -466,7 +482,7 @@ priv fn compile_pattern(mut c: Compiler, pat: str, ptr_id: u32) -> u32 fails { E
     }
     let base_cost = pat.len().checked_add(16) ?? std.u64.MAX
     c_charge(mut c, ptr_id, base_cost)?
-    let parsed = regex.parse_runtime(pat) catch {
+    let parsed = parse_regex(pat) catch {
         regex.Refused { why, .. } => fail regex_refused_err(c, ptr_id, why),
     }
     let ncost = parsed.node_cost()

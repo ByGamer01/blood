@@ -1036,7 +1036,7 @@ priv fn check_format(fmt: str, s: str, mut st: EvalState) -> bool {
             if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) {
                 return false
             }
-            let _ = regex.parse_runtime(s) catch {
+            let _ = parse_regex(s) catch {
                 regex.Refused { why, .. } => {
                     if is_regex_budget_refusal(why) {
                         st.limit_hit = .Some(.Steps)

@@ -376,14 +376,17 @@ test "regex compile caps pattern size and unroll, deduplicates, and format regex
     }
     assert refused
 
-    // Nested repetition bombs (including quantified groups) are rejected via
+    // Nested repetition bombs (including quantified groups, and doubled
+    // quantifiers past the 4 KiB `parse_runtime` fallback) are rejected via
     // `Parsed.node_cost` / `CompileOptions.max_ops` as `LimitExceeded`.
+    let pad = std.text.repeat("a", 4_100)
     for bomb in [
         "(a{1000}){1000}",
         "(a{500}){500}",
-        "(a{500})+{500}",
-        "(a{500})*{500}",
-        "(a{500})?{500}",
+        "((a{500})+){500}",
+        "((a{500})*){500}",
+        "((a{500})?){500}",
+        "${pad}(a{500})+{500}",
     ] {
         let bomb_sv = parse_json("{\"pattern\":\"${bomb}\"}")?
         let bomb_refused: bool = try {
@@ -393,6 +396,17 @@ test "regex compile caps pattern size and unroll, deduplicates, and format regex
             Error { kind, .. } => kind is .LimitExceeded,
         }
         assert bomb_refused
+    }
+    // Short doubled quantifiers fail closed as `InvalidPattern` via `parse_unicode`.
+    for bad in ["(a{500})+{500}", "(a{500})*{500}", "(a{500})?{500}", "a**"] {
+        let bad_sv = parse_json("{\"pattern\":\"${bad}\"}")?
+        let bad_refused: bool = try {
+            let _ = Schema.compile(bad_sv)?
+            false
+        } catch {
+            Error { kind, .. } => kind is .InvalidPattern,
+        }
+        assert bad_refused
     }
 
     // Real-world >4 KiB patterns and `{1,256}` URL-style quantifiers compile.
@@ -417,10 +431,15 @@ test "regex compile caps pattern size and unroll, deduplicates, and format regex
     rv.push(.Object { keys: ks, values: vs })
     let _ = Schema.compile(.Object { keys: rk, values: rv })?
 
+    // `parse_unicode`-first preserves `ConstBounded` quantifier semantics.
+    let poss = Schema.compile(parse_json(r##"{"pattern":"^a*+a$"}"##)?)?
+    assert !poss.is_valid(parse_json(r##""aaa""##)?)
+
     let fr = Schema.compile(parse_json(r##"{"format":"regex"}"##)?, Options { format: .Assert })?
     assert fr.is_valid(parse_json(r##""^[a-z]+$""##)?)
     assert fr.is_valid(parse_json(r##""^[a-z]{5000}$""##)?)
     assert !fr.is_valid(parse_json(r##""[unclosed""##)?)
+    assert fr.validate(parse_json(r##""a**""##)?) is .Invalid { .. }
 
     // Over-budget `format: "regex"` yields `LimitExceeded`, never flipped by `not`.
     let not_fr = Schema.compile(

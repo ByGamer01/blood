@@ -62,9 +62,13 @@ Pure-Blood, zero-`unsafe` JSON Schema compiler and validator (`namespace jsonsch
   `BudgetMode.ConstBounded` first and fall back to `BudgetMode.Runtime` within
   those caps. Matching charges `max_steps` (1 step per 64 bytes for linear
   scans, or per 64 `max(1, op_count) * (len + 1)` when `Matcher.uses_pike()` is
-  true). `format: "regex"` uses syntax-only `regex.parse_runtime` (charged to
-  `max_steps`), returning `Verdict.LimitExceeded { kind: .Steps }` on parser
-  budget refusals so `not` never flips them to `Valid`.
+  true). Both pattern compilation and `format: "regex"` parse with
+  `regex.parse_unicode` first and fall back to `regex.parse_runtime` only on a
+  budget refusal (preserving `ConstBounded` quantifier semantics such as
+  rejecting `a**` and keeping `a*+` possessive). `format: "regex"` is
+  syntax-only, charged to `max_steps`, and returns
+  `Verdict.LimitExceeded { kind: .Steps }` on parser budget refusals so `not`
+  never flips them to `Valid`.
 - `multipleOf` charges `max_steps` on both the `u64` and `> u64.MAX` paths;
   divisors above `u64.MAX` use `std.bigint.BigInt` remainder and modular
   exponentiation (`10^shift mod b`) with no fixed exponent-gap cutoff, returning
