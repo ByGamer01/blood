@@ -247,18 +247,18 @@ priv fn pt_decode_lzma1(
 test "preset table matches XZ Utils 5.8.4 levels 0-9 and extreme" {
     let p0: LzmaOptions = preset(0u64)?
     assert p0.dict_size == 262_144u64 && p0.mode is .Fast
-    assert p0.mf is .Hc3 && p0.nice_len == 128u64 && p0.depth == 4u64
+    assert p0.match_finder is .Hc3 && p0.nice_len == 128u64 && p0.depth is .Some(4u32)
     let p1: LzmaOptions = preset(1u64)?
-    assert p1.dict_size == 1_048_576u64 && p1.mf is .Hc4 && p1.depth == 8u64
+    assert p1.dict_size == 1_048_576u64 && p1.match_finder is .Hc4 && p1.depth is .Some(8u32)
     let p2: LzmaOptions = preset(2u64)?
-    assert p2.dict_size == 2_097_152u64 && p2.nice_len == 273u64 && p2.depth == 24u64
+    assert p2.dict_size == 2_097_152u64 && p2.nice_len == 273u64 && p2.depth is .Some(24u32)
     let p3: LzmaOptions = preset(3u64)?
-    assert p3.dict_size == 4_194_304u64 && p3.depth == 48u64
+    assert p3.dict_size == 4_194_304u64 && p3.depth is .Some(48u32)
     let p4: LzmaOptions = preset(4u64)?
     assert p4.dict_size == 4_194_304u64 && p4.mode is .Normal
-    assert p4.mf is .Bt4 && p4.nice_len == 16u64 && p4.depth == 0u64
+    assert p4.match_finder is .Bt4 && p4.nice_len == 16u64 && p4.depth is .None
     let p5: LzmaOptions = preset(5u64)?
-    assert p5.dict_size == 8_388_608u64 && p5.nice_len == 32u64 && p5.mf is .Bt4
+    assert p5.dict_size == 8_388_608u64 && p5.nice_len == 32u64 && p5.match_finder is .Bt4
     let p6: LzmaOptions = preset(6u64)?
     assert p6 == LzmaOptions {}
     assert p6.nice_len == 64u64 && p6.lc == 3u64 && p6.lp == 0u64 && p6.pb == 2u64
@@ -269,48 +269,51 @@ test "preset table matches XZ Utils 5.8.4 levels 0-9 and extreme" {
     let p9: LzmaOptions = preset(9u64)?
     assert p9.dict_size == 67_108_864u64
     let e3: LzmaOptions = preset(3u64, .Extreme)?
-    assert e3.mode is .Normal && e3.mf is .Bt4
-    assert e3.nice_len == 192u64 && e3.depth == 0u64
+    assert e3.mode is .Normal && e3.match_finder is .Bt4
+    assert e3.nice_len == 192u64 && e3.depth is .None
     let e5: LzmaOptions = preset(5u64, .Extreme)?
-    assert e5.nice_len == 192u64 && e5.depth == 0u64
+    assert e5.nice_len == 192u64 && e5.depth is .None
     let e6: LzmaOptions = preset(6u64, .Extreme)?
-    assert e6.nice_len == 273u64 && e6.depth == 512u64
+    assert e6.nice_len == 273u64 && e6.depth is .Some(512u32)
     let e9: LzmaOptions = preset(9u64, .Extreme)?
-    assert e9.dict_size == 67_108_864u64 && e9.nice_len == 273u64 && e9.depth == 512u64
+    assert e9.dict_size == 67_108_864u64 && e9.nice_len == 273u64 && e9.depth is .Some(512u32)
     for lvl: u64 in 0u64..10u64 {
         let pe: LzmaOptions = preset(lvl, .Extreme)?
-        assert pe.mode is .Normal && pe.mf is .Bt4
+        assert pe.mode is .Normal && pe.match_finder is .Bt4
         if lvl == 3u64 || lvl == 5u64 {
-            assert pe.nice_len == 192u64 && pe.depth == 0u64
+            assert pe.nice_len == 192u64 && pe.depth is .None
         } else {
-            assert pe.nice_len == 273u64 && pe.depth == 512u64
+            assert pe.nice_len == 273u64 && pe.depth is .Some(512u32)
         }
     }
     assert preset(6u64)? == p6
     assert preset(6u64, .Normal)? == p6
     assert preset(6u64, .Extreme)? == e6
     let bad: Result<LzmaOptions, LzmaOptions.Error> = try { .Ok(preset(10u64)?) } catch { e => .Err(e) }
-    assert bad is .Err(.Preset)
+    assert bad is .Err(.InvalidPreset)
 }
 
 test "option validation, props byte, dictionary props, and LZMA_Alone header" {
+    assert std.mem.size_of<LzmaOptions>() == 56u64
     LzmaOptions {}.validate()?
+    LzmaOptions { depth: .Some(1u32) }.validate()?
+    LzmaOptions { depth: .Some(0xffff_ffffu32) }.validate()?
     let bad_dict_low: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { dict_size: 4095u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_dict_low is .Err(.Dictionary)
+    assert bad_dict_low is .Err(.InvalidDictionary)
     let bad_dict_high: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { dict_size: 1_610_612_737u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_dict_high is .Err(.Dictionary)
+    assert bad_dict_high is .Err(.InvalidDictionary)
     let bad_lc: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { lc: 5u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_lc is .Err(.Lc)
+    assert bad_lc is .Err(.InvalidLc)
     let bad_lp: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { lp: 5u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_lp is .Err(.Lp)
+    assert bad_lp is .Err(.InvalidLp)
     let bad_sum: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { lc: 3u64, lp: 2u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_sum is .Err(.LcLpSum)
+    assert bad_sum is .Err(.InvalidLcLpSum)
     let bad_pb: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { pb: 5u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_pb is .Err(.Pb)
+    assert bad_pb is .Err(.InvalidPb)
     let bad_nice: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { nice_len: 1u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_nice is .Err(.Nice)
-    let bad_depth: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { depth: 0x1_0000_0000u64 }.validate()?) } catch { e => .Err(e) }
-    assert bad_depth is .Err(.Depth)
+    assert bad_nice is .Err(.InvalidNiceLen)
+    let bad_depth: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { depth: .Some(0u32) }.validate()?) } catch { e => .Err(e) }
+    assert bad_depth is .Err(.InvalidDepth)
     assert pt_props_byte(LzmaOptions {}) == 0x5du8
     assert pt_props_byte(LzmaOptions { lc: 0u64, lp: 0u64, pb: 0u64 }) == 0u8
     assert pt_props_byte(LzmaOptions { lc: 4u64, lp: 0u64, pb: 4u64 }) == 184u8
@@ -401,7 +404,7 @@ test "raw LZMA2 roundtrips all presets, match finders, modes, and contexts" {
             for ctx in contexts.view_of() {
                 let opts: LzmaOptions = LzmaOptions {
                     dict_size: 65_536u64, lc: ctx.lc, lp: ctx.lp, pb: ctx.pb,
-                    mode: mode, nice_len: 16u64, mf: mf, depth: 8u64,
+                    mode: mode, nice_len: 16u64, match_finder: mf, depth: .Some(8u32),
                 }
                 let small: Vec<u8> = pt_sample()
                 let enc: Vec<u8> = encode_lzma2_raw(small.view_of(), opts)?
@@ -433,10 +436,10 @@ test "raw LZMA1 and LZMA_Alone roundtrip with end marker for all presets and opt
         assert std.bytes.eq(dec_alone.view_of(), data.view_of())
     }
     let custom: Vec<LzmaOptions> = [
-        LzmaOptions { dict_size: 4096u64, lc: 0u64, lp: 4u64, pb: 4u64, nice_len: 2u64, mf: MatchFinder.Bt2, mode: LzmaMode.Fast },
-        LzmaOptions { dict_size: 65_536u64, lc: 4u64, lp: 0u64, pb: 0u64, nice_len: 273u64, mf: MatchFinder.Bt4, mode: LzmaMode.Normal, depth: 512u64 },
-        LzmaOptions { dict_size: 262_144u64, lc: 1u64, lp: 3u64, pb: 2u64, nice_len: 8u64, mf: MatchFinder.Hc3, mode: LzmaMode.Fast, depth: 4u64 },
-        LzmaOptions { dict_size: 1_048_576u64, lc: 2u64, lp: 2u64, pb: 1u64, nice_len: 32u64, mf: MatchFinder.Hc4, mode: LzmaMode.Normal, depth: 16u64 },
+        LzmaOptions { dict_size: 4096u64, lc: 0u64, lp: 4u64, pb: 4u64, nice_len: 2u64, match_finder: MatchFinder.Bt2, mode: LzmaMode.Fast },
+        LzmaOptions { dict_size: 65_536u64, lc: 4u64, lp: 0u64, pb: 0u64, nice_len: 273u64, match_finder: MatchFinder.Bt4, mode: LzmaMode.Normal, depth: .Some(512u32) },
+        LzmaOptions { dict_size: 262_144u64, lc: 1u64, lp: 3u64, pb: 2u64, nice_len: 8u64, match_finder: MatchFinder.Hc3, mode: LzmaMode.Fast, depth: .Some(4u32) },
+        LzmaOptions { dict_size: 1_048_576u64, lc: 2u64, lp: 2u64, pb: 1u64, nice_len: 32u64, match_finder: MatchFinder.Hc4, mode: LzmaMode.Normal, depth: .Some(16u32) },
     ]
     for opts in custom.view_of() {
         let raw: Vec<u8> = encode_lzma1_raw(data.view_of(), opts)?
@@ -499,7 +502,7 @@ test "multi-chunk raw LZMA2 continuation and dictionary-limited matching" {
     // Small dictionary: repeated data across dictionary-sized gaps still roundtrips.
     let small_dict: LzmaOptions = LzmaOptions {
         dict_size: 4096u64, lc: 3u64, lp: 0u64, pb: 2u64,
-        mode: LzmaMode.Fast, nice_len: 32u64, mf: MatchFinder.Hc4, depth: 8u64,
+        mode: LzmaMode.Fast, nice_len: 32u64, match_finder: MatchFinder.Hc4, depth: .Some(8u32),
     }
     let windowed: Vec<u8> = pt_concat([
         pt_payload(5_000u64, 0xabcd_ef01_2345_6789u64),
@@ -528,7 +531,7 @@ test "normal optimal parser handles long matches and non-default contexts" {
     // Normal mode with HC4 and a non-default context also goes through the parser fallback.
     let hc: LzmaOptions = LzmaOptions {
         dict_size: 262_144u64, lc: 2u64, lp: 2u64, pb: 1u64,
-        mode: LzmaMode.Normal, nice_len: 32u64, mf: MatchFinder.Hc4, depth: 16u64,
+        mode: LzmaMode.Normal, nice_len: 32u64, match_finder: MatchFinder.Hc4, depth: .Some(16u32),
     }
     let small: Vec<u8> = pt_sample()
     let hc_enc: Vec<u8> = encode_lzma2_raw(small.view_of(), hc)?
@@ -630,7 +633,7 @@ test "encoder probability, metadata packing, and son layout bounds" {
         MatchFinder.Bt3, MatchFinder.Bt4,
     ]
     for mf in mfs {
-        let opts: LzmaOptions = LzmaOptions { dict_size: 6_144u64, mf: mf }
+        let opts: LzmaOptions = LzmaOptions { dict_size: 6_144u64, match_finder: mf }
         let layout: CfgMf = cfg_mf_new_with_eff(6_144u64, opts)
         assert layout.ring_slots >= 1u64
         assert (layout.ring_slots & (layout.ring_slots - 1u64)) == 0u64
@@ -671,7 +674,7 @@ test "unusual dictionary sizes roundtrip for every match finder" {
         for dict in dicts {
             let opts: LzmaOptions = LzmaOptions {
                 dict_size: dict, lc: 3u64, lp: 0u64, pb: 2u64,
-                mode: LzmaMode.Normal, nice_len: 16u64, mf: mf, depth: 8u64,
+                mode: LzmaMode.Normal, nice_len: 16u64, match_finder: mf, depth: .Some(8u32),
             }
             let enc: Vec<u8> = encode_lzma2_raw(data.view_of(), opts)?
             assert enc.len() > 0u64 && enc[enc.len() - 1u64] == 0x00u8
@@ -694,7 +697,7 @@ test "lc lp pb boundary combinations and preset extremes roundtrip" {
                     let opts: LzmaOptions = LzmaOptions {
                         dict_size: 65_536u64, lc: lc, lp: lp, pb: pb,
                         mode: LzmaMode.Normal, nice_len: 16u64,
-                        mf: MatchFinder.Bt4, depth: 8u64,
+                        match_finder: MatchFinder.Bt4, depth: .Some(8u32),
                     }
                     let enc: Vec<u8> = encode_lzma2_raw(data.view_of(), opts)?
                     let dec: Vec<u8> = pt_decode_lzma2(
@@ -738,7 +741,7 @@ test "parser batch boundaries roundtrip across all match finders" {
             data.push_bytes(base.view_of()[0u64..n])
             let opts: LzmaOptions = LzmaOptions {
                 dict_size: 65_536u64, lc: 3u64, lp: 0u64, pb: 2u64,
-                mode: LzmaMode.Normal, nice_len: 16u64, mf: mf, depth: 8u64,
+                mode: LzmaMode.Normal, nice_len: 16u64, match_finder: mf, depth: .Some(8u32),
             }
             let enc: Vec<u8> = encode_lzma2_raw(data.view_of(), opts)?
             let dec: Vec<u8> = pt_decode_lzma2(

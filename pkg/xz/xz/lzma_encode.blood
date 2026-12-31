@@ -530,13 +530,13 @@ priv fn cfg_mf_hash_bytes(kind: MatchFinder) -> u64 {
 }
 
 priv fn cfg_effective_nice(options: LzmaOptions) -> u64 {
-    std.num.max<u64>(cfg_mf_hash_bytes(options.mf), options.nice_len)
+    std.num.max<u64>(cfg_mf_hash_bytes(options.match_finder), options.nice_len)
 }
 
 priv fn cfg_effective_depth(options: LzmaOptions) -> u64 {
-    if options.depth != 0u64 { return options.depth }
+    if options.depth is .Some(depth) { return depth.to_u64() }
     let nice: u64 = cfg_effective_nice(options)
-    if cfg_mf_is_bt(options.mf) {
+    if cfg_mf_is_bt(options.match_finder) {
         16u64 + nice / 2u64
     } else {
         4u64 + nice / 4u64
@@ -590,14 +590,14 @@ priv fn cfg_mf_new_with_eff(eff: u64, options: LzmaOptions) -> CfgMf {
     let base: u64 = cfg_pow2_ceil(std.num.max<u64>(1024u64, eff))
     // HC4's hash-chain index targets four positions per bucket on a full dictionary
     // instead of eight, reducing dependent chain walks on incompressible inputs.
-    let table_slots: u64 = if options.mf is .Bt2 {
+    let table_slots: u64 = if options.match_finder is .Bt2 {
         65_536u64
-    } else if options.mf is .Hc4 {
+    } else if options.match_finder is .Hc4 {
         std.num.min<u64>(1u64 << 24u64, std.num.max<u64>(1024u64, base / 4u64))
     } else {
         std.num.min<u64>(1u64 << 24u64, std.num.max<u64>(1024u64, base / 8u64))
     }
-    let table3_slots: u64 = if options.mf is .Hc4 || options.mf is .Bt4 {
+    let table3_slots: u64 = if options.match_finder is .Hc4 || options.match_finder is .Bt4 {
         std.num.min<u64>(65_536u64, std.num.max<u64>(1024u64, base))
     } else {
         0u64
@@ -614,7 +614,7 @@ priv fn cfg_mf_new_with_eff(eff: u64, options: LzmaOptions) -> CfgMf {
         Vec.new<u32>()
     }
     let table2: Vec<u32> = Vec.filled<u32>(table2_slots, 0u32)
-    let is_bt: bool = cfg_mf_is_bt(options.mf)
+    let is_bt: bool = cfg_mf_is_bt(options.match_finder)
     let son_slots: u64 = if is_bt { ring_slots * CFG_SON_CHILDREN } else { ring_slots }
     assert son_slots >= 1u64 && (son_slots & (son_slots - 1u64)) == 0u64
     if is_bt {
@@ -623,7 +623,7 @@ priv fn cfg_mf_new_with_eff(eff: u64, options: LzmaOptions) -> CfgMf {
     }
     let son: Vec<u32> = Vec.filled<u32>(son_slots, 0u32)
     CfgMf {
-        kind: options.mf,
+        kind: options.match_finder,
         dict_size: options.dict_size,
         ring_slots: ring_slots,
         ring_mask: ring_slots - 1u64,

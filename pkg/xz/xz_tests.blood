@@ -763,13 +763,25 @@ test "crc64 known vector and incremental continuation" {
 
 test "encoder dictionary property maps back to its byte" {
     assert lzma_enc_new_cfg(3u64, 0u64, 2u64).probs_len == 8004u64
+    assert LzmaOptions {}.dict_size == 8_388_608u64
     assert lzma2_dict_prop_for_size_lookup(8_388_608u64) is .Some(0x16u8)
     assert lzma2_dict_prop(8_388_608u64)? == 0x16u8
+    let p0: LzmaOptions = preset(0u64)?
+    assert p0.dict_size == TEST_DICT_SIZE && p0.match_finder is .Hc3 && p0.depth is .Some(4u32)
     let got: Result<u8, Error> = try { .Ok(lzma2_dict_prop(TEST_DICT_SIZE)?) } catch { e => .Err(e) }
     match got {
         .Ok { value: p } => assert p == TEST_DICT_PROP,
         .Err { error: _ } => assert false,
     }
+    // Default compress emits the preset 0 block dictionary property byte.
+    let comp: Vec<u8> = compress(b"hello world\n")
+    let cursor: u64 = 14u64
+    let _ = read_vli(comp.view_of(), mut cursor, comp.len())?
+    let _ = read_vli(comp.view_of(), mut cursor, comp.len())?
+    let _ = read_vli(comp.view_of(), mut cursor, comp.len())?
+    let props_len: u64 = read_vli(comp.view_of(), mut cursor, comp.len())?
+    assert props_len == 1u64
+    assert comp[cursor] == TEST_DICT_PROP
 }
 
 test "unsized block truncation and direct LZMA2 decoder validation" {
