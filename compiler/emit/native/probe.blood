@@ -229,7 +229,7 @@ priv fn np_posix_bs_refuse_msg(pkg: str, src_path: str, inc_log: NpIncLogState) 
 ///   operands fail closed without spuriously refusing benign external packages such as inactive
 ///   `_WIN32` branches or comment trigraphs).
 /// - `RefuseExt`: force-rebuild, decline caching, AND refuse external packages
-///   (`NativeExternalRefusal`, surfaced as `EPERM` by `native_jobs_with_stats`) because
+///   (`NativeExternalRefusal`) because
 ///   real bytes from an unverified backslash `#embed` or `#include` could reach the object.
 @derive(Copy)
 priv enum NpPosixBs { Ok, Force, RefuseExt }
@@ -415,7 +415,7 @@ priv fn np_probe_failed(why: str) -> NativeProbed {
 /// `native_spec_gate`) without conflating it with a real filesystem `IoFailed { code: EPERM }`.
 priv struct NativeExternalRefusal {
     priv at: str
-    priv msg: str
+    priv message: str
 }
 
 /// Run every miss's probe in one `run_batch` window, each under `plan.probe_timeout_ns`, and settle
@@ -483,7 +483,7 @@ priv fn np_run_probes(
                     mut disk, plan, m.pkg, m.confine_root, m.src_path,
                     m.flags, "$dir/dep-$k.d", "$dir/inc-$k.txt", mut memo, m.archive_roots.view_of(),
                 ) is .Some(msg) {
-                    fail NativeExternalRefusal { at: m.src_path.clone(), msg }
+                    fail NativeExternalRefusal { at: m.src_path.clone(), message: msg }
                 }
             }
             if strict_dep { fail blood.drive_core.IoFailed { path: m.src_path.clone(), code: std.os.EIO } }
@@ -496,7 +496,7 @@ priv fn np_run_probes(
         let .Some(pr) = np_read_probe(mut disk, mut memo, "$dir/dep-$k.d", "$dir/inc-$k.txt", m.src_path, m.flags, orig_date_time) else {
             if m.external {
                 let label = np_ext_label(m.pkg)
-                fail NativeExternalRefusal { at: m.src_path.clone(), msg: "refused external package `$label` (${m.src_path}): missing or malformed clang depfile" }
+                fail NativeExternalRefusal { at: m.src_path.clone(), message: "refused external package `$label` (${m.src_path}): missing or malformed clang depfile" }
             }
             if strict_dep { fail blood.drive_core.IoFailed { path: m.src_path.clone(), code: std.os.EIO } }
             out.push(np_probe_failed("bad-dep"))
@@ -511,13 +511,13 @@ priv fn np_run_probes(
         let local_unsafe_asm = false
         if m.external {
             if np_check_external_deps(plan, m.pkg, m.confine_root, m.src_path, deps, mut memo, m.archive_roots.view_of()) is .Some(msg) {
-                fail NativeExternalRefusal { at: m.src_path.clone(), msg }
+                fail NativeExternalRefusal { at: m.src_path.clone(), message: msg }
             }
             if msvc_x86 {
                 let pp_res = np_check_external_preprocessed(mut disk, m.pkg, m.src_path, "$dir/pp-$k.i", m.flags)
                 std.os.unlink_quiet("$dir/pp-$k.i")
                 if pp_res is .Some(msg) {
-                    fail NativeExternalRefusal { at: m.src_path.clone(), msg }
+                    fail NativeExternalRefusal { at: m.src_path.clone(), message: msg }
                 }
             }
         } else {
@@ -534,13 +534,13 @@ priv fn np_run_probes(
         if m.external && !std.os.windows() && (inc_log is .Failed) {
             fail NativeExternalRefusal {
                 at: m.src_path.clone(),
-                msg: np_posix_bs_refuse_msg(m.pkg, m.src_path, .Failed),
+                message: np_posix_bs_refuse_msg(m.pkg, m.src_path, .Failed),
             }
         }
         if m.external && (posix_bs is .RefuseExt) {
             fail NativeExternalRefusal {
                 at: m.src_path.clone(),
-                msg: np_posix_bs_refuse_msg(m.pkg, m.src_path, inc_log),
+                message: np_posix_bs_refuse_msg(m.pkg, m.src_path, inc_log),
             }
         }
         let any_mutes = np_any_mutes(memo, deps.paths, pure_embeds)
@@ -684,7 +684,7 @@ priv fn native_jobs_with_proof_snapshot(
             flags = native_with_external_no_asm(flags, true)
             if sys {
                 if np_check_external_source_fields(plan, s.pkg, s.confine_root, src_path, flags, mut memo, s.archive_roots.view_of()) is .Some(msg) {
-                    fail NativeExternalRefusal { at: src_path, msg }
+                    fail NativeExternalRefusal { at: src_path, message: msg }
                 }
             }
         }
@@ -826,25 +826,6 @@ priv fn native_jobs_with_proof_snapshot(
     snap.dirs_digest = np_hash_watched_dirs_snapshot(snap.watched_dirs.clone(), memo)
     if snap.dirs_digest is .None { snap.snapshot_ok = false }
     snap
-}
-
-/// Resolve `plan.sources` to `NativeJob`s (`native_jobs_with_proof_snapshot`), answering
-/// `(jobs, spawned_probes)`. With `strict_dep`, a probe that fails fails the call.
-/// External-package policy refusals surface as `IoFailed` with `std.os.EPERM`.
-priv fn native_jobs_with_stats(
-    plan: NativePlan,
-    mut disk: blood.drive_core.Disk,
-    strict_dep: bool,
-) -> (Vec<NativeJob>, u64) needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
-    let mode = if strict_dep { NativeJobsMode.StrictStats } else { NativeJobsMode.EmitBuild }
-    let snap = try {
-        native_jobs_with_proof_snapshot(plan, mut disk, mode)?
-    } catch {
-        NativeExternalRefusal { msg, .. } => fail blood.drive_core.IoFailed { path: msg, code: std.os.EPERM }
-        NotFound {} => fail NotFound {}
-        blood.drive_core.IoFailed { path, code } => fail blood.drive_core.IoFailed { path, code }
-    }
-    (snap.jobs, snap.spawned_probes)
 }
 
 /// Outcome of `native_verify_compiled_job_unchanged`: whether the depfile can be published via
