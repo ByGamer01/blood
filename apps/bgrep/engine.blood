@@ -439,11 +439,14 @@ priv fn compile_regex_engine(q: str, fold: bool, word: bool, opts: Options) -> E
     let used_req_as_hints: bool = false
     let min_req: u64 = req_lits_min_len_no_nl(eff_info.required_literals)
     // Folded patterns have no `alt_req_plan`, so a 1-byte folded lead (even `z`/`Z`, which hits
-    // every ISO-8601 timestamp) yields to a `>= 2`-byte required literal set just as when absent.
-    let folded_1b_lead: bool = any_lead_fold && req_lits_min_len_no_nl(leads) == 1u64
-    if min_req >= 2 && (hints.len() == 0 || folded_1b_lead) {
+    // every ISO-8601 timestamp) yields to a `>= 2`-byte required literal set, and a 2-byte folded
+    // lead (e.g. `post`/`res` cut short at `s` in `(?i)(get|put|post) /api/v[0-9]`) yields to a
+    // `>= 3`-byte required literal set just as when absent.
+    let min_lead: u64 = req_lits_min_len_no_nl(leads)
+    let short_folded_lead: bool = any_lead_fold && (min_lead == 1u64 || (min_lead == 2u64 && min_req >= 3u64))
+    if min_req >= 2 && (hints.len() == 0 || short_folded_lead) {
         // Use sound inner/folded required literals (e.g. `_SUSPEND`, `(?i)\bTODO(`, `(?i)z.*(?:foo|bar)`)
-        // as a full-line SIMD prefilter when no lead or only a 1-byte folded lead exists.
+        // as a full-line SIMD prefilter when no lead or only a short folded lead exists.
         hints.clear()
         for rl in req_lits { hints.push(rl.clone()) }
         hint_fold = req_fold
@@ -490,14 +493,12 @@ priv fn compile_regex_engine(q: str, fold: bool, word: bool, opts: Options) -> E
     } else {
         .None
     }
-    let want_pair_am: bool = !(matcher.prefilter() is .Pair { .. }) && short_hint
-    let want_dom_am: bool = hint_domain is .AsciiOnly
-    if (ascii_matcher is .None) && matcher.has_fast_wide_class() && (dot_pair is .None) && (class_pair is .None) && !no_unicode && !mixed_or_multi && !matcher.uses_pike() && info.allows_ascii_fast && (want_pair_am || want_dom_am) {
-        let extra_am: Option<regex.Matcher> = try {
+    if (ascii_matcher is .None) && matcher.has_fast_wide_class() && (dot_pair is .None) && (class_pair is .None) && !no_unicode && !mixed_or_multi && !matcher.uses_pike() && info.allows_ascii_fast && !(matcher.prefilter() is .Pair { .. }) && short_hint {
+        let pair_am: Option<regex.Matcher> = try {
             let am: regex.Matcher = compile_ascii_matcher(text, word, has_lazy)?
-            if !am.uses_pike() && ((want_dom_am && am.has_flat_dfa()) || (am.prefilter() is .Pair { .. })) { .Some(am) } else { .None }
+            if !am.uses_pike() && (am.prefilter() is .Pair { .. }) { .Some(am) } else { .None }
         } catch { regex.Refused { .. } => .None }
-        ascii_matcher = extra_am
+        ascii_matcher = pair_am
     }
     let anchor: Option<AnchorWindow> = if !line_anchors || info.anchored_start || mixed_or_multi || word { .None } else { try_build_anchor_window(q, fold) }
     let lit_anchor: Option<LitAnchor> = if !line_anchors || info.mixed_anchor { .None } else { try_build_lit_anchor(q, fold) }

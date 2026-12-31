@@ -349,13 +349,13 @@ pub enum HaystackKind {
 }
 
 /// Sound disjunction of leading literal prefixes (up to 64 non-empty entries, each at most
-/// `LITERAL_LIMIT` bytes) extracted from the already-folded `Parsed` AST. When non-empty, every
+/// 64 bytes) extracted from the already-folded `Parsed` AST. When non-empty, every
 /// match in a haystack of domain `haystack` starts with at least one returned entry; returns `[]`
 /// when no sound non-empty lead set exists (never emits `""`).
 ///
 /// `fold: true` is an ASCII-case-insensitive candidate-prefilter over-approximation (for example,
 /// `(?i:ab)C` yields `text: "abC", fold: true`). Under `.Any`, exact non-ASCII Unicode scalars are
-/// kept with `fold: false` (matching `PatternInfo.lead_literals`), while multi-scalar Unicode fold
+/// kept exact without setting `fold` (so `(?i:ab)é` yields `"abé"` with `fold: true`), while multi-scalar Unicode fold
 /// orbits stop the prefix. Under `.AsciiOnly`, each atom's set is intersected with `0..128` (so
 /// `(?i)s` yields `"s"` and `[aé]` yields `"a"`), so callers must verify the haystack is pure
 /// ASCII, not merely free of `ſ`/`K`; an empty ASCII intersection closes the prefix.
