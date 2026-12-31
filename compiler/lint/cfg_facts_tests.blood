@@ -326,6 +326,38 @@ test "lint_cfg_call_recv_read tracks receiver access, ignores Fill, and honors d
     let cid: blood.ClosureId = blood.Ordinal.of(0)
     push_spanned_op(mut root, 15, .Closure { dst: t0, closure: cid, captures: [u_mut] })
     push_spanned_op(mut root, 16, .SpliceMut { site: u_view })
+    let tp_whole = blood.push_id(
+        mut root.places,
+        blood.cfg.Place { root: .Temp { temp: t0 }, steps: [], ty, path: pth, up: .None },
+    )
+    let tp_field = blood.push_id(
+        mut root.places,
+        blood.cfg.Place {
+            root: .Temp { temp: t0 }, steps: [.Field { index: 0 }], ty, path: pth, up: .None,
+        },
+    )
+    let u_tmv = blood.push_id(
+        mut root.uses, blood.cfg.UseSite { place: tp_whole, how: .Move, op: op0 },
+    )
+    let u_tmut = blood.push_id(
+        mut root.uses, blood.cfg.UseSite { place: tp_whole, how: .Mut, op: op0 },
+    )
+    let u_tfmv = blood.push_id(
+        mut root.uses, blood.cfg.UseSite { place: tp_field, how: .Move, op: op0 },
+    )
+    let u_oob = blood.push_id(
+        mut root.uses, blood.cfg.UseSite { place: blood.Ordinal.of(99), how: .Move, op: op0 },
+    )
+    push_spanned_op(mut root, 21, .Read { dst: t0, site: u_tmv })
+    push_spanned_op(mut root, 22, .Read { dst: t0, site: u_tmv })
+    cf_push_call(mut root, 22, 0, [a_view], [.View])
+    push_spanned_op(mut root, 23, .Read { dst: t0, site: u_tfmv })
+    cf_push_call(mut root, 23, 0, [a_view], [.View])
+    push_spanned_op(mut root, 24, .Read { dst: t0, site: u_tmut })
+    cf_push_call(mut root, 24, 0, [a_view], [.View])
+    cf_push_read(mut root, 25, loc, ty, .Move, false)
+    push_spanned_op(mut root, 26, .Read { dst: t0, site: u_oob })
+    push_spanned_op(mut root, 27, .Bind { local: loc, site: u_tmv })
 
     let op_cfg = blood.cfg.Cfg { entry: blood.Ordinal.of(0) }
     let to = blood.push_id(mut op_cfg.temps, blood.TY_ZERO)
@@ -362,13 +394,13 @@ test "lint_cfg_call_recv_read tracks receiver access, ignores Fill, and honors d
         step_cfg: .Some(step_cfg),
     }
     let got = lint_cfg_call_recv_read(checked)
-    for sp in [1u32, 6, 8, 10, 17, 18, 20] {
+    for sp in [1u32, 6, 8, 10, 17, 18, 20, 22] {
         assert got.get_cloned(sp) is .Some(true)
     }
-    for sp in [3u32, 4, 5, 7, 9, 11, 13, 14, 15, 16] {
+    for sp in [3u32, 4, 5, 7, 9, 11, 13, 14, 15, 16, 23, 24, 25, 26, 27] {
         assert got.get_cloned(sp) is .Some(false)
     }
-    assert got.get_cloned(2) is .None
-    assert got.get_cloned(12) is .None
-    assert got.get_cloned(19) is .None
+    for sp in [2u32, 12, 19, 21] {
+        assert got.get_cloned(sp) is .None
+    }
 }

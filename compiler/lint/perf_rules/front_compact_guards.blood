@@ -114,8 +114,27 @@ priv fn efc_arg_may_mutate(
     if ai != 0 { return false }
     if eid > std.u32.MAX.to_u64() { return true }
     let sp = eid.to_u32()
-    let is_dot = has_member || member.len() != 0 || idx.perf.open_dot.contains(sp)
+    // `has_member` marks leading-dot (`.Some(x)`), resolved member, or sealed calls whose `args[0]`
+    // already carries its explicit convention; only `!has_member` open dot calls hide `mut`.
+    let is_dot = !has_member && (member.len() != 0 || idx.perf.open_dot.contains(sp))
     if !is_dot { return false }
+    // Lowering drops a static `Def` owner in `args[0]` (e.g. `Gate.ready()`); keep value
+    // receivers such as constants and unresolved defs on the receiver-read check below.
+    if eid < subject.def.exprs.len()
+        && blood.check.dot_owner_call_ref(subject.def.exprs[eid], subject.def.exprs) is .Some(owner)
+        && owner.id < subject.def.refs.len()
+    {
+        let is_static = match subject.def.refs[owner.id] {
+            .External => ab_def_ref_env_row(subject, owner) is .Some(row)
+                && !(blood.check.classify_static_def_dot(
+                    subject.env.sig_view(row), member, "",
+                ) is .Value)
+            .SelfRef => subject.sig is .Some(sig)
+                && !(blood.check.classify_static_def_dot(sig, member, "") is .Value)
+            _ => false
+        }
+        if is_static { return false }
+    }
     if subject.checked is .Some(c) && eid < c.def.exprs.len() {
         if c.def.exprs[eid] is .Call { callee, args: sargs, .. }
             && callee.id < c.def.refs.len()
@@ -137,13 +156,10 @@ priv fn efc_arg_may_mutate(
                         && subject.env.sig_view(row).node is .Const
                     _ => true
                 }
-                let is_clone = if is_open {
-                    member.len() == 0
-                        && idx.perf.open_dot.get_view(sp) is .Some(w)
-                        && w == "clone"
-                } else {
-                    member == "clone"
-                }
+                let is_clone = is_open
+                    && member.len() == 0
+                    && idx.perf.open_dot.get_view(sp) is .Some(w)
+                    && w == "clone"
                 if recv_ok && is_clone { return false }
             }
             true

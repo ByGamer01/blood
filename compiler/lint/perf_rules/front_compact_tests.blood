@@ -233,7 +233,12 @@ test "lint EagerFrontCompact: checks unsealed dot-call receivers and mutating le
     hdr.push("fn ok_slice(xs: [u8]) -> bool { true }\n")
     hdr.push("fn ok_view(s: view str) -> bool { true }\n")
     hdr.push("const RO: [u8] = [1u8, 2u8]\n")
-    let target: u32 = 28
+    hdr.push("fn std.Vec.peek<T>(v: std.Vec<T>, i: u64) -> u64 { i }\n")
+    hdr.push("enum Maybe { None, Some(u64) }\n")
+    hdr.push("fn ok_maybe(m: Maybe) -> bool { true }\n")
+    hdr.push("fn Maybe.take_mut(mut off: u64) -> Maybe { off = 1\n .Some(off) }\n")
+    hdr.push("service Gate { fn ready() -> bool\n fn bump(mut off: u64) -> bool }\n")
+    let target: u32 = 33
     let shift = "v.copy_within(0, off, rem)\n v.truncate(rem)"
 
     let clear_src = "${hdr}fn probe(mut v: std.Vec<u64>, off: u64) {\n"
@@ -281,6 +286,38 @@ test "lint EagerFrontCompact: checks unsealed dot-call receivers and mutating le
     ro_ok.push("let rem = v.len() - off\n")
     ro_ok.push("if off >= rem && ok_slice(RO.clone()) { ${shift} }\n}\n")
     assert unsealed_front_compact_count(ro_ok, target)? == 0
+
+    let join_arg = "${hdr}fn probe(mut v: std.Vec<u64>, off: u64, flag: bool) {\n"
+    join_arg.push("let total = v.len()\n let _ = v.peek(if flag { 0u64 } else { 1u64 })\n")
+    join_arg.push("if off * 2 >= total { let rem = total - off\n ${shift} }\n}\n")
+    assert unsealed_front_compact_count(join_arg, target)? == 0
+
+    let join_recv = "${hdr}fn probe(mut v: std.Vec<u64>, off: u64, flag: bool) {\n"
+    join_recv.push("let rem = v.len() - off\n")
+    join_recv.push("if off >= rem && (if flag { std.bytes.Bytes { n: 1, c: 1 } }")
+    join_recv.push(" else { std.bytes.Bytes { n: 2, c: 2 } }).len() > 0 { ${shift} }\n}\n")
+    assert unsealed_front_compact_count(join_recv, target)? == 0
+
+    let lead_some = "${hdr}fn probe(mut v: std.Vec<u64>, off: u64) {\n"
+    lead_some.push("let rem = v.len() - off\n if off < rem { return }\n")
+    lead_some.push("let m: Maybe = .Some(off)\n let _ = m\n")
+    lead_some.push("if off >= rem && ok_maybe(.Some(off)) { ${shift} }\n}\n")
+    assert unsealed_front_compact_count(lead_some, target)? == 0
+
+    let lead_mut = "${hdr}fn probe(mut v: std.Vec<u64>, mut off: u64) {\n"
+    lead_mut.push("let rem = v.len() - off\n if off < rem { return }\n")
+    lead_mut.push("let m: Maybe = .take_mut(mut off)\n let _ = m\n ${shift}\n}\n")
+    assert unsealed_front_compact_count(lead_mut, target)? == 1
+
+    let svc_ok = "${hdr}fn probe(mut v: std.Vec<u64>, off: u64) needs { Gate } {\n"
+    svc_ok.push("let rem = v.len() - off\n")
+    svc_ok.push("if off >= rem && Gate.ready() { ${shift} }\n}\n")
+    assert unsealed_front_compact_count(svc_ok, target)? == 0
+
+    let svc_mut = "${hdr}fn probe(mut v: std.Vec<u64>, mut off: u64) needs { Gate } {\n"
+    svc_mut.push("let rem = v.len() - off\n")
+    svc_mut.push("if off >= rem && Gate.bump(mut off) { ${shift} }\n}\n")
+    assert unsealed_front_compact_count(svc_mut, target)? == 1
 
     // Synthetic conflict: value `.clone()` is reserved; pair a clone marker with mutating CFG.
     let clone_sub = tp_unsealed_subject(mut_cap, target)?
