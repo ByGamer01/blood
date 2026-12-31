@@ -30,6 +30,21 @@ priv fn physical_path_io_errno(kind: std.sys.IoKind) -> i32 {
 /// Bounded chunk size for streaming parent-directory scans in [[physical_path_stored_leaf]].
 priv const PHYSICAL_PATH_DIR_CHUNK: u64 = 4096
 
+/// Darwin `_PC_CASE_SENSITIVE` (`<sys/unistd.h>`): `0` means case-insensitive.
+priv const DARWIN_PC_CASE_SENSITIVE: i32 = 11
+
+@target(os: "macos")
+priv shareable extern service DarwinPathconfSys {
+    fn fpathconf(fd: i32, name: i32) -> i64 = "fpathconf"
+}
+
+priv fn physical_path_dir_folds_case(dir: std.os.DirFd) -> bool {
+    if !(std.os.target() is .MacOs) { return false }
+    provide { DarwinPathconfSys } {
+        DarwinPathconfSys.fpathconf(dir.raw_fd(), DARWIN_PC_CASE_SENSITIVE) == 0
+    }
+}
+
 priv enum FoldedLeaf {
     Absent
     Unique(str)
@@ -43,21 +58,14 @@ priv fn physical_path_resolve(path: str) -> str fails { std.os.Errno } {
 }
 
 priv fn physical_path_split_leaf(resolved: str) -> (str, str) fails { std.os.Errno } {
-    let parent = std.path.parent(resolved) catch {
-        NotFound => fail std.os.Errno { code: std.os.EINVAL }
-    }
-    let leaf = std.path.file_name(resolved) catch {
-        NotFound => fail std.os.Errno { code: std.os.EINVAL }
-    }
+    let parent = std.path.parent(resolved) ?? ""
+    let leaf = std.path.file_name(resolved) ?? ""
     if parent.len() == 0 || leaf.len() == 0 { fail std.os.Errno { code: std.os.EINVAL } }
     (parent, leaf)
 }
 
-priv fn physical_path_entry_matches(
-    dir: std.os.DirFd,
-    name: str,
-    orig_id: std.sys.FileId,
-) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+priv fn physical_path_entry_matches(dir: std.os.DirFd, name: str, orig_id: std.sys.FileId) -> bool
+    needs { std.os.Libc } fails { std.os.Errno } {
     let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { return false }
@@ -72,11 +80,8 @@ priv fn physical_path_entry_matches(
 /// Stops on an exact byte match (failing `ENOENT` on mismatch), else keeps a unique ASCII
 /// case-insensitive match. Fails `ENOTSUP` when `leaf` still resolves to `orig_id` without a
 /// recoverable spelling (such as Unicode case or NFC/NFD aliases), and `ENOENT` otherwise.
-priv fn physical_path_stored_leaf(
-    dir: std.os.DirFd,
-    leaf: str,
-    orig_id: std.sys.FileId,
-) -> str needs { std.os.Libc } fails { std.os.Errno } {
+priv fn physical_path_stored_leaf(dir: std.os.DirFd, leaf: str, orig_id: std.sys.FileId) -> str
+    needs { std.os.Libc } fails { std.os.Errno } {
     let cur = std.os.DirCursor.new()
     let buf = std.bytes.Bytes.new()
     let leaf_bytes: [u8] = leaf
@@ -106,40 +111,49 @@ priv fn physical_path_stored_leaf(
     }
 }
 
+priv fn physical_path_verify_file(move cand: str, orig_id: std.sys.FileId) -> str
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let meta = std.sys.stat_meta(std.os.lstat(cand)?)
+    if !(meta.kind is .File) || meta.file_id() != .Some(orig_id) {
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    cand
+}
+
 /// Resolves `path` with a Darwin-style `fd_path` lookup, keeping the resolved leaf name for
 /// multi-link regular files because `F_GETPATH` can report a sibling hardlink.
-priv fn physical_path_darwin_with(
-    path: str,
-    fd_path: (i32) -> Result<str, std.os.Errno>,
-) -> str needs { std.os.Libc } fails { std.os.Errno } {
+priv fn physical_path_darwin_with(path: str, fd_path: (i32) -> Result<str, std.os.Errno>) -> str
+    needs { std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
     defer std.os.close_quiet(move fd)
     let meta = std.sys.stat_meta(fd.fstat()?)
-    if !(meta.kind is .File) || meta.nlink <= 1 {
-        return match fd_path(fd.borrow().raw_fd()) {
-            .Ok(p) => p
-            .Err(err) => fail err
-        }
-    }
+    let direct = fd_path(fd.borrow().raw_fd())?
+    if !(meta.kind is .File) || meta.nlink <= 1 { return direct }
     let .Some(orig_id) = meta.file_id() else { fail std.os.Errno { code: std.os.EINVAL } }
-    let (parent, leaf) = physical_path_split_leaf(physical_path_resolve(path)?)?
+    let resolved = physical_path_resolve(path)?
+    let (parent, leaf) = physical_path_split_leaf(resolved)?
+    if direct == resolved { return physical_path_verify_file(move direct, orig_id)? }
     let dir = std.os.DirFd.open_dir_nofollow(parent)?
     defer std.os.DirFd.close_quiet(move dir)
+    let early_parent = Option<str>.None
+    if (try physical_path_split_leaf(direct)) is .Ok((dp, dl)) && dl == leaf {
+        let cp = fd_path(dir.raw_fd())?
+        if cp == dp { return physical_path_verify_file(move direct, orig_id)? }
+        early_parent = .Some(cp)
+    }
     let stored = physical_path_stored_leaf(dir, leaf, orig_id)?
-    // On a case-sensitive volume, reject a folded sibling when `leaf` itself was unlinked.
-    if stored != leaf && !physical_path_entry_matches(dir, leaf, orig_id)? {
-        fail std.os.Errno { code: std.os.ENOENT }
+    if stored != leaf {
+        if !physical_path_entry_matches(dir, leaf, orig_id)? {
+            fail std.os.Errno { code: std.os.ENOENT }
+        }
+        // Case-sensitive APFS still folds Unicode normalization; reject a folded sibling.
+        if !physical_path_dir_folds_case(dir) { fail std.os.Errno { code: std.os.ENOTSUP } }
     }
-    let canon_parent = match fd_path(dir.raw_fd()) {
-        .Ok(p) => p
-        .Err(err) => fail err
+    let canon_parent = match move early_parent {
+        .Some(p) => p
+        .None => fd_path(dir.raw_fd())?
     }
-    let canon = std.path.join(canon_parent, stored)
-    let canon_meta = std.sys.stat_meta(std.os.lstat(canon)?)
-    if !(canon_meta.kind is .File) || canon_meta.file_id() != .Some(orig_id) {
-        fail std.os.Errno { code: std.os.ENOENT }
-    }
-    canon
+    physical_path_verify_file(std.path.join(canon_parent, stored), orig_id)?
 }
 
 priv fn physical_path_darwin(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
@@ -252,12 +266,14 @@ priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.
 /// On macOS (`F_GETPATH`) and Windows (`GetFinalPathNameByHandleW`), the returned path uses the
 /// filesystem's stored case. On macOS, `F_GETPATH` opens the target with `O_RDONLY`, so search-only
 /// (`0111`) directories fail with `EACCES`. For regular files with multiple hard links on macOS,
-/// symlinks are resolved first, the parent directory is opened with `O_RDONLY` for its physical
-/// path (so a search-only `0111` parent fails with `EACCES`), and the resolved leaf is matched
-/// against the parent's stored entries (exact match first, then a unique ASCII case-insensitive
-/// match; non-ASCII case-folded or differently normalized leaf aliases that still resolve to the
-/// same file fail `ENOTSUP`), and the joined path is verified without following symlinks to be a
-/// regular file with the same `FileId`. On Windows, a leading `\\?\` verbatim prefix is
+/// symlinks are resolved first; when `F_GETPATH` matches that resolved path, it returns without
+/// opening the parent (so a search-only `0111` parent succeeds). Otherwise the parent is opened
+/// with `O_RDONLY` (failing `EACCES` on a `0111` parent): an exact-byte leaf match in the same
+/// physical parent skips scanning, else the leaf is matched against stored entries (exact match
+/// first, then a unique ASCII case-insensitive match when `_PC_CASE_SENSITIVE` reports `0`;
+/// non-ASCII case-folded or differently normalized aliases still resolving to the same file fail
+/// `ENOTSUP`). The returned path is verified without following symlinks to be a regular file with
+/// the same `FileId`. On Windows, a leading `\\?\` verbatim prefix is
 /// stripped only when reopening the normalized path without following reparse points yields the
 /// same `FileIdInfo` identity; otherwise the verbatim path is kept. On Linux, symlink expansion
 /// and dot folding run via [[std.sys.SystemFs]] and do not recover stored case on
