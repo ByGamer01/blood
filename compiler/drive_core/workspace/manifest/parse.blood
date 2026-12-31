@@ -120,6 +120,7 @@ pub fn LinkTarget.is_windows(lt: LinkTarget) -> bool {
     }
 }
 
+// compat: expires: 2027-01-28 (#13293) delete once pinned seed reads Ffi.links and manifests move
 /// Per-OS `Ffi` link keys in merge order, kept during seed cutover until the seed reads `links`.
 priv const FFI_SECTION_KEYS: [(str, LinkTarget); 4] = [
     ("common", .All),
@@ -988,20 +989,40 @@ priv fn pkg_ffi_archives(tree: blood.Surface, fields: Vec<blood.SurfaceExprField
     out
 }
 
-/// The `Ffi` a `.Some { value: .. }` holds, or the `Ffi { .. }` written directly.
-priv fn pkg_ffi_value(tree: blood.Surface, id: blood.SurfaceExprId) -> FfiSpec fails { ManifestError } {
+/// Unwrap an optional `ffi` field (`.None`, `.Some { value: Ffi { .. } }`, or bare `Ffi { .. }`)
+/// into its `Ffi` expression ID and validated fields.
+priv fn pkg_ffi_fields(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+) -> Option<(blood.SurfaceExprId, Vec<blood.SurfaceExprField>)> fails { ManifestError } {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        blood.SurfaceExprKind.ImplicitVariant { name: word } => {
+            if word == "None" { return .None }
+            fail ManifestError.UnknownWord { at: e.span, field: "ffi", word: word.clone() }
+        }
+        _ => ()
+    }
     let (tag, _) = pkg_tag(tree, id, "Ffi", .Some("ffi"))?
-    let target_id = if tag == "Some" {
+    let ffi_id = if tag == "Some" {
         let some_fields = pkg_fields(tree, id, "Some", ["value"], .Some("ffi"))?
         pkg_need(tree, id, some_fields, "Some", "value")?
     } else { id }
-    let ffi = pkg_fields(
+    let fields = pkg_fields(
         tree,
-        target_id,
+        ffi_id,
         "Ffi",
         ["symbols", "archives", "links", "common", "macos", "linux", "windows"],
         .Some("ffi"),
     )?
+    .Some((ffi_id, fields))
+}
+
+/// Decode a validated `Ffi` constructor's fields into an `FfiSpec`.
+priv fn pkg_ffi_value(
+    tree: blood.Surface,
+    ffi: Vec<blood.SurfaceExprField>,
+) -> FfiSpec fails { ManifestError } {
     let links_field = pkg_field(ffi, "links")
     if links_field is .Some(links_id) {
         for (key, _) in FFI_SECTION_KEYS {
@@ -1036,14 +1057,13 @@ priv fn pkg_ffi_value(tree: blood.Surface, id: blood.SurfaceExprId) -> FfiSpec f
 }
 
 /// The `ffi` field: left out or `.None` is no FFI at all.
-priv fn pkg_ffi(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> Option<FfiSpec> fails { ManifestError } {
-    let .Some(id) = pkg_field(fields, "ffi") else { return Option<FfiSpec>.None }
-    let e = tree.exprs[id.index()]
-    match e.kind {
-        blood.SurfaceExprKind.ImplicitVariant { name: word } => if word == "None" { Option<FfiSpec>.None }
-            else { fail ManifestError.UnknownWord { at: e.span, field: "ffi", word: word.clone() } },
-        _ => Option<FfiSpec>.Some(pkg_ffi_value(tree, id)?)
-    }
+priv fn pkg_ffi(
+    tree: blood.Surface,
+    fields: Vec<blood.SurfaceExprField>,
+) -> Option<FfiSpec> fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "ffi") else { return .None }
+    let .Some((_, ffi)) = pkg_ffi_fields(tree, id)? else { return .None }
+    .Some(pkg_ffi_value(tree, ffi)?)
 }
 
 /// Whether `p` is a confined, canonical package-relative `.ico` path: passes [[pkg_link_confined]]

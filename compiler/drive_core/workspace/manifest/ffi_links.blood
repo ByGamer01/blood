@@ -20,78 +20,6 @@ priv fn is_ffi_section_key(name: str) -> bool {
     false
 }
 
-priv struct BracedConstruct {
-    priv span: MeSpan
-    priv open_brace: u64
-    priv close_brace: u64
-    priv names: Vec<str>
-    priv starts: Vec<u64>
-    priv vals: Vec<MeSpan>
-}
-
-priv fn locate_braced_construct(
-    src: str,
-    tree: blood.Surface,
-    id: blood.SurfaceExprId,
-    tag: str,
-    field: str,
-    fields: [blood.SurfaceExprField],
-) -> BracedConstruct fails { ManifestError } {
-    let expr = tree.exprs[id.index()]
-    let raw_span = me_span_bounds(src, expr.span, field)?
-    let head_span = match expr.kind {
-        blood.SurfaceExprKind.Construct { head, .. } =>
-            me_span_bounds(src, tree.exprs[head.index()].span, tag)?
-        _ => fail ManifestError.ExpectedTag { at: expr.span, want: tag.clone() }
-    }
-    let head_lo = head_span.raw.lo.to_u64()
-    let head_hi = head_span.raw.hi.to_u64()
-    let span_hi = raw_span.raw.hi.to_u64()
-    if span_hi < head_hi + 2u64 {
-        fail ManifestError.WrongShape {
-            at: expr.span, field: field.clone(), want: "a braced $tag literal",
-        }
-    }
-    let open_brace = me_skip_trivia(src, head_hi, span_hi)
-    if open_brace >= span_hi || src.byte(open_brace) != '{' {
-        fail ManifestError.WrongShape {
-            at: expr.span, field: field.clone(), want: "a braced $tag literal",
-        }
-    }
-    let names: Vec<str> = []
-    let starts: Vec<u64> = []
-    let vals: Vec<MeSpan> = []
-    let prev_hi = open_brace + 1u64
-    for f in fields {
-        let vs = me_span_bounds(src, tree.exprs[f.value.index()].span, f.name)?
-        let vlo = vs.raw.lo.to_u64()
-        let vhi = vs.raw.hi.to_u64()
-        if vlo < prev_hi || vhi >= span_hi {
-            fail ManifestError.WrongShape {
-                at: vs.raw,
-                field: f.name.clone(),
-                want: "ordered $tag field spans",
-            }
-        }
-        let name_at = me_skip_trivia(src, prev_hi, vlo)
-        starts.push(if name_at < vlo { name_at } else { vlo })
-        names.push(f.name.clone())
-        vals.push(vs)
-        let np = me_skip_trivia(src, vhi, span_hi)
-        prev_hi = if np < span_hi && src.byte(np) == ',' { np + 1u64 } else { vhi }
-    }
-    let close_brace = me_skip_trivia(src, prev_hi, span_hi)
-    if close_brace >= span_hi || src.byte(close_brace) != '}' {
-        fail ManifestError.WrongShape {
-            at: expr.span, field: field.clone(), want: "a braced $tag literal",
-        }
-    }
-    let span = MeSpan {
-        raw: blood.TextSpan { lo: head_lo.to_u32(), hi: (close_brace + 1u64).to_u32() },
-    }
-    BracedConstruct { span, open_brace, close_brace, names, starts, vals }
-}
-
 priv fn inspect_ffi_block(
     src: str,
     tree: blood.Surface,
@@ -103,10 +31,7 @@ priv fn inspect_ffi_block(
         fail ManifestError.ExpectedTag { at: root_expr.span, want: "Package" }
     }
     let .Some(ffi_raw_id) = pkg_field(pkg_fields_list, "ffi") else { return .None }
-    let ffi_expr = tree.exprs[ffi_raw_id.index()]
-    if ffi_expr.kind is blood.SurfaceExprKind.ImplicitVariant { name: "None" } {
-        return .None
-    }
+    let .Some((ffi_id, fields)) = pkg_ffi_fields(tree, ffi_raw_id)? else { return .None }
     let pkg = locate_braced_construct(
         src, tree, root, "Package", "Package", pkg_fields_list.view_of(),
     )?
@@ -115,21 +40,7 @@ priv fn inspect_ffi_block(
         if pkg.names[i] == "ffi" { break .Some(pkg.starts[i]) }
     } else { .None }
     let ffi_field_start = ffi_start_opt
-        ?? me_span_bounds(src, ffi_expr.span, "ffi")?.raw.lo.to_u64()
-    let (tag, _) = pkg_tag(tree, ffi_raw_id, "Ffi", .Some("ffi"))?
-    let ffi_id = if tag == "Some" {
-        let some_fields = pkg_fields(tree, ffi_raw_id, "Some", ["value"], .Some("ffi"))?
-        pkg_need(tree, ffi_raw_id, some_fields, "Some", "value")?
-    } else {
-        ffi_raw_id
-    }
-    let fields = pkg_fields(
-        tree,
-        ffi_id,
-        "Ffi",
-        ["symbols", "archives", "links", "common", "macos", "linux", "windows"],
-        .Some("ffi"),
-    )?
+        ?? me_span_bounds(src, tree.exprs[ffi_raw_id.index()].span, "ffi")?.raw.lo.to_u64()
     let ffi = locate_braced_construct(src, tree, ffi_id, "Ffi", "ffi", fields.view_of())?
     let BracedConstruct { span, open_brace, close_brace, names, starts, vals } = move ffi
     .Some(FfiBlockInfo {
