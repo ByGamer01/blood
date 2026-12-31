@@ -1600,3 +1600,305 @@ test "dot and madd deduplicate shared x86 pmadd.wd declarations in a standalone 
         let _ = dot_compile_asm(cc, "dot_madd_dedup_v3", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir)?
     }
 }
+
+priv fn sat_usmadd_wire(
+    a_lane: BirScalar, b_lane: BirScalar, r_lane: BirScalar,
+    in_w: u32, out_w: u32, target: str, sym_id: u64,
+) -> BirWire {
+    simd_lane_leaf_wire(LaneOpKind.SatUsMadd, [
+        BirTypeNode.Simd { lane: a_lane, width: in_w },
+        BirTypeNode.Simd { lane: b_lane, width: in_w },
+        BirTypeNode.Simd { lane: r_lane, width: out_w },
+    ], [0u32, 1u32], 2u32, target, sym_id)
+}
+
+priv fn sat_usmadd_dedup_wire(out_w: u32, target: str, sym_id: u64) -> BirWire {
+    let in_w = out_w * 2u32
+    let m = empty_module()
+    m.types = [
+        .Simd { lane: .U8, width: in_w },
+        .Simd { lane: .I8, width: in_w },
+        .Simd { lane: .I16, width: out_w },
+    ]
+    m.refs = [tcallee(sym_id)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 0, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 0, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "b", ty: 1, kind: .ParamBorrow },
+    ]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.LaneOp {
+            dst: .Some(2), ty: 2, kind: .SatUsMadd, args: [0, 1], place: .None, bounds: .Proved,
+        }),
+        ir_probe_inst(.LaneOp {
+            dst: .Some(3), ty: 2, kind: .SatUsMadd, args: [0, 1], place: .None, bounds: .Proved,
+        }),
+        ir_probe_inst(.LaneOp {
+            dst: .Some(4), ty: 2, kind: .SatAdd, args: [2, 3], place: .None, bounds: .Proved,
+        }),
+    ]
+    let f = ir_probe_fn(0, params, slots, 2, [0, 1, 2, 2, 2], insts, 4)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+test "sat_usmadd lowers to pmadd.ub.sw on x86 SSSE3+ and sadd.sat elsewhere, and rejects bad BIR" {
+    let x64 = "x86_64-unknown-linux-gnu"
+    let n128 = "llvm.x86.ssse3.pmadd.ub.sw.128"
+    let n256 = "llvm.x86.avx2.pmadd.ub.sw"
+    let d128 = "declare <8 x i16> @${n128}(<16 x i8>, <16 x i8>) nounwind readnone"
+    let d256 = "declare <16 x i16> @${n256}(<32 x i8>, <32 x i8>) nounwind readnone"
+    for w in [8u32, 16u32] {
+        let in_w = w * 2u32
+        let sat_name = "llvm.sadd.sat.v${w}i16"
+        for (tr, isa) in [
+            (x64.clone(), SimdIsa.Generic),
+            ("aarch64-unknown-linux-gnu", SimdIsa.Neon),
+            ("wasm32-unknown-unknown", SimdIsa.WasmSimd128),
+        ] {
+            let u = ir_probe_unit(
+                sat_usmadd_wire(.U8, .I8, .I16, in_w, w, tr, 0x9700 + w.to_u64()), [],
+            )?
+            u.simd_isa = isa
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("zext <${in_w} x i8>") && ir.contains("sext <${in_w} x i8>")
+            assert ir.contains("mul nsw <${in_w} x i16>")
+            assert ir.contains("call <${w} x i16> @${sat_name}(")
+            assert std.text.count(ir, "declare <${w} x i16> @${sat_name}(") == 1
+            assert !ir.contains("extractelement") && !ir.contains("insertelement")
+            assert !ir.contains("pmadd.ub.sw")
+        }
+
+        let us = ir_probe_unit(
+            sat_usmadd_wire(.U8, .I8, .I16, in_w, w, x64, 0x9720 + w.to_u64()), [],
+        )?
+        us.simd_isa = .X86Ssse3
+        let irs = emit_fn_unit(us)?
+        let want_sse: u64 = if w == 8 { 1 } else { 2 }
+        assert irs.contains(d128) && !irs.contains("sadd.sat")
+        assert std.text.count(irs, "call <8 x i16> @llvm.x86.ssse3.pmadd.ub.sw.128(") == want_sse
+
+        for isa in [SimdIsa.X86Avx2, SimdIsa.X86Avx512Bw] {
+            let ua = ir_probe_unit(
+                sat_usmadd_wire(.U8, .I8, .I16, in_w, w, x64, 0x9740 + w.to_u64()), [],
+            )?
+            ua.simd_isa = isa
+            let ira = emit_fn_unit(ua)?
+            assert !ira.contains("sadd.sat") && !ira.contains("zext <")
+            if w == 8 {
+                assert ira.contains(d128)
+                assert std.text.count(ira, "call <8 x i16> @llvm.x86.ssse3.pmadd.ub.sw.128(") == 1
+            } else {
+                assert ira.contains(d256)
+                assert std.text.count(ira, "call <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(") == 1
+            }
+        }
+    }
+
+    // Malformed BIR shapes and missing dst fail closed with BodyGap.
+    let bad_shapes: Vec<(BirScalar, BirScalar, BirScalar, u32, u32)> = [
+        (.I8, .U8, .I16, 16, 8),
+        (.U8, .U8, .I16, 16, 8),
+        (.I8, .I8, .I16, 16, 8),
+        (.U8, .I8, .U16, 16, 8),
+        (.U8, .I8, .I16, 8, 4),
+        (.U8, .I8, .I16, 64, 32),
+        (.U8, .I8, .I16, 32, 8),
+    ]
+    for (al, bl, rl, iw, ow) in bad_shapes {
+        let ub = ir_probe_unit(sat_usmadd_wire(al, bl, rl, iw, ow, x64, 0x9760), [])?
+        assert try { let _ = emit_fn_unit(ub)?; false } catch { BodyGap { .. } => true, _ => ? }
+    }
+    let no_dst = sat_usmadd_wire(.U8, .I8, .I16, 16, 8, x64, 0x9761)
+    no_dst.module.functions[0].function.blocks[0].insts[2] = ir_probe_inst(.LaneOp {
+        dst: .None, ty: 2, kind: .SatUsMadd, args: [0, 1], place: .None, bounds: .Proved,
+    })
+    let und = ir_probe_unit(no_dst, [])?
+    assert try { let _ = emit_fn_unit(und)?; false } catch { BodyGap { .. } => true, _ => ? }
+}
+
+test "sat_usmadd deduplicates shared decls and compiles cleanly across x86, arm64, and wasm32" {
+    let x64 = "x86_64-unknown-linux-gnu"
+    let arm = "aarch64-unknown-linux-gnu"
+    let wasm = "wasm32-unknown-unknown"
+    let ug = ir_probe_unit(sat_usmadd_dedup_wire(8, x64, 0x9770), [])?
+    ug.simd_isa = .Generic
+    let irg = emit_fn_unit(ug)?
+    assert std.text.count(irg, "declare <8 x i16> @llvm.sadd.sat.v8i16(") == 1
+    assert std.text.count(irg, "call <8 x i16> @llvm.sadd.sat.v8i16(") == 3
+
+    let uv3 = ir_probe_unit(sat_usmadd_dedup_wire(16, x64, 0x9771), [])?
+    uv3.simd_isa = .X86Avx2
+    let irv3 = emit_fn_unit(uv3)?
+    assert std.text.count(irv3, "declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(") == 1
+    assert std.text.count(irv3, "call <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(") == 2
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let _ = dot_compile_asm(cc, "sm_dedup_sse2", x64, ["-O3", "-march=x86-64"], irg)?
+        let _ = dot_compile_asm(cc, "sm_dedup_v3", x64, ["-O3", "-march=x86-64-v3"], irv3)?
+
+        let u_v2 = ir_probe_unit(sat_usmadd_wire(.U8, .I8, .I16, 32, 16, x64, 0x9772), [])?
+        u_v2.simd_isa = .X86Ssse3
+        let a_v2 = dot_compile_asm(
+            cc, "sm_v2", x64, ["-O3", "-march=x86-64-v2"], emit_fn_unit(u_v2)?,
+        )?
+        assert !a_v2.contains("vpmaddubsw") && std.text.count(a_v2, "pmaddubsw") == 2
+
+        let u_v3 = ir_probe_unit(sat_usmadd_wire(.U8, .I8, .I16, 32, 16, x64, 0x9773), [])?
+        u_v3.simd_isa = .X86Avx2
+        let a_v3 = dot_compile_asm(
+            cc, "sm_v3", x64, ["-O3", "-march=x86-64-v3"], emit_fn_unit(u_v3)?,
+        )?
+        assert std.text.count(a_v3, "vpmaddubsw") == 1 && !a_v3.contains("rsp")
+
+        let u_v4 = ir_probe_unit(sat_usmadd_wire(.U8, .I8, .I16, 32, 16, x64, 0x9774), [])?
+        u_v4.simd_isa = .X86Avx512Bw
+        let a_v4 = dot_compile_asm(
+            cc, "sm_v4", x64, ["-O3", "-march=x86-64-v4"], emit_fn_unit(u_v4)?,
+        )?
+        assert std.text.count(a_v4, "vpmaddubsw") == 1 && !a_v4.contains("rsp")
+
+        let u_arm = ir_probe_unit(sat_usmadd_wire(.U8, .I8, .I16, 32, 16, arm, 0x9775), [])?
+        u_arm.simd_isa = .Neon
+        let a_arm = dot_compile_asm(
+            cc, "sm_arm", arm, ["-O3", "-march=armv8-a"], emit_fn_unit(u_arm)?,
+        )?
+        assert a_arm.contains("sqadd")
+
+        let u_w = ir_probe_unit(sat_usmadd_wire(.U8, .I8, .I16, 16, 8, wasm, 0x9776), [])?
+        u_w.simd_isa = .WasmSimd128
+        let a_w = dot_compile_asm(
+            cc, "sm_wasm", wasm, ["-O3", "-msimd128"], emit_fn_unit(u_w)?,
+        )?
+        assert a_w.contains("i16x8.add_sat_s")
+    }
+}
+
+test "sat_usmadd host clang execution matches scalar saturating reference" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        if std.os.windows() { return }
+        let host = ir_judge_host_target()
+        let dir = std.os.temp_dir("/tmp", "blood-simd-sat-usmadd-run")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        }
+        let h: str = "#include <stdint.h>\n"
+        h.push("extern void run_sm8(int16_t *, const uint8_t *, const int8_t *);\n")
+        h.push("extern void run_sm16(int16_t *, const uint8_t *, const int8_t *);\n")
+        h.push("typedef void (*sm_fn)(int16_t *, const uint8_t *, const int8_t *);\n")
+        h.push("static int16_t ref_sm(uint8_t a0, int8_t b0, uint8_t a1, int8_t b1) {\n")
+        h.push("  int32_t s = (int32_t)a0 * (int32_t)b0 + (int32_t)a1 * (int32_t)b1;\n")
+        h.push("  return s > 32767 ? 32767 : (s < -32768 ? -32768 : (int16_t)s);\n}\n")
+        h.push("static const uint8_t EA[32] = {\n")
+        h.push("  255,255, 255,255, 255,191, 254,255, 255,128, 255,129, 200,0, 255,0,\n")
+        h.push("  255,3,   255,127, 255,255, 128,128, 0,0,     1,2,     128,0, 127,128\n};\n")
+        h.push("static const int8_t EB[32] = {\n")
+        h.push("  127,127, -128,-128, 127,2, 127,2, -128,-1, -128,-1, -1,0, -56,0,\n")
+        h.push("  127,127, -128,-1,   127,-128, 1,-128, -128,127, 3,-4, -128,0, 127,-128\n};\n")
+        h.push("static int check_sm(sm_fn fn, int w) {\n")
+        h.push("  _Alignas(32) uint8_t a[32]; _Alignas(32) int8_t b[32];\n")
+        h.push("  _Alignas(32) int16_t out[16];\n")
+        h.push("  for (int off = 0; off + 2 * w <= 32; off += 16) {\n")
+        h.push("    for (int i = 0; i < 2 * w; i++) { a[i] = EA[off + i]; b[i] = EB[off + i]; }\n")
+        h.push("    fn(out, a, b);\n")
+        h.push("    for (int k = 0; k < w; k++)\n")
+        h.push("      if (out[k] != ref_sm(a[2*k], b[2*k], a[2*k+1], b[2*k+1])) return 1 + k;\n")
+        h.push("  }\n")
+        h.push("  uint32_t st = 0x9e3779b9u;\n")
+        h.push("  for (int t = 0; t < 128; t++) {\n")
+        h.push("    for (int i = 0; i < 2 * w; i++) {\n")
+        h.push("      st = st * 1664525u + 1013904223u; a[i] = (uint8_t)(st >> 24);\n")
+        h.push("      st = st * 1664525u + 1013904223u; b[i] = (int8_t)(uint8_t)(st >> 24);\n")
+        h.push("    }\n    fn(out, a, b);\n")
+        h.push("    for (int k = 0; k < w; k++)\n")
+        h.push("      if (out[k] != ref_sm(a[2*k], b[2*k], a[2*k+1], b[2*k+1])) return 32 + k;\n")
+        h.push("  }\n  return 0;\n}\n")
+        h.push("int main(void) {\n")
+        h.push("#if defined(REQUIRE_AVX2) && defined(__x86_64__)\n")
+        h.push("  __builtin_cpu_init();\n")
+        h.push("  if (!__builtin_cpu_supports(\"avx2\")) return 0;\n")
+        h.push("#elif defined(REQUIRE_V2) && defined(__x86_64__)\n")
+        h.push("  __builtin_cpu_init();\n")
+        h.push("  if (!(__builtin_cpu_supports(\"ssse3\") && __builtin_cpu_supports(\"sse4.2\")\n")
+        h.push("        && __builtin_cpu_supports(\"popcnt\"))) return 0;\n")
+        h.push("#endif\n")
+        h.push("  int e = check_sm(run_sm8, 8); if (e) return e;\n")
+        h.push("  e = check_sm(run_sm16, 16); if (e) return 64 + e;\n")
+        h.push("  return 0;\n}\n")
+        shard_test_write("$dir/main.c", h)?
+
+        let modes: Vec<(str, SimdIsa, TargetCpuAttrs, str)> = [
+            ("sw", .Generic, TargetCpuAttrs {}, ""),
+        ]
+        if std.os.host_cpu() is .X86_64 {
+            modes.push(("v2", .X86Ssse3, TargetCpuAttrs { cpu: "x86-64-v2" }, "-DREQUIRE_V2"))
+            modes.push(("v3", .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3" }, "-DREQUIRE_AVX2"))
+        } else if std.os.host_cpu() is .Aarch64 {
+            modes.push(("neon", .Neon, TargetCpuAttrs {}, ""))
+        }
+        for mi in 0..modes.len() {
+            let (mode, isa, attrs, def_flag) = modes[mi]
+            let main_obj = "$dir/main_${mode}.o"
+            let margs: Vec<str> = if def_flag != "" {
+                ["-O3", def_flag.clone(), "-c", "$dir/main.c", "-o", main_obj.clone()]
+            } else {
+                ["-O3", "-c", "$dir/main.c", "-o", main_obj.clone()]
+            }
+            dot_run_cc(cc, margs, "sat_usmadd main ($mode)")?
+            let link_args: Vec<str> = ["-O3", "-Wno-override-module", main_obj]
+            for w in [8u32, 16u32] {
+                let sid = 0x9780u64 + mi * 4u64 + (if w == 8 { 0u64 } else { 1u64 })
+                let u = ir_probe_unit(sat_usmadd_wire(.U8, .I8, .I16, w * 2, w, host, sid), [])?
+                u.target_attrs = attrs.clone()
+                u.simd_isa = isa
+                let ir = std.text.replace(
+                    emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0",
+                )
+                let sym = fn_symbol(tsym(sid))
+                let sty: str = ""
+                push_simd_mem_ty(mut sty, .I16, w)
+                let sret_out = render_sret_arg(sty, 16, .Blood, "%out")
+                let rest = "ptr readonly align 16 %a, ptr readonly align 16 %b"
+                ir.push("\ndefine void @run_sm${w}(ptr noalias nonnull align 16 %out, ${rest}) ")
+                ir.push("nounwind {\nentry:\n  call fastcc void ${sym}(${sret_out}, ${rest})\n")
+                ir.push("  ret void\n}\n")
+                let ll = "$dir/${mode}_${w}.ll"
+                let obj = "$dir/${mode}_${w}.o"
+                shard_test_write(ll, ir)?
+                let cargs: Vec<str> = if attrs.cpu.starts_with("x86-64-") {
+                    ["-O3", "-march=${attrs.cpu}", "-Wno-override-module",
+                        "-x", "ir", "-c", ll.clone(), "-o", obj.clone()]
+                } else {
+                    ["-O3", "-Wno-override-module",
+                        "-x", "ir", "-c", ll.clone(), "-o", obj.clone()]
+                }
+                dot_run_cc(cc, cargs, "sat_usmadd compile $mode $w")?
+                link_args.push(obj)
+            }
+            let bin = "$dir/run_${mode}"
+            link_args.push("-o"); link_args.push(bin.clone())
+            dot_run_cc(cc, link_args, "sat_usmadd link ($mode)")?
+            let run = provide { std.sys.SystemProcess } {
+                std.sys.Process.run_status(std.sys.command(bin))?
+            }
+            match run.status {
+                std.sys.Exit.Code { code: 0 } => ()
+                std.sys.Exit.Code { code } => {
+                    std.os.print("sat_usmadd run ($mode) exit=${code}\n")?
+                    assert false
+                }
+                _ => { std.os.print("sat_usmadd run ($mode) signaled\n")?; assert false }
+            }
+        }
+    }
+}
