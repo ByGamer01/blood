@@ -82,3 +82,89 @@ priv fn visit_pattern_roots(
 ) {
     each_checked_cfg(checked, { g => visit_graph_pattern_roots(g, 0, visit) })
 }
+
+priv fn collect_graph_call_recv_read(
+    g: blood.cfg.Cfg,
+    depth: u64,
+    mut out: Map<u32, bool>,
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let op_n = std.num.min(g.ops.rows.len(), g.spans.rows.len())
+    for oi in 0..op_n {
+        let .Some(sp) = g.spans.rows[oi] else { continue }
+        match g.ops.rows[oi] {
+            .Call { args, conventions, .. } => {
+                let conv_read = args.len() > 0
+                    && conventions.len() == args.len()
+                    && conventions[0] is .View
+                let arg_read = args.len() > 0 && push_cfg_arg_is_read(g, args[0])
+                push_mark_recv_read(mut out, sp, conv_read && arg_read)
+            }
+            .Intrinsic { row, args, .. } => {
+                let n = args.len()
+                let is_read = if n > 0
+                    && blood.intrinsics.accepts_id(row, n)
+                    && push_cfg_arg_is_read(g, args[0])
+                    && blood.intrinsics.binder_at(row, n, 0) is .View
+                {
+                    let info = blood.intrinsics.row_at(row)
+                    let op0 = blood.intrinsics.operand_at(info, n, 0)
+                    !blood.intrinsics.writes_elements_at(info, op0)
+                } else {
+                    false
+                }
+                push_mark_recv_read(mut out, sp, is_read)
+            }
+            .Pure { args, .. } => {
+                if args.len() > 0 {
+                    push_mark_recv_read(mut out, sp, push_cfg_arg_is_read(g, args[0]))
+                }
+            }
+            .Read { site, .. } => {
+                let si = blood.Ordinal.index(site)
+                if si >= g.uses.rows.len() {
+                    push_mark_recv_read(mut out, sp, false)
+                } else {
+                    match g.uses.rows[si].how {
+                        .Mut | .Move => push_mark_recv_read(mut out, sp, false)
+                        .Copy => push_mark_recv_read(mut out, sp, true)
+                        .View | .Value => ()
+                    }
+                }
+            }
+            .Bind { site, .. } => {
+                let si = blood.Ordinal.index(site)
+                if si >= g.uses.rows.len() || g.uses.rows[si].how is .Mut | .Move {
+                    push_mark_recv_read(mut out, sp, false)
+                }
+            }
+            .Closure { captures, .. } => {
+                for ci in 0..captures.len() {
+                    let si = blood.Ordinal.index(captures[ci])
+                    if si >= g.uses.rows.len() || g.uses.rows[si].how is .Mut | .Move {
+                        push_mark_recv_read(mut out, sp, false)
+                    }
+                }
+            }
+            .SpliceMut => push_mark_recv_read(mut out, sp, false)
+            // Ignore `Op.Fill` so `v_bind` and join-slot fills sharing an RHS span do not poison
+            // read-only calls; `Op.Fill`-only spans remain absent and fail closed at callers.
+            .Fill | .Make | .Assert | .Enter | .Leave | .ScopeEnd => ()
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        collect_graph_call_recv_read(g.closures.rows[ci].body, depth + 1, mut out)
+    }
+}
+
+/// Map each expression span in `checked` (`cfg`, `ops`, `step_cfg` via `each_checked_cfg`) and
+/// nested closures below `MAX_LINT_DEPTH` to whether every tracked op at that span only reads its
+/// receiver (`true`) or may mutate or move it (`false`), scanning `min(ops, spans)` rows per CFG.
+/// `false` always wins; `Op.Read` with `Use.Copy` records `true` for builtin `DotCopy` calls, and
+/// `Op.Fill` is ignored so `let`/join-slot fills do not poison read-only calls while `Op.Fill`-only
+/// or unvisited spans stay absent so callers fail closed.
+priv fn lint_cfg_call_recv_read(checked: blood.Checked) -> Map<u32, bool> {
+    let out: Map<u32, bool> = Map.new()
+    each_checked_cfg(checked, { g => collect_graph_call_recv_read(g, 0, mut out) })
+    out
+}
