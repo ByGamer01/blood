@@ -919,11 +919,27 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         work.push(AccessWork { check, called, slot_lineages, slot_hashes, spliced: move spliced_ids, def_hash, shape })
         return []
     }
-    // The checker borrows the singleton input. Move its original graph
-    // and environment straight on to planning once the solve is finished.
+    // Decide before solving whether the original graph is needed afterward: concrete,
+    // closure-free, shell-free bodies without elided non-plain layer state keep only a
+    // header stub (plus `root` for lowering diagnostics), so `cfg` moves straight into the
+    // solver without cloning. Templates keep `cfg` for `.Template` and deferred callbacks.
+    let keep_cfg = is_template || (check_caps && (
+        check.env.shells.len() != 0
+        || shape.has_closures
+        || blood.own.cfg_has_elided_nonplain_layer_state(check.cfg, check.env)
+    ))
+    let (moved_cfg, moved_root): (Option<blood.cfg.Cfg>, Option<blood.Site>) = if keep_cfg {
+        (.None, .None)
+    } else {
+        let root: Option<blood.Site> = if check_caps {
+            .Some(body_root_site(check.cfg))
+        } else { .None }
+        let stub = body_header_cfg(check.cfg.header)
+        (.Some(std.mem.replace(mut check.cfg, move stub)), root)
+    }
     let one: Vec<blood.own.SccMemberInput> = [move check]
     let t_solve = if timed { std.rt.monotonic_ns() } else { 0 }
-    let judged = body_solve_one(one)
+    let judged = body_solve_one_in(one, move moved_cfg)
     if timed { ap.own_solve_ns = blood.drive_core.profile_since_ns(t_solve, std.rt.monotonic_ns()) }
     let row = one.pop() ?? fail blood_core.ReadFault.Inconsistent
     let cfg = move row.cfg
@@ -935,10 +951,20 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 body_publish_summary(BodyFactsSig { sig: Option.Some { value: checked.facts.sig } })
             } else {
                 let pt = blood.link.PlanUnitTiming {}
-                let fin = body_finish(
-                    id, def_hash, move cfg, move slot_lineages, move slot_hashes,
-                    move spliced_ids, shape, move checked, row.env, timed, mut pt,
-                )
+                let fin = if !is_template && row.env.shells.len() == 0 {
+                    // `cfg` is already either the header stub (when `moved_root` is `.Some`)
+                    // or the retained full graph (when `keep_cfg` was true above).
+                    let root = moved_root ?? body_root_site(cfg)
+                    body_finish_concrete(
+                        id, def_hash, root, move cfg, move slot_lineages,
+                        move spliced_ids, move checked, row.env, timed, mut pt,
+                    )
+                } else {
+                    body_finish(
+                        id, def_hash, move cfg, move slot_lineages, move slot_hashes,
+                        move spliced_ids, shape, move checked, row.env, timed, mut pt,
+                    )
+                }
                 if timed {
                     body_fold_plan_timing(mut ap, pt)
                     FrontReads.note_access(mut ctx, ap, pt.bir_verify_ns)
@@ -1019,6 +1045,27 @@ priv fn body_finish(
     }
     let keep_cfg = has_closures || blood.own.cfg_has_elided_nonplain_layer_state(cfg, plan_env)
     let kept = body_unit_cfg(move cfg, keep_cfg)
+    body_finish_concrete(
+        id, def_hash, root, move kept, move slot_lineages,
+        move spliced, move checked, plan_env, timed, mut timing,
+    )
+}
+
+/// Plan and publish a concrete, shell-free body whose retained `kept` graph (full or header
+/// stub) and original `root` diagnostic site were already chosen.
+priv fn body_finish_concrete(
+    id: blood_core.DefId,
+    def_hash: blood.Hash,
+    root: blood.Site,
+    move kept: blood.cfg.Cfg,
+    move slot_lineages: Vec<Option<blood.ingest.Lineage>>,
+    move spliced: Vec<blood_core.DefId>,
+    move checked: blood.own.CheckedBody,
+    plan_env: blood.Sigs,
+    timed: bool,
+    mut timing: blood.link.PlanUnitTiming,
+) -> Result<Vec<blood_core.Output>, ConductFault> from {} {
+    let lin = as_lineage(id)
     match body_plan_unit_deferred(root, checked, [], plan_env, timed) {
         .Ok((planned, infer)) => {
             let blood.link.PlanUnitResult { unit, timing: pt, .. } = move planned
