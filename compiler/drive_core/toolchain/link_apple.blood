@@ -502,6 +502,11 @@ priv fn staticlib_resolve_lib_in_dirs(lib: str, lib_dirs: [str], is_apple: bool)
 /// stay external in order (still validated) so `ld -r` cannot drop members an earlier external
 /// library needs. Omits bundled-only `-L` dirs only when `ld_flags` carries no `-l`.
 priv fn staticlib_split_inputs(target: Target, inputs: LinkInputs) -> Result<StaticlibLinkPlan, str> needs { std.os.Libc } {
+    let names: Vec<str> = []
+    staticlib_split_inputs_into(target, inputs, mut names)
+}
+
+priv fn staticlib_split_inputs_into(target: Target, inputs: LinkInputs, mut bundled_names: Vec<str>) -> Result<StaticlibLinkPlan, str> needs { std.os.Libc } {
     let is_apple = target.obj_format() is compiler.ObjFormat.MachO
     if link_inputs_refusal(target, inputs) is .Some(why) { return .Err(why) }
     if !is_apple && inputs.frameworks.len() > 0 {
@@ -528,6 +533,7 @@ priv fn staticlib_split_inputs(target: Target, inputs: LinkInputs) -> Result<Sta
                 } else {
                     let _ = bundled_dirs.insert(dir)
                     pkg_push_lib_last(mut bundled, path)
+                    pkg_push_lib_last(mut bundled_names, lib)
                 }
             }
             .Shared { dir } => {

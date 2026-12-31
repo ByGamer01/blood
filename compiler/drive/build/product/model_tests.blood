@@ -189,6 +189,6 @@ test "staticlib reports external link_flags identically on fresh and cached buil
         assert j2.code == 0u8
         let r2 = std.json.decode<V2Report>(j2.text.trim())?
         assert r2.ok && r2.link_flags == ["-lm"]
-        if blood.emit.link_proof_target_supported(host.profile(), host.env()) { assert r2.seal_hit }
+        if !host.is_musl() { assert r2.seal_hit }
     }
 }

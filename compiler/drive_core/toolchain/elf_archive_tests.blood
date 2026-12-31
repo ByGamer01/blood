@@ -463,7 +463,7 @@ test "elf staticlib: bundles static archives from lib_dirs for plain and co-link
         std.os.mkdir_all(ext_hi)?
         std.os.mkdir_all(ven_lo)?
         assert elf_test_ok([ar.clone(), "rcsD", "$ext_hi/libhi.a", "$dir/hi.o"])
-        assert elf_test_ok([ar, "rcsD", "$ven_lo/liblo.a", "$dir/lo.o"])
+        assert elf_test_ok([ar.clone(), "rcsD", "$ven_lo/liblo.a", "$dir/lo.o"])
         let tail_in = LinkInputs { libs: ["hi", "lo"], lib_dirs: [ven_lo.clone()], ld_flags: ["-L$ext_hi"] }
         let tail_a = "$dir/tail.a"
         let tail_rec = link_objects_with(LinkPlan { objects: ["$dir/liba.o"], out_path: tail_a.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib }, tail_in, cc)?
@@ -473,7 +473,7 @@ test "elf staticlib: bundles static archives from lib_dirs for plain and co-link
         assert elf_test_ok(tail_cmd)
         assert elf_test_ok(["$dir/run_tail"])
 
-        let head_in = LinkInputs { libs: ["hi", "lo"], lib_dirs: [ext_hi], ld_flags: ["-L$ven_lo"] }
+        let head_in = LinkInputs { libs: ["hi", "lo"], lib_dirs: [ext_hi.clone()], ld_flags: ["-L$ven_lo"] }
         let head_a = "$dir/head.a"
         let head_rec = link_objects_with(LinkPlan { objects: ["$dir/liba.o"], out_path: head_a.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib }, head_in, cc)?
         assert head_rec.link_flags == ["-llo", "-L$ven_lo"]
@@ -504,5 +504,45 @@ test "elf staticlib: bundles static archives from lib_dirs for plain and co-link
             _ => ?
         }
         assert refused_undecl
+
+        // Bundled `.a` carrying `.blood.deplibs` materializes `optional=` after itself (keeping
+        // the archive bundled for single-pass GNU `ld`) and refuses undeclared entries.
+        let ven_hi_dep = "$dir/ven_hi_dep"
+        std.os.mkdir_all(ven_hi_dep)?
+        write_rsp("$dir/hi_dep.c", "static const char d[] __attribute__((used, section(\".blood.deplibs\"), aligned(1))) = \"lo\";\nextern int dep_lo(int x); int dep_hi(int x) { return dep_lo(x) + 3; }\n")?
+        assert elf_test_ok([cc.clone(), "-c", "-O1", "-fPIC", "$dir/hi_dep.c", "-o", "$dir/hi_dep.o"])
+        assert elf_test_ok([ar, "rcsD", "$ven_hi_dep/libhi.a", "$dir/hi_dep.o"])
+        let bdep_a = "$dir/bdep.a"
+        let bdep_plan = LinkPlan { objects: ["$dir/liba.o"], out_path: bdep_a.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib }
+        let bdep_rec = link_objects_with(bdep_plan, LinkInputs { libs: ["hi", "optional=lo"], lib_dirs: [ven_hi_dep.clone()], ld_flags: ["-L$ven_lo"] }, cc)?
+        assert bdep_rec.link_flags == ["-llo", "-L$ven_lo"]
+        let bdep_m = link_objects_with(LinkPlan { out_path: "$dir/bdep_m.a", ..bdep_plan.clone() }, LinkInputs { libs: ["hi", "m", "optional=lo"], lib_dirs: [ven_hi_dep.clone()], ld_flags: ["-L$ven_lo"] }, cc)?
+        assert bdep_m.link_flags == ["-llo", "-lm", "-L$ven_lo"]
+        let has_bfd = find_host_tool("ld.bfd", ToolKind.Plain) is .Some
+        let bdep_cmd: Vec<str> = [cc.clone(), "$dir/main_plain.c", bdep_a, "-o", "$dir/run_bdep"]
+        if has_bfd { bdep_cmd.push("-fuse-ld=bfd") }
+        for f in bdep_rec.link_flags { bdep_cmd.push(f.clone()) }
+        assert elf_test_ok(bdep_cmd) && elf_test_ok(["$dir/run_bdep"])
+        let refused_bdep = try {
+            let _ = link_objects_with(LinkPlan { out_path: "$dir/bdep_bad.a", ..bdep_plan }, LinkInputs { libs: ["hi"], lib_dirs: [ven_hi_dep] }, cc)?
+            false
+        } catch {
+            LinkFault.Cc { stderr, .. } => stderr.contains("undeclared ELF .deplibs")
+            _ => ?
+        }
+        assert refused_bdep
+
+        // Direct object `.blood.deplibs` order promotes `hi` ahead of vendor `lo` so `lo` stays
+        // external after `hi` (with `-L`) for single-pass GNU `ld`.
+        write_rsp("$dir/ord.c", "static const char d[] __attribute__((used, section(\".blood.deplibs\"), aligned(1))) = \"hi\\0lo\";\nextern int dep_hi(int x); int liba_calc(int x) { return dep_hi(x) + 10; }\n")?
+        assert elf_test_ok([cc.clone(), "-c", "-O1", "-fPIC", "$dir/ord.c", "-o", "$dir/ord.o"])
+        let ord_a = "$dir/ord.a"
+        let ord_in = LinkInputs { libs: ["lo", "optional=hi"], lib_dirs: [ven_lo.clone()], ld_flags: ["-L$ext_hi"] }
+        let ord_rec = link_objects_with(LinkPlan { objects: ["$dir/ord.o"], out_path: ord_a.clone(), purpose: EmitPurpose.Release, target: host, kind: LinkKind.StaticLib }, ord_in, cc)?
+        assert ord_rec.link_flags == ["-L$ven_lo", "-lhi", "-llo", "-L$ext_hi"]
+        let ord_cmd: Vec<str> = [cc, "$dir/main_plain.c", ord_a, "-o", "$dir/run_ord"]
+        if has_bfd { ord_cmd.push("-fuse-ld=bfd") }
+        for f in ord_rec.link_flags { ord_cmd.push(f.clone()) }
+        assert elf_test_ok(ord_cmd) && elf_test_ok(["$dir/run_ord"])
     }
 }

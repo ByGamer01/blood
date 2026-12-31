@@ -858,11 +858,8 @@ priv fn link_objects_staged(
     let target = plan.target
     if link_is_archive(plan.kind) {
         if target.is_elf() {
-            if link_inputs_refusal(target, inputs) is .Some(stderr) {
-                fail LinkFault.Cc { at: "archive ${plan.out_path}", exit: 1u32, stderr }
-            }
             let disk = system_disk()
-            let (resolved, _) = link_inputs_scan_elf_deplibs(plan, inputs, mut disk)?
+            let resolved = link_staticlib_resolve_elf_inputs(plan, inputs, mut disk)?
             return link_static_archive(plan, resolved, resolved_cc, scratch, started_ns)?
         }
         return link_static_archive(plan, inputs, resolved_cc, scratch, started_ns)?
