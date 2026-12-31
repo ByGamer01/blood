@@ -287,7 +287,7 @@ test "rsa rejects weak, malformed, PKCS#1, trailing-byte, and non-RSA keys" {
     let huge = std.Vec.zeroed_u8(16_385)
     assert expect_rsa_sk_err(huge.view_of()) == .Some(crypto.Error.InvalidKey)
 
-    // PublicKey.from_components bounds: even n, 2047-bit n, e = 3, even e, e > 32 bytes.
+    // PublicKey.from_components bounds: even n, 2047-bit n, e = 3, even e, e >= 2^33.
     let even_n = want_n.clone()
     even_n[255] = even_n[255] & 0xfeu8
     assert (try crypto.rsa.PublicKey.from_components(even_n.view_of(), [0x01u8, 0x00u8, 0x01u8])) is .Err(crypto.Error.InvalidKey)
@@ -299,6 +299,21 @@ test "rsa rejects weak, malformed, PKCS#1, trailing-byte, and non-RSA keys" {
     assert (try crypto.rsa.PublicKey.from_components(want_n.view_of(), [0x03u8])) is .Err(crypto.Error.InvalidKey)
     assert (try crypto.rsa.PublicKey.from_components(want_n.view_of(), [0x01u8, 0x00u8, 0x02u8])) is .Err(crypto.Error.InvalidKey)
     assert (try crypto.rsa.PublicKey.from_components(want_n.view_of(), [0x01u8; 33])) is .Err(crypto.Error.InvalidKey)
+
+    // 33-bit / 34-bit RSA public exponent boundary (65537 <= e < 2^33).
+    let e_33_min: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let e_33_max: [u8; 5] = [0x01u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let e_33_padded: [u8; 6] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let e_34_min: [u8; 5] = [0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let e_34_17: [u8; 5] = [0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x11u8]
+    let e_6b: [u8; 6] = [0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let pk_33_min = crypto.rsa.PublicKey.from_components(want_n.view_of(), e_33_min)?
+    let pk_33_max = crypto.rsa.PublicKey.from_components(want_n.view_of(), e_33_max)?
+    let pk_33_padded = crypto.rsa.PublicKey.from_components(want_n.view_of(), e_33_padded)?
+    assert pk_33_padded == pk_33_min
+    assert (try crypto.rsa.PublicKey.from_components(want_n.view_of(), e_34_min)) is .Err(crypto.Error.InvalidKey)
+    assert (try crypto.rsa.PublicKey.from_components(want_n.view_of(), e_34_17)) is .Err(crypto.Error.InvalidKey)
+    assert (try crypto.rsa.PublicKey.from_components(want_n.view_of(), e_6b)) is .Err(crypto.Error.InvalidKey)
 
     provide { crypto.awslc.Sys, crypto.awslc.Live } {
         let bad_ders: [[u8]; 6] = [
@@ -317,6 +332,22 @@ test "rsa rejects weak, malformed, PKCS#1, trailing-byte, and non-RSA keys" {
         assert (try crypto.Crypto.rsa_verify(even_n.view_of(), [0x01u8, 0x00u8, 0x01u8], .Pkcs1v15, .Sha256, b"m", b"")) is .Err(crypto.Error.InvalidKey)
         assert (try crypto.Crypto.rsa_verify(want_n.view_of(), [0x03u8], .Pkcs1v15, .Sha256, b"m", b"")) is .Err(crypto.Error.InvalidKey)
         assert (try crypto.Crypto.rsa_verify(n_2047.view_of(), [0x01u8, 0x00u8, 0x01u8], .Pkcs1v15, .Sha256, b"m", b"")) is .Err(crypto.Error.InvalidKey)
+
+        let dummy_sig: [u8; 256] = [0x00u8; 256]
+        assert (try pk_33_min.verify(.Pkcs1v15, .Sha256, b"m", dummy_sig)) is .Ok(false)
+        assert (try pk_33_min.verify(.Pkcs1v15, .Sha256, b"m", b"")) is .Ok(false)
+        assert (try pk_33_max.verify(.Pkcs1v15, .Sha256, b"m", dummy_sig)) is .Ok(false)
+        assert (try pk_33_max.verify(.Pkcs1v15, .Sha256, b"m", b"")) is .Ok(false)
+        let ok_exps: [[u8]; 3] = [e_33_min, e_33_max, e_33_padded]
+        for exp in ok_exps {
+            assert (try crypto.Crypto.rsa_verify(want_n.view_of(), exp, .Pkcs1v15, .Sha256, b"m", dummy_sig)) is .Ok(false)
+            assert (try crypto.Crypto.rsa_verify(want_n.view_of(), exp, .Pkcs1v15, .Sha256, b"m", b"")) is .Ok(false)
+        }
+        let bad_exps: [[u8]; 3] = [e_34_min, e_34_17, e_6b]
+        for exp in bad_exps {
+            assert (try crypto.Crypto.rsa_verify(want_n.view_of(), exp, .Pkcs1v15, .Sha256, b"m", b"")) is .Err(crypto.Error.InvalidKey)
+            assert (try crypto.Crypto.rsa_verify(want_n.view_of(), exp, .Pkcs1v15, .Sha256, b"m", dummy_sig)) is .Err(crypto.Error.InvalidKey)
+        }
     }
 }
 

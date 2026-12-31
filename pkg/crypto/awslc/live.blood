@@ -191,7 +191,7 @@ priv fn run_aes_gcm_open(
 /// `default` layer and no fallback to `crypto.Unaudited`. Makes no FIPS validation claim.
 ///
 /// - **Stateless and thread-safe:** AWS-LC requires no `OSSL_LIB_CTX`, provider loading, or
-///   config-file suppression. Every operation uses stack-local AWS-LC state (or per-call Argon2
+///   config-file suppression. Every operation uses per-call AWS-LC state (or per-call Argon2
 ///   working memory) and clears `ERR_clear_error()` on entry and exit.
 /// - **Randomness:** ECDSA nonces, RSA-PSS salt, and RSA blinding use AWS-LC's own OS-seeded DRBG
 ///   (reflected by `caps: [.Random]` in `package.blood`); `Live` does not add `std.sys.Random` to
@@ -421,7 +421,7 @@ pub layer Live: crypto.Crypto needs { Sys } {
 }
 
 priv const RSA_MAX_MODULUS_BYTES: u64 = 1024
-priv const RSA_MAX_EXPONENT_BYTES: u64 = 32
+priv const RSA_MAX_EXPONENT_BYTES: u64 = 5
 priv const RSA_MAX_PKCS8_BYTES: u64 = 16_384
 
 @inline

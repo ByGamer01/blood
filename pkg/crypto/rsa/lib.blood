@@ -6,7 +6,7 @@ namespace crypto.rsa
 
 priv const MIN_MODULUS_BYTES: u64 = 256
 priv const MAX_MODULUS_BYTES: u64 = 1024
-priv const MAX_EXPONENT_BYTES: u64 = 32
+priv const MAX_EXPONENT_BYTES: u64 = 5
 priv const MIN_EXPONENT: u32 = 65537
 priv const MAX_PKCS8_DER_BYTES: u64 = 16_384
 
@@ -51,7 +51,7 @@ priv fn copy_to_vec(bytes: [u8]) -> Vec<u8> {
 /// RSA public key holding minimal unsigned big-endian modulus `n` and exponent `e`.
 ///
 /// Enforces a `2048..=8192`-bit odd modulus `n` and an odd public exponent `e` with
-/// `65537 <= e < 2^256` (at most 32 bytes, always strictly less than `n`).
+/// `65537 <= e < 2^33` (at most 5 bytes, always strictly less than `n`).
 @derive(std.Eq, std.Hash, std.Show)
 pub struct PublicKey {
     priv modulus: Vec<u8>,
@@ -62,7 +62,7 @@ pub struct PublicKey {
 ///
 /// Strips any leading `0x00` bytes from both inputs (for example ASN.1 DER sign-padding bytes).
 /// Fails `crypto.Error.InvalidKey` unless the stripped modulus is an odd integer of `2048..=8192`
-/// bits and the stripped exponent is an odd integer with `65537 <= e < 2^256` (which also ensures
+/// bits and the stripped exponent is an odd integer with `65537 <= e < 2^33` (which also ensures
 /// `e < n`).
 pub fn PublicKey.from_components(modulus: [u8], exponent: [u8]) -> PublicKey fails { crypto.Error } {
     let n = strip_leading_zeros(modulus)
@@ -76,7 +76,7 @@ pub fn PublicKey.from_components(modulus: [u8], exponent: [u8]) -> PublicKey fai
     if (n[n.len() - 1] & 1u8) == 0u8 {
         fail crypto.Error.InvalidKey
     }
-    if e.len() < 3 || e.len() > MAX_EXPONENT_BYTES {
+    if e.len() < 3 || e.len() > MAX_EXPONENT_BYTES || (e.len() == MAX_EXPONENT_BYTES && e[0] > 1u8) {
         fail crypto.Error.InvalidKey
     }
     if (e[e.len() - 1] & 1u8) == 0u8 {
@@ -146,7 +146,7 @@ impl std.Show for SecretKey {
 /// Checks only that `der` is non-empty and at most 16,384 bytes (failing
 /// `crypto.Error.InvalidKey` otherwise). The active `crypto.Crypto` backend strictly parses and
 /// validates the PKCS#8 DER encoding, RSA OID, key consistency, and `2048..=8192`-bit odd modulus
-/// / odd `e >= 65537` bounds on `SecretKey.public_key` and `SecretKey.sign`.
+/// / odd `65537 <= e < 2^33` bounds on `SecretKey.public_key` and `SecretKey.sign`.
 ///
 /// The caller remains responsible for wiping its own source buffer.
 pub fn SecretKey.from_pkcs8_der(der: [u8]) -> SecretKey fails { crypto.Error } {

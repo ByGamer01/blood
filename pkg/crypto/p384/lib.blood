@@ -79,7 +79,8 @@ pub fn SecretKey.from_bytes(bytes: [u8]) -> SecretKey fails { crypto.Error } {
 @inline
 pub fn SecretKey.public_key(sk: SecretKey) -> PublicKey
     needs { crypto.Crypto } fails { crypto.Error } {
-    PublicKey { xy: crypto.Crypto.p384_public_key(sk.scalar.expose_bytes())? }
+    let xy = crypto.Crypto.p384_public_key(sk.scalar.expose_bytes())?
+    PublicKey.from_xy(xy[0..48], xy[48..96])?
 }
 
 /// Signs `message` with ECDSA-P384-SHA384 using `sk` without copying the scalar onto the stack.

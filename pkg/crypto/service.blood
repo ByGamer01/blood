@@ -133,7 +133,7 @@ pub shareable service Crypto {
     /// `exponent` (leading `0x00` bytes stripped).
     ///
     /// Fails `Error.InvalidKey` unless `modulus` is a `2048..=8192`-bit odd integer and `exponent`
-    /// is an odd integer with `65537 <= e < 2^256`. Returns `false` when `signature` is invalid
+    /// is an odd integer with `65537 <= e < 2^33`. Returns `false` when `signature` is invalid
     /// (including wrong byte length).
     fn rsa_verify(
         modulus: [u8],
@@ -144,11 +144,12 @@ pub shareable service Crypto {
         signature: [u8],
     ) -> bool fails { Error }
 
-    /// Signs `message` with an unencrypted PKCS#8 DER RSA `PrivateKeyInfo` (`pkcs8_der`).
+    /// Signs `message` with an unencrypted PKCS#8 DER RSA `PrivateKeyInfo` (`pkcs8_der`,
+    /// `1..=16_384` bytes).
     ///
-    /// Fails `Error.InvalidKey` on malformed DER, trailing bytes, non-RSA OIDs, inconsistent key
-    /// parameters, or keys outside the `2048..=8192`-bit odd modulus / odd `65537 <= e < 2^256`
-    /// bounds.
+    /// Fails `Error.InvalidKey` on empty or `> 16_384`-byte input, malformed DER, trailing bytes,
+    /// non-RSA OIDs, inconsistent key parameters, or keys outside the `2048..=8192`-bit odd modulus
+    /// / odd `65537 <= e < 2^33` bounds.
     fn rsa_sign(
         pkcs8_der: [u8],
         padding: crypto.rsa.Padding,
@@ -157,9 +158,10 @@ pub shareable service Crypto {
     ) -> Vec<u8> fails { Error }
 
     /// Extracts the minimal unsigned big-endian `(modulus, exponent)` (no leading `0x00` bytes)
-    /// from an unencrypted PKCS#8 DER RSA `PrivateKeyInfo` (`pkcs8_der`).
+    /// from an unencrypted PKCS#8 DER RSA `PrivateKeyInfo` (`pkcs8_der`, `1..=16_384` bytes).
     ///
-    /// Applies the same strict PKCS#8 and key-bounds checks as `rsa_sign`, failing
+    /// Applies the same `1..=16_384`-byte length, strict PKCS#8, and key-bounds
+    /// (`2048..=8192`-bit odd modulus, odd `65537 <= e < 2^33`) checks as `rsa_sign`, failing
     /// `Error.InvalidKey` on rejection.
     fn rsa_public_key(pkcs8_der: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error }
 

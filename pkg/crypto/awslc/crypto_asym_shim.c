@@ -52,7 +52,8 @@
 #define BC_RSA_MIN_BITS 2048u
 #define BC_RSA_MAX_BITS 8192u
 #define BC_RSA_MAX_MOD_BYTES 1024u
-#define BC_RSA_MAX_EXP_BITS 256u
+#define BC_RSA_MAX_EXP_BITS 33u
+#define BC_RSA_MAX_EXP_BYTES ((BC_RSA_MAX_EXP_BITS + 7u) / 8u)
 #define BC_RSA_MIN_EXP 65537u
 #define BC_RSA_MAX_PKCS8_BYTES 16384u
 
@@ -123,14 +124,16 @@ static EVP_PKEY *parse_rsa_pkcs8(const uint8_t *der, size_t der_len) {
         return NULL;
     }
     const RSA *rsa = EVP_PKEY_get0_RSA(pkey);
-    const BIGNUM *n = NULL;
-    const BIGNUM *e = NULL;
-    if (rsa == NULL || RSA_check_key(rsa) != 1) {
+    if (rsa == NULL) {
         EVP_PKEY_free(pkey);
         return NULL;
     }
-    RSA_get0_key(rsa, &n, &e, NULL);
-    if (!valid_rsa_pub_bn(n, e)) {
+    const BIGNUM *n = NULL;
+    const BIGNUM *e = NULL;
+    const BIGNUM *d = NULL;
+    RSA_get0_key(rsa, &n, &e, &d);
+    if (!valid_rsa_pub_bn(n, e) || d == NULL || BN_is_negative(d) || BN_ucmp(d, n) >= 0 ||
+        RSA_check_key(rsa) != 1) {
         EVP_PKEY_free(pkey);
         return NULL;
     }
@@ -156,7 +159,7 @@ int32_t blood_crypto_rsa_verify(
     while (mod_len > 0 && mod[0] == 0) { mod++; mod_len--; }
     while (exp_len > 0 && exp[0] == 0) { exp++; exp_len--; }
     if (mod_len == 0 || mod_len > BC_RSA_MAX_MOD_BYTES ||
-        exp_len == 0 || exp_len > (BC_RSA_MAX_EXP_BITS / 8u)) {
+        exp_len == 0 || exp_len > BC_RSA_MAX_EXP_BYTES) {
         return BC_ERR_INVALID_KEY;
     }
 
@@ -181,6 +184,11 @@ int32_t blood_crypto_rsa_verify(
     }
     n = NULL;
     e = NULL;
+
+    if (RSA_check_key(rsa) != 1) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
 
     if (sig_len != (size_t)RSA_size(rsa)) {
         ret = 0;
@@ -514,9 +522,14 @@ int32_t blood_crypto_ecdsa_verify(
         goto done;
     }
     if (EC_POINT_oct2point(group, pub, sec1, 1u + 2u * coord_len, NULL) != 1 ||
-        EC_POINT_is_at_infinity(group, pub) ||
-        EC_KEY_set_public_key(eckey, pub) != 1 ||
-        EC_KEY_check_key(eckey) != 1) {
+        EC_POINT_is_at_infinity(group, pub)) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+    if (EC_KEY_set_public_key(eckey, pub) != 1) {
+        goto done;
+    }
+    if (EC_KEY_check_key(eckey) != 1) {
         ret = BC_ERR_INVALID_KEY;
         goto done;
     }
