@@ -145,20 +145,14 @@ static uint32_t defaultEvent(uint64_t handle, uint32_t kind, uint32_t mods, int3
 static uint64_t defaultSnapshot(uint64_t handle, uint8_t *out, size_t cap) {
     return blood_ios_snapshot(handle, out, (uint64_t)cap);
 }
-static int32_t defaultLastTrapCode(void) {
-    return (int32_t)blood_last_trap_code();
-}
-static const char *defaultLastTrapMsg(void) {
-    return blood_last_trap_msg();
-}
 static BloodIosCallbacks defaultCallbacks(void) {
     return (BloodIosCallbacks){
         .open = defaultOpen,
         .close = blood_ios_close,
         .event = defaultEvent,
         .snapshot = defaultSnapshot,
-        .last_trap_code = defaultLastTrapCode,
-        .last_trap_msg = defaultLastTrapMsg,
+        .last_trap_code = blood_last_trap_code,
+        .last_trap_msg = blood_last_trap_msg,
     };
 }
 #else
@@ -440,7 +434,8 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 
 - (void)updateLinkPaused {
-    _link.paused = _suspended ||
+    BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
+    _link.paused = _suspended || !canDispatch ||
         (!_retry && !_pendingResize && !_flingActive && !_wantsFrame);
 }
 
@@ -492,12 +487,18 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         [self updateLinkPaused];
         return;
     }
+    if (!_callbacks.event || (!_handle && !_callbacks.open)) {
+        if (!_handle) NSLog(@"Cannot open Blood snapshot: missing open or event callback");
+        _retry = NO;
+        [self updateLinkPaused];
+        return;
+    }
     if (!_handle) {
-        if (!_callbacks.open) { NSLog(@"Cannot open Blood snapshot: missing open callback"); return; }
         NSData *data = _snapshotURL ? [NSData dataWithContentsOfURL:_snapshotURL] : nil;
         uint64_t opened = _callbacks.open((const uint8_t *)data.bytes, (size_t)data.length);
         if (!opened) {
             NSLog(@"Cannot open Blood snapshot: %s", lastTrapMsg(&_callbacks));
+            [self updateLinkPaused];
             return;
         }
         _handle = opened;
@@ -570,7 +571,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     _scale = scale;
     uint32_t mods = _finger ? ResizeKeepTouch : 0;
     if (![self send:Resize mods:mods a:fixed(size.width) b:fixed(size.height) text:nil] &&
-        !_suspended && !lastTrapCode(&_callbacks)) {
+        !_suspended && _callbacks.event && !lastTrapCode(&_callbacks)) {
         _retry = YES;
     }
     _flushingResize = wasFlushing;
@@ -669,6 +670,11 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 
 - (void)tick:(CADisplayLink *)link {
+    if (!_callbacks.event || (!_handle && !_callbacks.open)) {
+        _retry = NO;
+        [self updateLinkPaused];
+        return;
+    }
     if (_pendingResize) {
         [self flushPendingResize];
         return;

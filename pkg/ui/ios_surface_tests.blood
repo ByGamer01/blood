@@ -431,6 +431,34 @@ int main(void) {
                 "-o", sim_bin,
             ])?
             assert sim_built.status is std.sys.Exit.Code { code: 0 }
+
+            // Also build and link without BloodApp.h (BLOOD_IOS_HAS_DEFAULT_APP == 0).
+            let no_hdr_dir: str = td.join("no_blood_app")?
+            std.sys.Fs.create_dir_mode(no_hdr_dir, 448u32)?
+            let no_hdr_drv: str = td.join("no_blood_app/ios_sim_no_hdr.m")?
+            let no_hdr_bin: str = td.join("no_blood_app/ios_sim_no_hdr.bin")?
+            let no_hdr_src: str = r#"#import "BloodViewController.h"
+#if __has_include("BloodApp.h")
+#error "BloodApp.h must not be on the include path"
+#endif
+int main(void) {
+    BloodIosCallbacks cb = { 0 };
+    BloodViewController *vc = [[BloodViewController alloc] initWithCallbacks:&cb];
+    return vc ? 0 : 1;
+}
+"#
+            std.sys.write_text(no_hdr_drv, no_hdr_src)?
+            let no_hdr_built = run_proc([
+                "xcrun", "--sdk", "iphonesimulator", "clang", "-std=c23", "-fobjc-arc",
+                "-Wall", "-Wextra", "-Werror", "-target", "arm64-apple-ios17.4-simulator",
+                "-I", "pkg/ui", "-I", "pkg/ui/ios", "-I", "pkg/ui/mac",
+                no_hdr_drv, "pkg/ui/ios/BloodViewController.m", "pkg/ui/mac/metal_mac.m",
+                "-framework", "UIKit", "-framework", "Metal", "-framework", "QuartzCore",
+                "-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "ImageIO",
+                "-framework", "UniformTypeIdentifiers", "-framework", "CoreVideo",
+                "-framework", "IOSurface", "-o", no_hdr_bin,
+            ])?
+            assert no_hdr_built.status is std.sys.Exit.Code { code: 0 }
         }
 
         // 2. Deterministic headless ObjC execution of BloodSurface touch-drag, deferred keyboard, and field-mirroring logic.
@@ -1087,6 +1115,71 @@ static void run_env_insets_wakeup_checks(UIWindow *win) {
     }
     assert(weak_cs == nil);
     assert(g_cb_closes == 1 && g_cb_last_closed == 501);
+
+    // Partial table: open != NULL, event == NULL must not open, leak, or spin CADisplayLink.
+    __weak BloodSurface *weak_ps = nil;
+    @autoreleasepool {
+        BloodIosCallbacks partial = { .open = cb_open, .close = cb_close };
+        g_cb_opens = 0;
+        g_cb_closes = 0;
+        g_cb_ev_count = 0;
+        BloodViewController *vc = [[BloodViewController alloc] initWithCallbacks:&partial];
+        [vc viewDidLoad];
+        BloodSurface *ps = (BloodSurface *)vc.view.subviews[0];
+        weak_ps = ps;
+        ps.bounds = CGRectMake(0, 0, 390, 844);
+        ps.window = win;
+        [ps didMoveToWindow];
+        [ps layoutSubviews];
+        assert(g_cb_opens == 0 && ps.handle == 0 && !ps.retry);
+        assert(ps.link != nil && ps.link.paused == YES);
+        ps.bounds = CGRectMake(0, 0, 414, 896);
+        [ps layoutSubviews];
+        [ps tick:ps.link];
+        ps.retry = YES;
+        [ps tick:ps.link];
+        assert(g_cb_opens == 0 && ps.handle == 0 && !ps.retry && ps.link.paused == YES);
+    }
+    assert(weak_ps == nil && g_cb_closes == 0);
+
+    // Partial table: open == NULL, event != NULL stays closed and paused.
+    @autoreleasepool {
+        BloodIosCallbacks no_open = { .event = cb_event };
+        g_cb_opens = 0;
+        g_cb_ev_count = 0;
+        BloodViewController *vc = [[BloodViewController alloc] initWithCallbacks:&no_open];
+        [vc viewDidLoad];
+        BloodSurface *ps = (BloodSurface *)vc.view.subviews[0];
+        ps.bounds = CGRectMake(0, 0, 390, 844);
+        ps.window = win;
+        [ps didMoveToWindow];
+        [ps layoutSubviews];
+        [ps tick:ps.link];
+        ps.bounds = CGRectMake(0, 0, 320, 568);
+        [ps layoutSubviews];
+        assert(g_cb_opens == 0 && g_cb_ev_count == 0 && ps.handle == 0);
+        assert(!ps.retry && ps.link != nil && ps.link.paused == YES);
+    }
+
+    // Optional close == NULL opens and deallocates without calling close.
+    __weak BloodSurface *weak_nc = nil;
+    @autoreleasepool {
+        BloodIosCallbacks no_close = { .open = cb_open, .event = cb_event };
+        g_cb_opens = 0;
+        g_cb_closes = 0;
+        g_cb_ev_count = 0;
+        g_cb_next_handle = 502;
+        BloodViewController *vc = [[BloodViewController alloc] initWithCallbacks:&no_close];
+        [vc viewDidLoad];
+        BloodSurface *nc = (BloodSurface *)vc.view.subviews[0];
+        weak_nc = nc;
+        nc.bounds = CGRectMake(0, 0, 390, 844);
+        nc.window = win;
+        [nc didMoveToWindow];
+        [nc layoutSubviews];
+        assert(g_cb_opens == 1 && nc.handle == 502 && g_cb_ev_count == 1);
+    }
+    assert(weak_nc == nil && g_cb_closes == 0);
 }
 
 int main(void) {
