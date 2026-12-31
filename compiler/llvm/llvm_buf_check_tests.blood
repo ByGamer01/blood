@@ -1231,7 +1231,9 @@ test "CAP_LIMIT length assume is restricted to live buf ops and excluded from bu
         assert push_nf.contains("  %bp0_l = load i64, ptr %bp0_lp, align 8, !range !{i64 0, i64 ${CAP_LIMIT}}, !noundef !{}\n") && !push_nf.contains("_lr") && !push_nf.contains("call void @llvm.assume(i1 %")
         let push_out = ""
         push_buf_op(mut push_out, mut fep, cp, mp, mut memop, BirOp.BufPush { place: p0.clone(), elem: 0 })?
-        assert !site_row_text(fep.traps.sites, "@__blood_buf_push_slot").contains("!range")
+        let push_h = site_row_text(fep.traps.sites, "@__blood_buf_push_slot")
+        assert push_out.contains("@__blood_buf_push_slot(") && !push_out.contains("!range")
+        assert push_h.contains("  %l = load i64, ptr %lp, align 8\n") && !push_h.contains("!range")
 
         // Thin `view buf<u64>` (`ParamBorrow`) and `inout buf<u64>` (`ParamInout`) emit the assume
         // on live initialized slots, while `Uninit`/`Maybe` root slots suppress it.

@@ -2507,7 +2507,7 @@ test "push_buf_reserve nofull skips capacity guard and cap load" {
     let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
     let out = ""
     let res = push_buf_reserve(mut out, mut fe, c, m, mut memo, nf_place(0u32), 0u32, "", true)?
-    assert !out.contains("icmp uge") && !out.contains("buf_grow_val") && !out.contains(" = phi ") && !out.contains("bp_grow_")
+    assert !out.contains("icmp uge") && !out.contains("buf_grow_val") && !out.contains(" = phi ") && !out.contains("@__blood_buf_reserve") && !out.contains("@__blood_buf_push_slot")
     assert !out.contains("%bp0_c")
     assert out.contains("separate_storage\"(ptr %bp0_h, ptr %slot_0)")
     assert out.contains("  %bpwant_0 = add nuw i64 %bp0_l, 1")
