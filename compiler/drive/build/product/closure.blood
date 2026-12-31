@@ -98,8 +98,12 @@ priv fn build_product_scan_closed_unit(
     if uidx >= units.len() { return .Missing }
     let fu = units[uidx]
     if fu.id != id || !fu.content.eq(memo) { return .Missing }
+    if fu.lazy is .Some(lb) {
+        if lb.handle.refs_len == 0u32 && lb.handle.urefs_len == 0u32 { return .Matched }
+        return .Missing
+    }
     if build_product_collect_unit_rt_consts(
-        fu.unit.refs.view_of(), fu.unit.unit.refs.view_of(), graph_nodes, mut rt_consts, fu.lazy,
+        fu.unit.refs.view_of(), fu.unit.unit.refs.view_of(), graph_nodes, mut rt_consts,
     ) {
         .Matched
     } else {

@@ -21,7 +21,7 @@ pub struct DirectFnUnit {
     uses_frame_cone: bool = true
     elide_heap_deadline: bool = false
     content_digest: blood.Hash = blood.zero_hash()
-    /// When `.Some`, `unit` carries only `hash` until materialized from `DirectEmitInput.body_store`.
+    /// When `.Some`, `unit` carries only `hash` and `unit_refs`/`refs` are empty until materialized.
     pub lazy: Option<blood.query.LazyUnitBody> = .None
 }
 
@@ -127,6 +127,8 @@ pub struct DirectEmitInput {
     keep_ir: bool = false
     /// Backing reader for any `DirectFnUnit` in `fn_units` whose `lazy` handle is `.Some`.
     priv body_store: Option<blood.query.CloseBodyStore> = .None
+    /// Lookup tables resolving deferred `LinkUnit.refs` when `body_store` materializes a unit.
+    priv lazy_ref_env: Option<LazyRefEnv> = .None
 }
 
 /// Minimum fresh shard count at which `emit_closed_shards` trims freed wave/table heap pages

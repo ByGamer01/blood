@@ -251,6 +251,28 @@ priv fn emit_sort_indices_desc(sizes: Vec<u64>) -> Vec<u64> {
     order
 }
 
+/// Lookup tables retained from `ClosedBundle` to resolve deferred `LinkUnit.refs` when a lazy
+/// `DirectFnUnit` is materialized after `ClosedBundle` has been consumed.
+priv struct LazyRefEnv {
+    priv unit_by_hash: Map<blood.Hash, u64>
+    priv unit_ids: Vec<blood.link.UnitId>
+    priv const_by_hash: Map<blood.Hash, blood.link.UnitId>
+}
+
+@inline
+priv fn emit_resolve_non_unit_ref_slot(
+    h: blood.Hash,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> (Option<blood.link.DefRef>, bool) {
+    match const_by_hash.lookup(h) {
+        Option.Some(cid) => (Option.Some(blood.link.DefRef.Unit { id: cid }), true)
+        Option.None => (
+            Option.Some(blood.link.DefRef.Layout { id: blood.link.layout_id_content(h) }),
+            false,
+        )
+    }
+}
+
 /// Resolve one non-empty `LinkUnit.refs` slot, also reporting whether it resolved through
 /// `const_by_hash` rather than `prog.unit_by_hash`.
 @inline
@@ -263,12 +285,50 @@ priv fn emit_resolve_unit_ref_slot(
     if is_quote { return (blood.link.quote_def_ref(h), false) }
     match prog.unit_by_hash.lookup(h) {
         Option.Some(idx) => (Option.Some(blood.link.DefRef.Unit { id: prog.units[idx].id }), false)
-        Option.None => match const_by_hash.lookup(h) {
-            Option.Some(cid) => (Option.Some(blood.link.DefRef.Unit { id: cid }), true)
-            Option.None => (
-                Option.Some(blood.link.DefRef.Layout { id: blood.link.layout_id_content(h) }),
-                false,
-            )
+        Option.None => emit_resolve_non_unit_ref_slot(h, const_by_hash)
+    }
+}
+
+/// Resolve a newly materialized unit's raw `LinkUnit.refs` against a retained [[LazyRefEnv]],
+/// matching [[emit_unit_refs_with]] slot for slot.
+priv fn emit_unit_refs_from_env(
+    urefs: [blood.UnitRef],
+    raw_refs: [Option<blood.Hash>],
+    env: LazyRefEnv,
+) -> Vec<Option<blood.link.DefRef>> {
+    let n = raw_refs.len()
+    let urefs_len = urefs.len()
+    let out = Vec.with_capacity<Option<blood.link.DefRef>>(n)
+    for i in 0..n {
+        match raw_refs[i] {
+            Option.None => out.push(Option.None)
+            Option.Some(h) => {
+                if i < urefs_len && urefs[i] is blood.UnitRef.QuoteDef {
+                    out.push(blood.link.quote_def_ref(h))
+                } else {
+                    match env.unit_by_hash.lookup(h) {
+                        Option.Some(idx) => out.push(Option.Some(blood.link.DefRef.Unit { id: env.unit_ids[idx] }))
+                        Option.None => out.push(emit_resolve_non_unit_ref_slot(h, env.const_by_hash).0)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Populates `all_refs[i]` for any unit in `prog` that was materialized after a lazy scan-key hit
+/// left `all_refs[i]` empty.
+priv fn emit_fill_materialized_refs(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    mut all_refs: Vec<Vec<Option<blood.link.DefRef>>>,
+) {
+    let n = std.num.min<u64>(prog.units.len(), all_refs.len())
+    for i in 0..n {
+        let cu = prog.units[i]
+        if !cu.is_lazy() && all_refs[i].is_empty() && !cu.unit.refs.is_empty() {
+            all_refs[i] = emit_unit_refs_with(cu.unit, prog, const_by_hash)
         }
     }
 }
