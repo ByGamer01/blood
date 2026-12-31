@@ -400,13 +400,11 @@ priv fn pat_switch_needs_slot_binds(env: Env, mut s: State, rows: Vec<DecisionRo
     needed && !blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, on_ty)
 }
 
-priv fn pat_blocker_definite_linear(b: CopyBlocker) -> bool {
-    match b {
-        CopyBlocker.Linear => true
-        CopyBlocker.Field { inner, .. } | CopyBlocker.Item { inner, .. } | CopyBlocker.Element { inner } =>
-            pat_blocker_definite_linear(inner)
-        _ => false
+priv fn pat_path_crosses_linear_nominal(env: Env, s: State, path: Vec<VStep>, start: u64, end: u64) -> bool {
+    for k in start..end {
+        if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, match_step_ty(path[k])) { return true }
     }
+    false
 }
 
 /// Whether `id` is a non-`linear` enum whose non-linear variants hold only closed `PlainBits`
@@ -437,10 +435,12 @@ priv fn pat_switch_enum_slot_ok(
         let has_non_plain = false
         for f in v.fields {
             let ft = import_inst(env, mut s, sig.types, slot, f.ty, sub, at)?
-            if call_type_blocker(env, mut s, ft, CallTypeRule.Discardable, at)? is .Some(b)
-                && blocker_has_linear(b)
-            {
-                if pat_blocker_definite_linear(b) { has_def_lin = true } else { has_maybe_lin = true }
+            if call_type_blocker(env, mut s, ft, CallTypeRule.Discardable, at)? is .Some(b) {
+                match blocker_linear(b) {
+                    .Definite => { has_def_lin = true }
+                    .Maybe => { has_maybe_lin = true }
+                    .None => ()
+                }
             }
             if !has_non_plain && (ty_open(mut s, ft) || !call_type_ok(env, mut s, ft, CallTypeRule.PlainBits, at)?) {
                 has_non_plain = true
@@ -490,6 +490,26 @@ priv fn pat_switch_can_slot_consume(
             && (pat_prefix(c.place.path, probe.place.path) || pat_prefix(probe.place.path, c.place.path))
         {
             return false
+        }
+    }
+    // `BodyDomains.opened_roots` only opens a nominal `linear` type at a zero-step local root, so
+    // projecting through a nested `linear struct` or `linear enum` sets `place_crosses_linear` and
+    // cannot move out of the staged enum slot.
+    let plen = probe.place.path.len()
+    for row in rows {
+        for b in row.leaf.binds {
+            if b.path.len() > plen + 1 && pat_prefix(probe.place.path, b.path)
+                && pat_path_crosses_linear_nominal(env, s, b.path, plen, b.path.len() - 1)
+            {
+                return false
+            }
+        }
+        for t in row.tests {
+            if t.place.local is .None && t.place.path.len() > plen && pat_prefix(probe.place.path, t.place.path)
+                && pat_path_crosses_linear_nominal(env, s, t.place.path, plen, t.place.path.len())
+            {
+                return false
+            }
         }
     }
     pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, at)?
@@ -597,11 +617,11 @@ priv fn pat_switch(
     } else { [] }
     // Keep `Root.Temp` registered for non-`consume_slot` switches so `flow_switch_subject` finds
     // the `Op.Read` temp root in `BodyDomains.tree` even when `probe_borrow || slot_bind` is true.
-    let whole_opt: Option<blood.cfg.PlaceId> = if consume_slot { .None } else { .Some(s.b.root(blood.cfg.Root.Temp { temp }, on_ty)) }
     let arm_cases: Vec<PatCase> = if probe_borrow || slot_bind {
+        if !consume_slot { let _ = s.b.root(blood.cfg.Root.Temp { temp }, on_ty) }
         disjoint.clone()
     } else {
-        let whole = whole_opt ?? s.b.root(blood.cfg.Root.Temp { temp }, on_ty)
+        let whole = s.b.root(blood.cfg.Root.Temp { temp }, on_ty)
         let next = if lone { disjoint.clone() } else { cases.clone() }
         next.push(PatCase { place: probe.place.clone(), whole, stacked })
         next

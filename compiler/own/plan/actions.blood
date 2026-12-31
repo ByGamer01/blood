@@ -842,6 +842,13 @@ priv fn plan_split_fallible_irq_edges(source: blood.cfg.Cfg, facts: blood.Facts,
             has_preds = plan_split_irq_edge(source, ix, mut g, mut preds, has_preds, op)?
         }
     }
+    for si in 0..live.narrowed_enum_ends.len() {
+        let (_, end) = live.narrowed_enum_ends[si]
+        let mapped = plan_point_tail(end, tails)
+        if mapped is blood.cfg.Point.AfterOp { op } {
+            has_preds = plan_split_irq_edge(source, ix, mut g, mut preds, has_preds, op)?
+        }
+    }
 }
 /// Read-only analysis and earlier-phase planning inputs for `plan_actions`.
 @derive(Copy)
@@ -874,96 +881,36 @@ priv fn plan_push_action_drop(
     }
 }
 
-/// Whether `end` lies in a block where `local` entered initialized whole with every tracked leaf
-/// cleared by `Switch`-edge variant narrowing (and was not redefined before `end`), so the active
-/// variant carries no linear or owning payload and the slot may be dropped whole before any call.
-priv fn plan_enum_end_is_nonlin(source: blood.cfg.Cfg, ctx: PlanActionCtx, li: u64, end: blood.cfg.Point) -> bool {
-    let (block, count): (blood.cfg.BlockId, u64) = match end {
-        blood.cfg.Point.BlockEntry { block } => (block, 0u64)
-        blood.cfg.Point.AfterOp { op } => (ctx.mode.rpo.op_block[blood.Ordinal.index(op)], plan_op_pos(source, ctx.mode, op) + 1)
-        blood.cfg.Point.BeforeOp | blood.cfg.Point.BeforeTerm => return false
-    }
-    let bi = blood.Ordinal.index(block)
-    let slabs = ctx.flow.slabs
-    let fw = slabs.leaf_words_stride.to_u64()
-    if fw == 0 || bi >= source.blocks.rows.len() || li >= slabs.num_locals.to_u64() { return false }
-    let b_off = bi * fw
-    if b_off + fw > slabs.block_leaves.len() { return false }
-    if flow_get2(slabs.block_leaves, b_off, li) != 2u64 { return false }
-    let bops = source.blocks.rows[bi].ops
-    let lim = if count < bops.len() { count } else { bops.len() }
-    for k in 0..lim {
-        if live_shell_def_local(source, blood.Ordinal.index(bops[k])) == .Some(li) { return false }
-    }
-    if li + 1 >= ctx.domains.local_leaf_off.len() { return false }
-    let lo = ctx.domains.local_leaf_off[li].to_u64()
-    let hi = ctx.domains.local_leaf_off[li + 1].to_u64()
-    if lo >= hi { return false }
-    let leaf_off = b_off + flow_words_2bit(source.locals.rows.len())
-    for k in lo..hi {
-        let lj = ctx.domains.local_leaf_ids[k].to_u64()
-        if flow_get2(slabs.block_leaves, leaf_off, lj) != 0u64 { return false }
-    }
-    true
-}
-
-/// Emits whole-slot `DropKind.Value` drops right after the last read (or at arm entry) on
-/// narrowed non-linear arms of slot-consumed, linear-containing, non-`linear` enum `PatternRoot`
-/// locals. Uses `DropKind.Value` (not `DropKind.Shell`) because `plan_drops_at` skips no-free
-/// drops when `owns_buf` is true, and clears the slot to `Uninit` before any call widens
-/// `verify_bir_own`'s `Switch`-edge narrowing.
-priv fn plan_push_narrowed_enum_drops(
-    g: blood.cfg.Cfg, source: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ctx: PlanActionCtx,
-    mut out: PlanActs, mut unknown: Vec<Option<(u64, bool)>>,
+/// Schedules whole-slot drops for `LiveResult.shell_ends` (`DropKind.Shell`) and
+/// `LiveResult.narrowed_enum_ends` (`DropKind.Value`, restricted to `BirSlotKind.Local`).
+priv fn plan_push_root_ends(
+    g: blood.cfg.Cfg, source: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ix: PlanOrder,
+    tails: Vec<blood.cfg.BlockId>, ends: Vec<(blood.LocalId, blood.cfg.Point)>,
+    kind: blood.cfg.DropKind, mut out: PlanActs, mut unknown: Vec<Option<(u64, bool)>>,
 ) {
-    let nl = source.locals.rows.len()
     let ns = env.header.slots.len()
-    let pc = source.header.param_count.to_u64()
-    let lim = if nl < ns { nl } else { ns }
-    let cand: Vec<bool> = []
-    for li in pc..lim {
-        if !root_taken_apart(source, li) { continue }
-        if !(env.header.slots[li].kind is compiler.BirSlotKind.Local) { continue }
-        let ti = blood.Ordinal.index(source.locals.rows[li].ty)
-        if ti >= ctx.domains.type_own.len() { continue }
-        let tow = ctx.domains.type_own[ti]
-        if !tow.linear || tow.is_linear_nominal || tow.variant_count < 2u32 { continue }
-        if cand.len() == 0 { cand = Vec.filled(nl, false) }
-        cand[li] = true
-    }
-    if cand.len() == 0 { return }
-    let roots: Vec<bool> = []
-    for bid in ctx.mode.rpo.order {
-        let b = blood.Ordinal.index(bid)
-        let blood.cfg.Term.Switch { on, .. } = source.blocks.rows[b].term else { continue }
-        for op in source.blocks.rows[b].ops {
-            let blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.Lend, args, .. } = source.ops.rows[blood.Ordinal.index(op)] else { continue }
-            if dst != on || args.len() != 1 { continue }
-            let blood.cfg.Arg.Site { site } = args[0] else { continue }
-            let p = source.places.rows[blood.Ordinal.index(source.use_site(site).place)]
-            if p.steps.len() == 0 && p.root is blood.cfg.Root.Local { local } {
-                let li = blood.Ordinal.index(local)
-                if li < cand.len() && cand[li] {
-                    if roots.len() == 0 { roots = Vec.filled(nl, false) }
-                    roots[li] = true
-                }
-            }
-        }
-    }
-    if roots.len() == 0 { return }
-    let unreach = live_unreachable_blocks(source, ctx.mode)
-    let ends: Vec<(blood.LocalId, blood.cfg.Point)> = []
-    live_shell_ends_with(source, ctx.mode, roots, unreach, mut ends)
+    let local_only = kind is blood.cfg.DropKind.Value
     for (local, end) in ends {
         let slot = blood.Ordinal.index(local)
-        if slot >= ns || !plan_enum_end_is_nonlin(source, ctx, slot, end) { continue }
-        let mapped = plan_point_tail(end, ctx.tails)
-        let at = match mapped {
-            blood.cfg.Point.BlockEntry { block } => plan_entry_after_unwrap(source, g, block)
-            _ => mapped
+        if slot >= ns || (local_only && !(env.header.slots[slot].kind is compiler.BirSlotKind.Local)) { continue }
+        let mapped = plan_point_tail(end, tails)
+        let split: Option<Vec<blood.cfg.Point>> = match mapped {
+            blood.cfg.Point.AfterOp { op } => plan_split_call_exits(source, g, ix, op)
+            _ => Option.None
         }
-        out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: [], at, kind: blood.cfg.DropKind.Value })
-        unknown.push(Option<(u64, bool)>.None)
+        if split is .Some(exits) {
+            for ei in 0..exits.len() {
+                out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: [], at: exits[ei], kind })
+                unknown.push(Option<(u64, bool)>.None)
+            }
+        } else {
+            let at = match mapped {
+                blood.cfg.Point.BlockEntry { block } => plan_entry_after_unwrap(source, g, block)
+                _ => mapped
+            }
+            out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: [], at, kind })
+            unknown.push(Option<(u64, bool)>.None)
+        }
     }
 }
 
@@ -1014,30 +961,8 @@ priv fn plan_actions(g: blood.cfg.Cfg, source: blood.cfg.Cfg, env: blood.cfg.Wri
     }
     // A destructured shell's end (`LiveResult.shell_ends`) frees nothing: its drop only states
     // the slot spent, and `plan_drops_at` runs it where the slot's type owns no storage.
-    for si in 0..ctx.live.shell_ends.len() {
-        let (local, end) = ctx.live.shell_ends[si]
-        let slot = blood.Ordinal.index(local)
-        if slot >= ns { continue }
-        let mapped = plan_point_tail(end, ctx.tails)
-        let split: Option<Vec<blood.cfg.Point>> = match mapped {
-            blood.cfg.Point.AfterOp { op } => plan_split_call_exits(source, g, ix, op)
-            _ => Option.None
-        }
-        if split is .Some(exits) {
-            for ei in 0..exits.len() {
-                out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: [], at: exits[ei], kind: blood.cfg.DropKind.Shell })
-                unknown.push(Option<(u64, bool)>.None)
-            }
-        } else {
-            let at = match mapped {
-                blood.cfg.Point.BlockEntry { block } => plan_entry_after_unwrap(source, g, block)
-                _ => mapped
-            }
-            out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: [], at, kind: blood.cfg.DropKind.Shell })
-            unknown.push(Option<(u64, bool)>.None)
-        }
-    }
-    plan_push_narrowed_enum_drops(g, source, env, ctx, mut out, mut unknown)
+    plan_push_root_ends(g, source, env, ix, ctx.tails, ctx.live.shell_ends, blood.cfg.DropKind.Shell, mut out, mut unknown)
+    plan_push_root_ends(g, source, env, ix, ctx.tails, ctx.live.narrowed_enum_ends, blood.cfg.DropKind.Value, mut out, mut unknown)
     // S2: a non-owning frame lender's lexical end (`Op.ScopeEnd`) frees nothing at runtime, but its
     // scheduled no-free `DropSlot` states where the slot's storage dies before `emit_bir` erases the op.
     // Conflicting markers under `verify_bir_own`'s summary-less call/closure attribution are pruned
