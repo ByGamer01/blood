@@ -108,7 +108,7 @@ pub fn std.enc.hex_nibble(b: u8) -> std.Option<u8> {
 priv fn enc_raw_str(bytes: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
 priv fn enc_into_str(move b: buf<u8>, len: u64) -> str = @intrinsic("buf_into_str_unchecked");
 
-/// Direct SIMD bitcast shorthands shared by `std/enc/*` (also valid in the BIR VM for const eval).
+/// Direct SIMD bitcast shorthands (also valid in the BIR VM for const eval).
 @inline(always)
 priv fn u8x32_to_u32x8(v: simd<u8, 32>) -> simd<u32, 8> { std.simd.u32x8.from_u8_bits(v) }
 @inline(always)

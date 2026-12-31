@@ -2894,9 +2894,11 @@ priv fn run_bitcast_const() -> bool {
         0xfe01_7e37_7c01_fc00u64, 0x7c00_0001_8000_0000u64,
     ]
     let spec = std.simd.u64x8.from_array(spec_words).to_u8_bits().to_array()
-    let f16_spec: [u8; 64] = [0u8; 64]
+    let (f64_spec, f16_spec) = ([0u8; 64], [0u8; 64])
+    for i in 0..32 { f64_spec[i] = spec[32 + i] }
     for i in 0..16 { f16_spec[i] = spec[48 + i] }
-    bitcast_hub_ok(asc) && bitcast_hub_ok(spec) && bitcast_hub_ok(f16_spec)
+    bitcast_hub_ok(asc) && bitcast_hub_ok(spec)
+        && bitcast_hub_ok(f64_spec) && bitcast_hub_ok(f16_spec)
 }
 
 priv const VM_BITCAST_OK: bool = run_bitcast_const()
