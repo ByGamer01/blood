@@ -598,3 +598,180 @@ fn entry() -> u64 {
     }
     assert saw_switch_drop
 }
+
+/// Consuming multi-field and nested matches on non-linear enums carrying a linear variant keep the
+/// scrutinee in its staged slot and drop narrowed plain-bits arms whole before any call, while
+/// projected paths, guarded arms, non-linear owning variants, multi-variant defaults, and
+/// `?Discard`-only sibling variants stay on `PatCase`.
+test "e2e: slot-consumed linear-containing enum matches drop narrowed arms before calls" {
+    let body = """
+enum Phase<P> {
+    Ended { port: P, tag: u64, msg: str, extra: str },
+    Abandoned { code: u64, ns: u64 },
+}
+enum Tri {
+    A { fd: Fd, s: str },
+    B,
+    C { n: u64 },
+}
+enum TriBoth {
+    A { pair: BothFd },
+    B,
+    C { n: u64 },
+}
+enum Two<T> {
+    A { pair: BothFd },
+    B { v: T, s: str },
+    C,
+}
+struct WrapBoth { opt: Option<BothFd> }
+fn mk_str() -> str { std.text.concat("0123456789abcdef-", "0123456789abcdef") }
+fn ping(x: u64) -> u64 { x + 1u64 }
+fn str_len(s: str) -> u64 { s.len }
+fn sink_str(move s: str) -> u64 { s.len }
+fn mk_phase(step: u64, move p: Fd) -> Phase<Fd> {
+    if step == 0u64 {
+        let _ = close(move p)
+        Phase<Fd>.Abandoned { code: 7u64, ns: 11u64 }
+    } else {
+        Phase<Fd>.Ended { port: move p, tag: step, msg: mk_str(), extra: mk_str() }
+    }
+}
+fn run_phase(start: u64) -> u64 {
+    let guard = open(100u64)
+    let acc: u64 = 0u64
+    let out: u64 = loop (p = open(3u64), step = start) {
+        let phase: Phase<Fd> = mk_phase(step, move p)
+        match phase {
+            Phase.Abandoned { code, ns } => break code + ns,
+            Phase.Ended { port: back, tag, msg, extra } => {
+                acc = acc + str_len(extra)
+                if tag == 2u64 {
+                    acc = acc + sink_str(move msg)
+                }
+                if tag == 9u64 {
+                    break close(move back) + acc
+                }
+                continue(move back, step - 1u64)
+            },
+        }
+    }
+    out + acc + close(move guard)
+}
+fn opt_match_call(miss: bool) -> u64 {
+    match mk_both_fd(miss) {
+        .Some(BothFd { a, b }) => close(move a) + close(move b),
+        .None => ping(10u64),
+    }
+}
+fn opt_let_else_call(miss: bool) -> u64 {
+    let .Some(BothFd { a, b }) = mk_both_fd(miss) else { return ping(20u64) }
+    close(move a) + close(move b)
+}
+fn opt_param_call(move o: Option<BothFd>) -> u64 {
+    match o {
+        .Some(BothFd { a, b }) => close(move a) + close(move b),
+        .None => ping(5u64),
+    }
+}
+fn opt_split_tuple(miss: bool) -> u64 {
+    match (mk_both_fd(miss), 3u64) {
+        (.Some(BothFd { a, b }), k) => close(move a) + close(move b) + k,
+        (.None, k) => ping(k),
+    }
+}
+fn opt_if_is_call(miss: bool) -> u64 {
+    if mk_both_fd(miss) is .Some(BothFd { a, b }) {
+        close(move a) + close(move b)
+    } else {
+        ping(8u64)
+    }
+}
+fn mk_tri(k: u64) -> Tri {
+    if k == 0u64 { Tri.A { fd: open(4u64), s: mk_str() } }
+    else if k == 1u64 { Tri.B }
+    else { Tri.C { n: 12u64 } }
+}
+fn tri_match(k: u64) -> u64 {
+    match mk_tri(k) {
+        Tri.A { fd, s } => { let n = str_len(s); close(move fd) + n },
+        Tri.B => ping(1u64),
+        Tri.C { n } => ping(n),
+    }
+}
+fn tri_or(k: u64) -> u64 {
+    match mk_tri(k) {
+        Tri.A { fd, s } => close(move fd) + str_len(s),
+        Tri.B | Tri.C { .. } => ping(6u64),
+    }
+}
+fn mk_tri_both(k: u64) -> TriBoth {
+    if k == 0u64 { TriBoth.A { pair: BothFd { a: open(2u64), b: open(5u64) } } }
+    else if k == 1u64 { TriBoth.B }
+    else { TriBoth.C { n: 9u64 } }
+}
+fn tri_let_else(k: u64) -> u64 {
+    let TriBoth.A { pair: BothFd { a, b } } = mk_tri_both(k) else { return ping(9u64) }
+    close(move a) + close(move b)
+}
+fn opt_projected(miss: bool) -> u64 {
+    match (WrapBoth { opt: mk_both_fd(miss) }) {
+        WrapBoth { opt: .Some(BothFd { a, b }) } => close(move a) + close(move b),
+        WrapBoth { opt: .None } => ping(4u64),
+    }
+}
+fn opt_guarded(miss: bool, g: bool) -> u64 {
+    match mk_both_fd(miss) {
+        .Some(BothFd { a, b }) if g => close(move a) + close(move b) + 1u64,
+        .Some(BothFd { a, b }) => close(move a) + close(move b),
+        .None if g => 11u64,
+        .None => 21u64,
+    }
+}
+fn res_owning_err(miss: bool) -> u64 {
+    let r: Result<BothFd, str> = if miss {
+        Result<BothFd, str>.Err { error: mk_str() }
+    } else {
+        Result<BothFd, str>.Ok { value: BothFd { a: open(2u64), b: open(5u64) } }
+    }
+    match r {
+        .Ok(BothFd { a, b }) => close(move a) + close(move b),
+        .Err(s) => str_len(s),
+    }
+}
+fn two_generic<T: ?std.Discard>(move x: Two<T>, drop_t: fn(move T) -> u64) -> u64 {
+    match x {
+        Two.A { pair: BothFd { a, b } } => close(move a) + close(move b),
+        Two.B { v, s } => drop_t(move v) + str_len(s),
+        Two.C => ping(2u64),
+    }
+}
+fn id_u64(move n: u64) -> u64 { n }
+fn entry() -> u64 {
+    // run_phase(2): step 2 (+33+33), step 1 (+33), step 0 (break 18), +100 = 217
+    // run_phase(0): step 0 (break 18), +100 = 118
+    // run_phase(9): step 9 (+33, break 3+33=36), +33 + 100 = 169
+    let sum = run_phase(2u64) + run_phase(0u64) + run_phase(9u64)
+    sum = sum + opt_match_call(false) + opt_match_call(true)
+    sum = sum + opt_let_else_call(false) + opt_let_else_call(true)
+    sum = sum + opt_param_call(mk_both_fd(false)) + opt_param_call(mk_both_fd(true))
+    sum = sum + opt_split_tuple(false) + opt_split_tuple(true)
+    sum = sum + opt_if_is_call(false) + opt_if_is_call(true)
+    sum = sum + tri_match(0u64) + tri_match(1u64) + tri_match(2u64)
+    sum = sum + tri_or(0u64) + tri_or(1u64) + tri_or(2u64)
+    sum = sum + tri_let_else(0u64) + tri_let_else(1u64) + tri_let_else(2u64)
+    sum = sum + opt_projected(false) + opt_projected(true)
+    sum = sum + opt_guarded(false, true) + opt_guarded(false, false) + opt_guarded(true, true) + opt_guarded(true, false)
+    sum = sum + res_owning_err(false) + res_owning_err(true)
+    sum = sum + two_generic<u64>(Two<u64>.B { v: 5u64, s: mk_str() }, id_u64)
+    sum = sum + two_generic<u64>(Two<u64>.C, id_u64)
+    sum
+}
+"""
+    let want: u64 = (217 + 118 + 169)
+        + (7 + 11) + (7 + 21) + (7 + 6) + (10 + 4) + (7 + 9)
+        + (37 + 2 + 13) + (37 + 7 + 7) + (7 + 10 + 10)
+        + (7 + 5) + (8 + 7 + 11 + 21) + (7 + 33) + (38 + 3)
+    let got = lel_status("$LEL_PRE$body")
+    assert got == "ok $want"
+}
