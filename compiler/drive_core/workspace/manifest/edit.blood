@@ -402,19 +402,13 @@ priv fn locate_braced_construct(
 /// target dependency list.
 priv fn me_inspect(src: str, tree: blood.Surface, root: blood.SurfaceExprId, field: str) -> MePackage fails { ManifestError } {
     let root_expr = tree.exprs[root.index()]
-    let pkg = me_span_bounds(src, root_expr.span, "Package")?
     let (tag, fields) = pkg_tag(tree, root, "Package")?
     if tag != "Package" { fail ManifestError.ExpectedTag { at: root_expr.span, want: "Package" } }
     let _ = pkg_need(tree, root, fields, "Package", "name")?
-    if pkg.hi() == 0u64 || src.byte(pkg.hi() - 1u64) != '}' {
-        fail ManifestError.WrongShape {
-            at: root_expr.span, field: "Package", want: "a braced Package literal",
-        }
-    }
     let braced = locate_braced_construct(
         src, tree, root, "Package", "Package", fields.view_of(),
     )?
-    let BracedConstruct { open_brace, names, starts, vals: field_vals, .. } = move braced
+    let BracedConstruct { span: pkg, open_brace, names, starts, vals: field_vals, .. } = move braced
     let deps_id: Option<blood.SurfaceExprId> = .None
     let test_deps_id: Option<blood.SurfaceExprId> = .None
     let field_start: Option<u64> = .None

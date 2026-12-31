@@ -3,14 +3,9 @@
 namespace blood.drive_core
 
 priv struct FfiBlockInfo {
-    priv span: MeSpan
-    priv open_brace: u64
-    priv close_brace: u64
+    priv ffi: BracedConstruct
     priv ffi_field_start: u64
     priv pkg_lo: u64
-    priv names: Vec<str>
-    priv starts: Vec<u64>
-    priv vals: Vec<MeSpan>
 }
 
 priv fn is_ffi_section_key(name: str) -> bool {
@@ -42,10 +37,7 @@ priv fn inspect_ffi_block(
     let ffi_field_start = ffi_start_opt
         ?? me_span_bounds(src, tree.exprs[ffi_raw_id.index()].span, "ffi")?.raw.lo.to_u64()
     let ffi = locate_braced_construct(src, tree, ffi_id, "Ffi", "ffi", fields.view_of())?
-    let BracedConstruct { span, open_brace, close_brace, names, starts, vals } = move ffi
-    .Some(FfiBlockInfo {
-        span, open_brace, close_brace, ffi_field_start, pkg_lo, names, starts, vals,
-    })
+    .Some(FfiBlockInfo { ffi, ffi_field_start, pkg_lo })
 }
 
 priv fn parse_ffi_block(path: str, src: str) -> Option<FfiBlockInfo> fails { WorkspaceFault } {
@@ -107,15 +99,15 @@ priv fn render_ffi_links_field(
     links: [LinkSpec],
 ) -> str {
     let eol = me_eol(src)
-    let is_multiline = me_has_newline(src, info.open_brace, info.close_brace)
-    let (use_comma, _) = me_comma_style(src, info.vals, info.close_brace)
+    let is_multiline = me_has_newline(src, info.ffi.open_brace, info.ffi.close_brace)
+    let (use_comma, _) = me_comma_style(src, info.ffi.vals, info.ffi.close_brace)
     if !is_multiline {
         let items: Vec<str> = [render_link_entry(l, .Inline) for l in links]
         return "links: [${std.text.join(items, ", ")}]"
     }
-    let ffi_indent = me_line_indent(src, info.span.raw.lo.to_u64())
+    let ffi_indent = me_line_indent(src, info.ffi.span.raw.lo.to_u64())
     let pkg_step = me_indent_step(src, info.pkg_lo, me_line_indent(src, info.ffi_field_start))
-    let first_at = info.starts[first_idx]
+    let first_at = info.ffi.starts[first_idx]
     let field_indent = if me_only_hspace_before(src, first_at) {
         me_line_indent(src, first_at)
     } else {
@@ -145,24 +137,24 @@ priv fn render_ffi_links_field(
 }
 
 priv fn find_ffi_comment_blocker(src: str, info: FfiBlockInfo, indices: [u64]) -> Option<u64> {
-    let n = info.vals.len()
+    let n = info.ffi.vals.len()
     for idx in indices {
-        let name_at = info.starts[idx]
-        let val_hi = info.vals[idx].raw.hi.to_u64()
+        let name_at = info.ffi.starts[idx]
+        let val_hi = info.ffi.vals[idx].raw.hi.to_u64()
         if slice_has_comment(src, name_at, val_hi) { return .Some(name_at) }
-        let next_limit = if idx + 1 < n { info.starts[idx + 1] } else { info.close_brace }
+        let next_limit = if idx + 1 < n { info.ffi.starts[idx + 1] } else { info.ffi.close_brace }
         if me_own_line_end(src, val_hi, next_limit) is .Some(le) && le.has_comment {
             return .Some(name_at)
         }
     }
     for k in 1..indices.len() {
         let idx = indices[k]
-        let prev_hi = info.vals[idx - 1].raw.hi.to_u64()
-        let gap_lo = match me_own_line_end(src, prev_hi, info.starts[idx]) {
+        let prev_hi = info.ffi.vals[idx - 1].raw.hi.to_u64()
+        let gap_lo = match me_own_line_end(src, prev_hi, info.ffi.starts[idx]) {
             .Some(le) => le.after_eol
             .None => prev_hi
         }
-        if me_has_comment(src, gap_lo, info.starts[idx]) { return .Some(info.starts[idx]) }
+        if me_has_comment(src, gap_lo, info.ffi.starts[idx]) { return .Some(info.ffi.starts[idx]) }
     }
     .None
 }
@@ -187,8 +179,8 @@ priv fn plan_one_ffi_links(
     let .Some(ffi) = decoded.ffi else { return }
     let .Some(info) = parse_ffi_block(path, text)? else { return }
     let sec_indices: Vec<u64> = []
-    for i in 0..info.names.len() {
-        if is_ffi_section_key(info.names[i]) { sec_indices.push(i) }
+    for i in 0..info.ffi.names.len() {
+        if is_ffi_section_key(info.ffi.names[i]) { sec_indices.push(i) }
     }
     if sec_indices.len() == 0 { return }
     let msg = "`ffi` link section contains or borders a comment that would be dropped; move it"
@@ -198,43 +190,43 @@ priv fn plan_one_ffi_links(
         return
     }
     let first_idx = sec_indices[0]
-    let first_name = info.names[first_idx].clone()
-    let first_off = info.starts[first_idx]
+    let first_name = info.ffi.names[first_idx].clone()
+    let first_off = info.ffi.starts[first_idx]
     let remove_names: Vec<str> = []
     let k = sec_indices.len()
     while k > 1 {
         k -= 1
-        remove_names.push(info.names[sec_indices[k]].clone())
+        remove_names.push(info.ffi.names[sec_indices[k]].clone())
     }
     let rendered = render_ffi_links_field(text, info, first_idx, ffi.links.view_of())
     let cur = text.clone()
     for rname in remove_names {
         let .Some(ci) = parse_ffi_block(path, cur)? else { return }
-        let ri: Option<u64> = for i in 0..ci.names.len() {
-            if ci.names[i] == rname { break .Some(i) }
+        let ri: Option<u64> = for i in 0..ci.ffi.names.len() {
+            if ci.ffi.names[i] == rname { break .Some(i) }
         } else { .None }
         let .Some(idx) = ri else { return }
         let .Some((from, to)) = field_removal_range(
-            cur, ci.vals.view_of(), idx, ci.starts[idx], ci.close_brace,
+            cur, ci.ffi.vals.view_of(), idx, ci.ffi.starts[idx], ci.ffi.close_brace,
         ) else {
             plan.blocked.push(make_manifest_note(target.rel, text, first_off, msg))
             return
         }
-        cur = try { me_splice(cur, from, to, "", ci.vals[idx].raw, rname)? } catch {
+        cur = try { me_splice(cur, from, to, "", ci.ffi.vals[idx].raw, rname)? } catch {
             err => fail WorkspaceFault.Malformed {
                 path: path.clone(), at: pkg_error_at(cur, err),
             }
         }
     }
     let .Some(fi_info) = parse_ffi_block(path, cur)? else { return }
-    let fi_opt: Option<u64> = for i in 0..fi_info.names.len() {
-        if fi_info.names[i] == first_name { break .Some(i) }
+    let fi_opt: Option<u64> = for i in 0..fi_info.ffi.names.len() {
+        if fi_info.ffi.names[i] == first_name { break .Some(i) }
     } else { .None }
     let .Some(fi) = fi_opt else { return }
     let next = try {
         me_splice(
-            cur, fi_info.starts[fi], fi_info.vals[fi].raw.hi.to_u64(), rendered,
-            fi_info.vals[fi].raw, "ffi",
+            cur, fi_info.ffi.starts[fi], fi_info.ffi.vals[fi].raw.hi.to_u64(), rendered,
+            fi_info.ffi.vals[fi].raw, "ffi",
         )?
     } catch {
         err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(cur, err) }
