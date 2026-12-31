@@ -2063,6 +2063,9 @@ jobs:
     if: inputs.release_sha == '' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_nightly))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    outputs:
+      # Only the windows-2025 leg runs upload-b3; empty outputs from windows-2022 do not overwrite it.
+      b3_artifact_id: ${{ steps.upload-b3.outputs.artifact-id }}
     strategy:
       fail-fast: false
       matrix:
@@ -2196,6 +2199,7 @@ jobs:
           key: win-b0-seed-${{ env.BLOOD_SEED_TAG }}-x64-${{ env.BLOOD_SEED_SHA256 }}
 
       - name: Cold Release 3-stage bootstrap (B0 -> B1 -> B2 -> B3, B2 == B3)
+        id: bootstrap
         timeout-minutes: 60
         run: |
           if (Test-Path -LiteralPath ".blood") { Remove-Item -LiteralPath ".blood" -Recurse -Force }
@@ -2236,6 +2240,7 @@ jobs:
           Copy-Item -LiteralPath $env:B3_BDEV -Destination (Join-Path $stage "bdev.exe") -Force
 
       - name: Upload B3 compiler and bdev artifact (windows-2025)
+        id: upload-b3
         if: matrix.os == 'windows-2025'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -2244,9 +2249,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # B3 load . above already checks the workspace; pass --tests-only to match nightly.yml's
-      # full-tests job and avoid failing the test step on unrelated lint warnings.
+      # B3 load . above already checks the workspace; pass --tests-only to omit bdev verify's
+      # lint stage (nightly.yml's full-tests also does not gate on lint warnings; bdev verify
+      # keeps its named test-file discovery rather than blood test --all-reaching).
       - name: std/ test suite (B3, plain)
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           & $env:B3_BDEV verify --blood $env:B3_BLOOD --tests-only --dirs "std/"
@@ -2254,6 +2261,7 @@ jobs:
 
       # Run scrub and no-cache as separate passes to isolate failures and keep step timeouts bounded.
       - name: std/ test suite (B3, BLOOD_RT_SCRUB=1)
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         timeout-minutes: 25
         env:
           BLOOD_RT_SCRUB: "1"
@@ -2262,6 +2270,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Nightly std/ verify (BLOOD_RT_SCRUB=1) failed ($LASTEXITCODE)" }
 
       - name: std/ test suite (B3, BLOOD_RT_NOCACHE=1)
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         timeout-minutes: 25
         env:
           BLOOD_RT_NOCACHE: "1"
@@ -2270,6 +2279,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Nightly std/ verify (BLOOD_RT_NOCACHE=1) failed ($LASTEXITCODE)" }
 
       - name: Windows UI, M1 ABI proof, and installer tests (B3)
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           & $env:B3_BLOOD test pkg/ui/win_shell_tests.blood pkg/ui/window_host_tests.blood
@@ -2282,6 +2292,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Nightly installer self-test failed ($LASTEXITCODE)" }
 
       - name: Gate 2 — Clean-room official packages (B3, MSVC)
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         timeout-minutes: 25
         env:
           BLOOD_STD_STORE: "0"
@@ -2299,7 +2310,7 @@ jobs:
   windows-nightly-tests:
     name: Windows Nightly Tests (${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.total }}, windows-2025)
     needs: windows-nightly
-    if: inputs.release_sha == '' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_nightly))
+    if: ${{ !cancelled() && needs.windows-nightly.outputs.b3_artifact_id != '' && inputs.release_sha == '' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_nightly)) }}
     runs-on: windows-2025
     timeout-minutes: 90
     strategy:
@@ -2335,56 +2346,12 @@ jobs:
           name: windows-nightly-b3-windows-2025
           path: ${{ runner.temp }}/nightly-b3
 
-      - name: Select test shard targets
-        id: shard
-        shell: bash
-        env:
-          GROUP: ${{ matrix.group }}
-          SHARD: ${{ matrix.shard }}
-          TOTAL: ${{ matrix.total }}
-        run: |
-          set -euo pipefail
-          if [ "$TOTAL" -eq 1 ]; then
-            dirs="${GROUP}/"
-          else
-            # Partition immediate child directories (and top-level test files) that contain at least
-            # one file matching is_blood_test_file in apps/bdev/main/verify_strobe.blood, skipping
-            # dot-segments and target/, using greedy longest-processing-time packing by file count.
-            # Every selected directory has >= 1 test file so bdev verify never fails on an empty dir.
-            dirs=$(
-              git -c core.quotepath=false ls-files -- "$GROUP"                 | LC_ALL=C grep -E '\.blood$'                 | LC_ALL=C grep -vE '(^|/)(\.|target/)'                 | LC_ALL=C grep -E '(_tests|_spec|_test|/tests)\.blood$|/tests/'                 | LC_ALL=C awk -F/ '{ if (NF == 2) print $0; else print $1 "/" $2 "/" }'                 | LC_ALL=C sort                 | LC_ALL=C uniq -c                 | LC_ALL=C sort -k1,1nr -k2,2                 | LC_ALL=C awk -v shard="$SHARD" -v total="$TOTAL" '
-                    {
-                      w = $1; t = $2
-                      best = 0
-                      for (s = 1; s < total; s++) if (load[s] < load[best]) best = s
-                      load[best] += w
-                      if (best == shard) {
-                        out = (out == "" ? t : out "," t)
-                        picked++; picked_w += w
-                      }
-                      all_w += w
-                    }
-                    END {
-                      printf "selected %d target(s) (weight %d/%d, shard %d/%d)\n",
-                        picked + 0, picked_w + 0, all_w + 0, shard, total > "/dev/stderr"
-                      print out
-                    }
-                  '
-            )
-          fi
-          if [ -z "$dirs" ]; then
-            echo "::error::no test targets selected for $GROUP shard $SHARD/$TOTAL" >&2
-            exit 2
-          fi
-          echo "dirs=$dirs" >> "$GITHUB_OUTPUT"
-
       - name: Run B3 test shard
         timeout-minutes: 75
         env:
           GROUP: ${{ matrix.group }}
           SHARD: ${{ matrix.shard }}
           TOTAL: ${{ matrix.total }}
-          SHARD_DIRS: ${{ steps.shard.outputs.dirs }}
         run: |
           if (Test-Path -LiteralPath ".blood") { Remove-Item -LiteralPath ".blood" -Recurse -Force }
           $b3 = Join-Path $env:RUNNER_TEMP "nightly-b3\blood.exe"
@@ -2393,5 +2360,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Downloaded B3 blood.exe failed --version ($LASTEXITCODE)" }
           & $b3 load --stage-only .
           if ($LASTEXITCODE -ne 0) { throw "Nightly B3 load --stage-only failed ($LASTEXITCODE)" }
-          & $b3Bdev verify --blood $b3 --tests-only --dirs $env:SHARD_DIRS
+          & $b3Bdev verify --blood $b3 --tests-only --dirs "$($env:GROUP)/" --shard "$($env:SHARD)/$($env:TOTAL)"
           if ($LASTEXITCODE -ne 0) { throw "Nightly bdev verify failed for $($env:GROUP) $($env:SHARD)/$($env:TOTAL) ($LASTEXITCODE)" }
