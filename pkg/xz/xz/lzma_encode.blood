@@ -769,7 +769,12 @@ priv fn cfg_hc_find_insert(
             let c2: u64 = c2_raw.to_u64() - 1u64
             if cfg_mf_valid(mf, pos, c2) && data[c2] == data[pos] {
                 let lim3: u64 = std.num.min<u64>(max_len, 3u64)
-            let l2: u64 = cfg_match_len_from(data, c2, pos, 0u64, lim3)
+                let l2_capped: u64 = cfg_match_len_from(data, c2, pos, 0u64, lim3)
+                let l2: u64 = if l2_capped >= len_limit && l2_capped < max_len {
+                    cfg_match_len_from(data, c2, pos, l2_capped, max_len)
+                } else {
+                    l2_capped
+                }
                 if l2 >= 2u64 {
                     let d2: u64 = pos - c2 - 1u64
                     let g2: u64 = enc_match_gain(l2, d2)
@@ -791,7 +796,12 @@ priv fn cfg_hc_find_insert(
             let c3: u64 = c3_raw.to_u64() - 1u64
             if cfg_mf_valid(mf, pos, c3) && data[c3] == data[pos] {
                 let lim3: u64 = std.num.min<u64>(max_len, 3u64)
-            let l3: u64 = cfg_match_len_from(data, c3, pos, 0u64, lim3)
+                let l3_capped: u64 = cfg_match_len_from(data, c3, pos, 0u64, lim3)
+                let l3: u64 = if l3_capped >= len_limit && l3_capped < max_len {
+                    cfg_match_len_from(data, c3, pos, l3_capped, max_len)
+                } else {
+                    l3_capped
+                }
                 if l3 >= 2u64 {
                     let d3: u64 = pos - c3 - 1u64
                     let g3: u64 = enc_match_gain(l3, d3)
@@ -823,7 +833,12 @@ priv fn cfg_hc_find_insert(
                 let cand: u64 = cand_raw.to_u64() - 1u64
                 if !cfg_mf_valid(mf, pos, cand) { break }
                 let delta: u64 = pos - cand
-                let l: u64 = cfg_match_len_from(data, cand, pos, 0u64, len_limit)
+                let l_capped: u64 = cfg_match_len_from(data, cand, pos, 0u64, len_limit)
+                let l: u64 = if l_capped >= len_limit && l_capped < max_len {
+                    cfg_match_len_from(data, cand, pos, l_capped, max_len)
+                } else {
+                    l_capped
+                }
                 if l >= 2u64 {
                     let d: u64 = delta - 1u64
                     let g: u64 = enc_match_gain(l, d)
@@ -912,7 +927,12 @@ priv fn cfg_hc_query(
             let cand: u64 = cand_raw.to_u64() - 1u64
             if !cfg_mf_valid(mf, pos, cand) { break }
             let delta: u64 = pos - cand
-            let l: u64 = cfg_match_len_from(data, cand, pos, 0u64, len_limit)
+            let l_capped: u64 = cfg_match_len_from(data, cand, pos, 0u64, len_limit)
+            let l: u64 = if l_capped >= len_limit && l_capped < max_len {
+                cfg_match_len_from(data, cand, pos, l_capped, max_len)
+            } else {
+                l_capped
+            }
             if l >= 2u64 {
                 if l + 4u64 >= best_len {
                     let d: u64 = delta - 1u64
@@ -1074,11 +1094,16 @@ priv fn cfg_bt_find_insert(
             let shared: u64 = if mf.verify_all { 0u64 } else { std.num.min<u64>(len0, len1) }
             if shared == len_limit {
                 if len_limit >= 2u64 {
+                    let l_full: u64 = if len_limit < max_len {
+                        cfg_match_len_from(data, cand, pos, len_limit, max_len)
+                    } else {
+                        len_limit
+                    }
                     let d: u64 = delta - 1u64
-                    let g: u64 = enc_match_gain(len_limit, d)
+                    let g: u64 = enc_match_gain(l_full, d)
                     if g > best_gain {
                         best_gain = g
-                        best_len = len_limit
+                        best_len = l_full
                         best_dist = d
                         best_cand = cand
                     }
@@ -1087,7 +1112,12 @@ priv fn cfg_bt_find_insert(
                 mf.son[i0] = mf.son[pair + 1u64]
                 break
             }
-            let l: u64 = cfg_match_len_from(data, cand, pos, shared, len_limit)
+            let l_capped: u64 = cfg_match_len_from(data, cand, pos, shared, len_limit)
+            let l: u64 = if l_capped >= len_limit && l_capped < max_len {
+                cfg_match_len_from(data, cand, pos, l_capped, max_len)
+            } else {
+                l_capped
+            }
             if l >= 2u64 && l + 4u64 >= best_len {
                 let d: u64 = delta - 1u64
                 let g: u64 = enc_match_gain(l, d)
@@ -1201,18 +1231,28 @@ priv fn cfg_bt_query(
             let shared: u64 = if mf.verify_all { 0u64 } else { std.num.min<u64>(len0, len1) }
             if shared == len_limit {
                 if len_limit >= 2u64 {
+                    let l_full: u64 = if len_limit < max_len {
+                        cfg_match_len_from(data, cand, pos, len_limit, max_len)
+                    } else {
+                        len_limit
+                    }
                     let d: u64 = delta - 1u64
-                    let g: u64 = enc_match_gain(len_limit, d)
+                    let g: u64 = enc_match_gain(l_full, d)
                     if g > best_gain {
                         best_gain = g
-                        best_len = len_limit
+                        best_len = l_full
                         best_dist = d
                         best_cand = cand
                     }
                 }
                 break
             }
-            let l: u64 = cfg_match_len_from(data, cand, pos, shared, len_limit)
+            let l_capped: u64 = cfg_match_len_from(data, cand, pos, shared, len_limit)
+            let l: u64 = if l_capped >= len_limit && l_capped < max_len {
+                cfg_match_len_from(data, cand, pos, l_capped, max_len)
+            } else {
+                l_capped
+            }
             if l >= 2u64 && l + 4u64 >= best_len {
                 let d: u64 = delta - 1u64
                 let g: u64 = enc_match_gain(l, d)
@@ -1741,7 +1781,12 @@ priv fn cfg_bt4_parser_insert_pre(
             depth -= 1u64
             let pair: u64 = (cand * CFG_SON_CHILDREN) & (son_len - CFG_SON_CHILDREN)
             let cslice: [u8] = data[cand..cand + len_limit]
-            let l: u64 = cfg_match_len_slices(cslice, pslice, 0u64)
+            let l_capped: u64 = cfg_match_len_slices(cslice, pslice, 0u64)
+            let l: u64 = if l_capped >= len_limit && l_capped < max_len {
+                cfg_match_len_from(data, cand, pos, l_capped, max_len)
+            } else {
+                l_capped
+            }
             if l > best_len {
                 best_len = l
                 best_cand = cand
@@ -1789,16 +1834,21 @@ priv fn cfg_bt4_parser_insert_pre(
             let pair: u64 = (cand * CFG_SON_CHILDREN) & (son_len - CFG_SON_CHILDREN)
             let shared: u64 = std.num.min<u64>(len0, len1)
             if shared == len_limit {
-                if len_limit > best_len {
-                    best_len = len_limit
+                let l_full: u64 = if len_limit < max_len {
+                    cfg_match_len_from(data, cand, pos, len_limit, max_len)
+                } else {
+                    len_limit
+                }
+                if l_full > best_len {
+                    best_len = l_full
                     best_cand = cand
                     if count < max_cand {
-                        cand_len[cand_base + count] = len_limit.to_u32()
+                        cand_len[cand_base + count] = l_full.to_u32()
                         cand_dist[cand_base + count] = (pos - cand - 1u64).to_u32()
                         count += 1u64
                     } else if count > 0u64 {
                         let last_slot: u64 = cand_base + count - 1u64
-                        cand_len[last_slot] = len_limit.to_u32()
+                        cand_len[last_slot] = l_full.to_u32()
                         cand_dist[last_slot] = (pos - cand - 1u64).to_u32()
                     }
                 }
@@ -1806,7 +1856,12 @@ priv fn cfg_bt4_parser_insert_pre(
                 son[i0 & son_mask] = son[pair + 1u64]
                 break
             }
-            let l: u64 = cfg_match_len_from(data, cand, pos, shared, len_limit)
+            let l_capped: u64 = cfg_match_len_from(data, cand, pos, shared, len_limit)
+            let l: u64 = if l_capped >= len_limit && l_capped < max_len {
+                cfg_match_len_from(data, cand, pos, l_capped, max_len)
+            } else {
+                l_capped
+            }
             if l > best_len {
                 best_len = l
                 best_cand = cand
@@ -1853,7 +1908,12 @@ priv fn cfg_bt4_parser_insert_pre(
     if c2_raw != 0u32 {
         let c2: u64 = c2_raw.to_u64() - 1u64
         if c2 < pos && pos - c2 < dict_size && data[c2] == data[pos] {
-            let l2: u64 = cfg_prefix_len3(data, c2, pos, lim3)
+            let l2_capped: u64 = cfg_prefix_len3(data, c2, pos, lim3)
+            let l2: u64 = if l2_capped >= len_limit && l2_capped < max_len {
+                cfg_match_len_from(data, c2, pos, l2_capped, max_len)
+            } else {
+                l2_capped
+            }
             if l2 >= 2u64 {
                 let d2: u64 = pos - c2 - 1u64
                 let seen: bool = false
@@ -1876,7 +1936,12 @@ priv fn cfg_bt4_parser_insert_pre(
     if c3_raw != 0u32 {
         let c3: u64 = c3_raw.to_u64() - 1u64
         if c3 < pos && pos - c3 < dict_size && data[c3] == data[pos] {
-            let l3: u64 = cfg_prefix_len3(data, c3, pos, lim3)
+            let l3_capped: u64 = cfg_prefix_len3(data, c3, pos, lim3)
+            let l3: u64 = if l3_capped >= len_limit && l3_capped < max_len {
+                cfg_match_len_from(data, c3, pos, l3_capped, max_len)
+            } else {
+                l3_capped
+            }
             if l3 >= 2u64 {
                 let d3: u64 = pos - c3 - 1u64
                 let seen: bool = false

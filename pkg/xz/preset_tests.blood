@@ -751,3 +751,45 @@ test "parser batch boundaries roundtrip across all match finders" {
         }
     }
 }
+
+test "nice_len 2 and 3 extend matches before gain scoring" {
+    let block: Vec<u8> = pt_payload(300u64, 0x1234_5678_9abc_def0u64)
+    let repeated: Vec<u8> = pt_repeat(block.view_of(), 1_048_576u64)
+    for mode in [LzmaMode.Fast, LzmaMode.Normal] {
+        for nice in [2u64, 3u64] {
+            let opts: LzmaOptions = LzmaOptions {
+                dict_size: 8_388_608u64, lc: 3u64, lp: 0u64, pb: 2u64,
+                nice_len: nice, depth: .None, mode: mode, match_finder: MatchFinder.Bt2,
+            }
+            let enc: Vec<u8> = encode_lzma2_raw(repeated.view_of(), opts)?
+            assert enc.len() < 4096u64
+            let dec: Vec<u8> = pt_decode_lzma2(enc.view_of(), opts.dict_size, repeated.len())?
+            assert std.bytes.eq(dec.view_of(), repeated.view_of())
+        }
+    }
+
+    // Far matches (distance > 16 KiB) also need full-length extension before gain scoring.
+    let period: Vec<u8> = pt_concat([
+        pt_payload(300u64, 0x0bad_f00d_dead_beefu64),
+        pt_payload(20_000u64, 0xfeed_face_cafe_babeu64),
+    ])
+    let far_data: Vec<u8> = pt_repeat(period.view_of(), 65_536u64)
+    let mfs: [MatchFinder; 5] = [
+        MatchFinder.Hc3, MatchFinder.Hc4, MatchFinder.Bt2,
+        MatchFinder.Bt3, MatchFinder.Bt4,
+    ]
+    for mf in mfs {
+        for mode in [LzmaMode.Fast, LzmaMode.Normal] {
+            for nice in [2u64, 3u64] {
+                let opts: LzmaOptions = LzmaOptions {
+                    dict_size: 8_388_608u64, lc: 3u64, lp: 0u64, pb: 2u64,
+                    nice_len: nice, depth: .None, mode: mode, match_finder: mf,
+                }
+                let enc: Vec<u8> = encode_lzma2_raw(far_data.view_of(), opts)?
+                assert enc.len() < 25_000u64
+                let dec: Vec<u8> = pt_decode_lzma2(enc.view_of(), opts.dict_size, far_data.len())?
+                assert std.bytes.eq(dec.view_of(), far_data.view_of())
+            }
+        }
+    }
+}
