@@ -1321,14 +1321,15 @@ test "native program runtime registers the thread-exit hook and flushes on C thr
         assert ir.contains("define hidden void @__blood_rt_init() cold noinline #0 {\nentry:\n  ret void\n}")
     }
     assert std.text.count(lib_lx, "declare extern_weak i32 @dladdr(") == 1
-    assert std.text.count(lib_lx, "declare extern_weak ptr @dlopen(") == 1
-    assert std.text.count(lib_lx, "declare i64 @getauxval(") == 1
-    assert lib_lx.contains("call ptr @dlopen(ptr %fn, i32 4101)")
+    assert std.text.count(lib_lx, "declare extern_weak i64 @dlopen(ptr nocapture readonly, i32) nounwind nonlazybind\n") == 1
+    assert std.text.count(lib_lx, "declare i64 @getauxval(i64) nounwind nonlazybind\n") == 1
+    assert lib_lx.contains("br i1 %has_dl, label %query, label %chk_static\n")
+    assert lib_lx.contains("call i64 @dlopen(ptr nocapture readonly %fn, i32 4101)\n  %pinned = icmp ne i64 %h, 0\n")
     assert lib_lx.contains("br i1 %ready, label %bind, label %pin\npin:\n  %pinned = call i1 @__blood_pin_image()\n  br i1 %pinned, label %claim, label %done\n")
     assert std.text.count(lib_ma, "declare i32 @dladdr(") == 1
-    assert std.text.count(lib_ma, "declare ptr @dlopen(") == 1
+    assert std.text.count(lib_ma, "declare i64 @dlopen(ptr nocapture readonly, i32) nounwind\n") == 1
     assert std.text.count(lib_ma, "declare ptr @_NSGetMachExecuteHeader(") == 1
-    assert lib_ma.contains("call ptr @dlopen(ptr %fn, i32 145)")
+    assert lib_ma.contains("call i64 @dlopen(ptr nocapture readonly %fn, i32 145)\n  %pinned = icmp ne i64 %h, 0\n")
     assert lib_ma.contains("pin:\n  %pinned = call i1 @__blood_pin_image()\n  br i1 %pinned, label %bind, label %done\nbind:\n  store i8 1, ptr %ap, align 1\n  $tlv_call\n")
     assert std.text.count(lib_wi, "declare i32 @GetModuleHandleExW(") == 1
     assert lib_wi.contains("call i32 @GetModuleHandleExW(i32 5, ptr @__blood_arena_thread_dtor, ptr %hmod)")
