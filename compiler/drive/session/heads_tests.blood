@@ -995,6 +995,7 @@ test "TargetBuild isolates sibling builds in shared build/cursor and wipes heads
             "Workspace { members: [\"std\", \"app\", \"other\", \"broken\"] }\n",
         )?
         lst_write("${fx.ws}/app/package.blood", "Package { name: \"app\", entry: \"app.main\" }\n")?
+        lst_write("${fx.ws}/app/unused.blood", "namespace app\nfn unused() -> u8 { 1u8 }\n")?
         lst_write(
             "${fx.ws}/other/package.blood",
             "Package { name: \"other\", entry: \"other.main\" }\n",
@@ -1031,6 +1032,28 @@ test "TargetBuild isolates sibling builds in shared build/cursor and wipes heads
         assert std.sys.Fs.exists("$cache_app/selection.index")?
         assert std.sys.Fs.exists("$cache_other/selection.index")?
         assert !std.sys.Fs.exists("$lane/selection.index")?
+
+        // Editing an unreached function in `app` hits second-chance reuse on `TargetBuild(app)`.
+        let .Some(fa1) = f_app else { fail NotFound {} }
+        let app_ino = bp_ino("${fx.dir}/app.bin")
+        lst_write("${fx.ws}/app/unused.blood", "namespace app\nfn unused() -> u8 { 2u8 }\n")?
+        let sc_err_path = "${fx.dir}/sc.err"
+        let sc_env = bp_save_env(["BLOOD_QUERY_PROFILE"])
+        let (ra_sc, sc_err) = {
+            defer bp_restore_env(sc_env)
+            blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "1")
+            let saved_err = bp_capture_stderr_begin(sc_err_path)?
+            defer bp_capture_stderr_end(saved_err)
+            let (done, _) = lst_run(mut disk, b2b_inv(fx.db, cmd_app), fx.ws, fx.id)?
+            let raw = std.sys.Fs.read(sc_err_path)?
+            (done, std.bytes.to_str(raw.view_of())?.clone())
+        }
+        assert ra_sc.code == 0u8
+        assert bp_ino("${fx.dir}/app.bin") == app_ino
+        assert sc_err.contains("artifact hit=1 via=second-chance-")
+        let (_, f_app_sc) = blood.store_v2.disk_head_fence(cursor, h_app)?
+        let .Some(fa2) = f_app_sc else { fail NotFound {} }
+        assert fa2.generation.value > fa1.generation.value
 
         // Editing std/ resets build/cursor across all heads and wipes sibling TargetBuild caches.
         let app_sent = "$cache_app/stale-sentinel"
@@ -1122,9 +1145,144 @@ test "scoped head attaches unstaged workspace member hint on dotted UnboundName"
             fail NotFound {}
         }
         assert dot_rows[0].diags[0].args.len() == 2
-        // Already-enriched diagnostics (such as migration hints) are not overwritten.
-        let .Rejected(again) = enrich_unstaged_member_hints(.Rejected(move dot_rows), ["helper"])
+        // Already-enriched diagnostics (such as migration hints) keep their exact hint text.
+        let prior_text = "helper.val moved to new_helper.val"
+        let prior_d = blood.Diag {
+            code: .UnboundName, site: .Whole,
+            args: [.Word { text: "helper.val" }, .Word { text: prior_text.clone() }],
+        }
+        let prior_f = ImportFault.Rejected([blood.ingest.LocatedFault {
+            diags: [prior_d], ..qv2_fault_code("a.blood", .UnboundName, "helper.val")
+        }])
+        let .Rejected(again) = enrich_unstaged_member_hints(move prior_f, ["helper"])
             else { fail NotFound {} }
         assert again[0].diags[0].args.len() == 2
+        assert again[0].diags[0].args[1] is .Word { text } && text == prior_text
+        let .Word { text: first_text } = dot_rows[0].diags[0].args[1] else { fail NotFound {} }
+        let want_first = first_text.clone()
+        let .Rejected(again2) = enrich_unstaged_member_hints(.Rejected(move dot_rows), ["helper"])
+            else { fail NotFound {} }
+        assert again2[0].diags[0].args.len() == 2
+        assert again2[0].diags[0].args[1] is .Word { text } && text == want_first
+    }
+}
+
+test "TargetBuild respects root-entry delegation and fetched library precedence" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(sse_tmp(), "target-build-owner")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ws = "$dir/ws"
+        let db = "$dir/db"
+        lst_seed_ws(ws, false)?
+        std.sys.Fs.make_dir_all("$ws/src")?
+        lst_write(
+            "$ws/workspace.blood",
+            "Workspace { members: [\".\", \"std\", \"app\"] }\n",
+        )?
+        lst_write(
+            "$ws/package.blood",
+            "Package { name: \"top\", src: \"src\", entry: \"app.main\" }\n",
+        )?
+        lst_write("$ws/src/top.blood", "namespace top\npub fn idle() -> u8 { 0u8 }\n")?
+
+        let disk = blood.drive_core.system_disk()
+        let cmd = Command.Build { entry: "app.main", out: "$dir/app.bin" }
+        let h_app = target_build_head_of("app", "app")
+        let h_top = target_build_head_of("top", ".")
+        assert select_build_head(mut disk, ws, cmd).head == h_app
+
+        let saved_env = bp_save_env(["BLOOD_STD_STORE", "BLOOD_CACHE_DIR"])
+        defer bp_restore_env(saved_env)
+        std.sys.Fs.make_dir_all("$dir/cache")?
+        blood.drive_core.host_setenv("BLOOD_STD_STORE", "0")
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$dir/cache")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0x98, b: 1, c: 2, d: 3 }, "")?
+        let prof = blood.drive_core.RunProfile.off()
+        let lib = QueryStd {}
+        let built = qv2_run(b2b_inv(db, cmd), ws, mut lib, id, mut prof)?
+        assert built.code == 0u8
+        let cursor = lst_cursor(db, cmd)
+        let (_, fa) = blood.store_v2.disk_head_fence(cursor, h_app)?
+        let (_, ft) = blood.store_v2.disk_head_fence(cursor, h_top)?
+        assert fa is .Some(_) && ft is .None
+
+        // Fetched package `util` shadows local member dir `util/` (named `localtools`) on bare
+        // `blood build --cdylib util`, while explicit `./util` and `localtools` stay confirmed.
+        let id_local = blood.PackageId.of_root("util")
+        let id_other = blood.PackageId.of_root("other")
+        let id_ext = blood.PackageId.of_root(".blood/pkgs/util")
+        let names = Map.new<blood.PackageId, str>()
+        names.insert(id_local, "localtools")
+        names.insert(id_other, "other")
+        names.insert(id_ext, "util")
+        let prog = blood.drive_core.PkgProgram {
+            root: .None,
+            files: [],
+            pkgs: [
+                blood.PkgMeta {
+                    id: id_local, trust: .User, allow_ffi: false,
+                    root: "util", entry: "localtools.main", name: "localtools",
+                },
+                blood.PkgMeta {
+                    id: id_other, trust: .User, allow_ffi: false,
+                    root: "other", entry: "", name: "other",
+                },
+                blood.PkgMeta {
+                    id: id_ext, trust: .User, allow_ffi: false, is_external: true,
+                    root: ".blood/pkgs/util", entry: "localtools.main", name: "util",
+                },
+            ],
+            names,
+            member_dirs: ["util", "other"],
+        }
+        let lt_key: Vec<blood.drive_core.PkgMemberKey> = [
+            blood.drive_core.PkgMemberKey { name: "localtools", root_rel: "util" },
+        ]
+        let bare = Command.Build { entry: "util", out: "o", kind: .CDylib }
+        let rel = Command.Build { entry: "./util", out: "o", kind: .CDylib }
+        let exact = Command.Build { entry: "localtools", out: "o", kind: .CDylib }
+        assert !confirm_build_head(prog, [], bare, lt_key.view_of())
+        assert confirm_build_head(prog, [], rel, lt_key.view_of())
+        assert confirm_build_head(prog, [], exact, lt_key.view_of())
+        // External package claiming the same entry symbol also declines scoping.
+        assert !confirm_build_head(
+            prog, [], .Build { entry: "localtools.main", out: "o" }, lt_key.view_of(),
+        )
+        // Mounted sysroot package `std` shadows a bare local dir `std/` named `mystd`.
+        let id_ms = blood.PackageId.of_root("std")
+        let ms_names = Map.new<blood.PackageId, str>()
+        ms_names.insert(id_ms, "mystd")
+        ms_names.insert(id_other, "other")
+        let ms_prog = blood.drive_core.PkgProgram {
+            root: .None,
+            files: [],
+            pkgs: [
+                blood.PkgMeta {
+                    id: id_ms, trust: .User, allow_ffi: false,
+                    root: "std", entry: "", name: "mystd",
+                },
+                blood.PkgMeta {
+                    id: id_other, trust: .User, allow_ffi: false,
+                    root: "other", entry: "", name: "other",
+                },
+            ],
+            names: ms_names,
+            member_dirs: ["std", "other"],
+        }
+        let mounted_std: Vec<blood.PkgMeta> = [blood.PkgMeta {
+            id: blood.PackageId.of_root("sys/std"), trust: .Std, allow_ffi: false,
+            root: "std", entry: "", name: "std",
+        }]
+        let ms_key: Vec<blood.drive_core.PkgMemberKey> = [
+            blood.drive_core.PkgMemberKey { name: "mystd", root_rel: "std" },
+        ]
+        assert !confirm_build_head(
+            ms_prog, mounted_std.view_of(),
+            .Build { entry: "std", out: "o", kind: .CDylib }, ms_key.view_of(),
+        )
+        assert confirm_build_head(
+            ms_prog, [], .Build { entry: "std", out: "o", kind: .CDylib }, ms_key.view_of(),
+        )
     }
 }

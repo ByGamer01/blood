@@ -462,24 +462,9 @@ priv fn qv2_open_target_cache_dir_for(
     let cur_path = clean_db
     for seg in segs {
         cur_path = std.path.join_in(flavor, cur_path, seg)
-        let next: std.os.DirFd = if mode is .EnsureCreated {
-            qv2_ensure_child_dir(cur, seg, cur_path, euid)?
-        } else {
-            let d = match move (try hc_open_child_dir_nofollow(cur, seg)) {
-                .Ok(v) => v
-                .Err(std.os.Errno { code }) => {
-                    if code == std.os.ENOENT {
-                        std.os.DirFd.close_quiet(move cur)
-                        return .None
-                    }
-                    fail qv2_target_dir_err(cur_path, code)
-                }
-            }
-            {
-                errdefer std.os.DirFd.close_quiet(move d)
-                qv2_check_target_dir_fd(d, cur_path, euid, .NoGroupOtherWrite)?
-            }
-            move d
+        let .Some(next) = open_target_child_dir(cur, seg, cur_path, mode, euid)? else {
+            std.os.DirFd.close_quiet(move cur)
+            return .None
         }
         std.os.DirFd.close_quiet(move cur)
         cur = move next

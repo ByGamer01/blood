@@ -10,8 +10,8 @@ pub struct PkgMemberKey {
     pub root_rel: str
 }
 
-/// One local workspace member's identity paired with its trimmed manifest `entry:` (empty when
-/// omitted).
+/// One local workspace member's identity paired with its trimmed, ownership-resolved `entry:`
+/// (empty when omitted or when a listed root delegates its `entry:` to a non-root member).
 @derive(Eq, Ord)
 pub struct PkgMemberEntry {
     pub key: PkgMemberKey
@@ -20,27 +20,62 @@ pub struct PkgMemberEntry {
 
 /// Manifest-only target query for [[pkg_resolve_build_root]].
 pub enum BuildRootQuery {
-    /// Executable or non-library entry symbol matched against a unique manifest `entry:`.
+    /// Executable or non-library entry symbol matched against a unique resolved `entry:`.
     Entry(str)
     /// Library (`--cdylib` / `--staticlib`) target matched against `"."`, exact `Package.name`, or
     /// normalized member directory `dir_key`.
     Library { raw: str, dir_key: str }
 }
 
-/// Read every local workspace member's [[PkgMemberEntry]] from `workspace.blood` and each member's
-/// `package.blood` without walking or reading any `.blood` source files.
+/// Read every local workspace member's [[PkgMemberEntry]] from `workspace.blood`, each member's
+/// `package.blood`, and any unlisted root `package.blood` without walking or reading `.blood`
+/// source files. Root-entry ownership reuses [[pkg_root_entry_owner]] and
+/// [[pkg_resolved_entries]] so a listed or unlisted root delegating `entry:` to a non-root member
+/// never selects the root member instead of its owner.
 pub fn pkg_local_member_entries(
     mut disk: Disk,
     root: str,
 ) -> Vec<PkgMemberEntry> needs { std.os.Libc } fails { WorkspaceFault } {
     let clean = pkg_clean(root)
     let shape = pkg_shape(mut disk, clean)?
-    let out: Vec<PkgMemberEntry> = Vec.with_capacity(shape.dirs.len())
+    let found: Vec<PkgFound> = Vec.with_capacity(shape.dirs.len())
+    let listed_root: Option<u64> = .None
     for dir in shape.dirs {
         let manifest = pkg_read_package(mut disk, pkg_file_of(clean, dir))?
+        if listed_root is .None && pkg_at_root(dir) { listed_root = .Some(found.len()) }
+        found.push(PkgFound { dir: dir.clone(), manifest: move manifest })
+    }
+    let root_entry: str = match listed_root {
+        .Some(i) => found[i].manifest.entry.trim()
+        .None => if shape.root {
+            pkg_read_package(mut disk, join_root_rel(clean, "package.blood"))?.entry.trim()
+        } else { "" }
+    }
+    let root_owner = pkg_root_entry_owner(found, root_entry)
+    let resolved = pkg_resolved_entries(found, root_entry, root_owner)
+    let root_delegated_unclaimed = match root_owner {
+        .Some(owner) => resolved[owner].trim() != root_entry
+        .None => false
+    }
+    let out: Vec<PkgMemberEntry> = Vec.with_capacity(found.len())
+    for i in 0..found.len() {
+        // When a root's `entry` belongs to a non-root member, clear it on a listed root; if that
+        // owning member already declares a different `entry`, also clear any other member naming
+        // `root_entry` so callers fall back to `Default` instead of picking a non-owner.
+        let trimmed = resolved[i].trim()
+        let entry: str = if (pkg_at_root(found[i].dir) && root_owner is .Some(_))
+            || (root_delegated_unclaimed && trimmed == root_entry)
+        {
+            ""
+        } else {
+            trimmed
+        }
         out.push(PkgMemberEntry {
-            key: PkgMemberKey { name: manifest.name.clone(), root_rel: pkg_fold_dir(dir) },
-            entry: manifest.entry.trim(),
+            key: PkgMemberKey {
+                name: found[i].manifest.name.clone(),
+                root_rel: pkg_fold_dir(found[i].dir),
+            },
+            entry,
         })
     }
     out
@@ -157,11 +192,13 @@ priv fn closure_unique_members(members: [PkgMemberKey]) -> bool {
     true
 }
 
-/// Resolve a non-file `build` target against local workspace manifests into a single owning
-/// `PkgMemberKey` in a multi-member workspace. Returns `.None` for single-member checkouts,
-/// duplicate member names or directories, empty targets, unmatched symbols, or ambiguous
-/// duplicate manifest `entry:` declarations. Existing `.blood` file targets go through
-/// [[pkg_resolve_check_roots]] instead.
+/// Resolve a non-file `build` target against local workspace manifests (from
+/// [[pkg_local_member_entries]]) into a single candidate `PkgMemberKey` in a multi-member
+/// workspace. Returns `.None` for single-member checkouts, duplicate member names or directories,
+/// empty targets, unmatched symbols, or ambiguous duplicate `entry:` declarations. Because
+/// `members` omits fetched external and mounted sysroot packages, callers must confirm the
+/// candidate against the unfiltered discovered `PkgProgram` before narrowing. Existing `.blood`
+/// file targets go through [[pkg_resolve_check_roots]] instead.
 pub fn pkg_resolve_build_root(
     members: [PkgMemberEntry],
     query: BuildRootQuery,

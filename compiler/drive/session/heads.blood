@@ -100,7 +100,7 @@ priv fn check_build_head_cache_dir(
                 if create is .CreateMissing { .EnsureCreated } else { .VerifyExisting }
             check_target_build_head_dir(db, hex, head_hex, mode)?
         }
-        .None => check_store_subdir(db, [K2_CACHE_LEAF, BUILD_LEAF, HEADS_LEAF, head_hex], create)?
+        .None => check_head_cache_dir(db, head, create)?
     }
 }
 
@@ -162,8 +162,10 @@ priv fn select_pkg_head(
 /// in a multi-member workspace, reading only workspace and package manifests (no `.blood` source
 /// reads). Matches: (1) library targets by `"."`, exact `Package.name`, or member directory;
 /// (2) existing `.blood` file paths via [[pkg_resolve_check_roots]]; and (3) non-library entry
-/// symbols equal to a unique local member's trimmed `package.blood` `entry:`. Everything else
-/// stays on `HeadId.Default`. As with [[select_pkg_head]], unlisted local siblings are not staged.
+/// symbols equal to a unique local member's ownership-resolved `entry:` (via
+/// [[pkg_local_member_entries]]). Callers confirm the candidate against the unfiltered discovered
+/// `PkgProgram` with [[confirm_build_head]] before narrowing; everything else stays on
+/// `HeadId.Default`. As with [[select_pkg_head]], unlisted local siblings are not staged.
 priv fn select_build_head(
     mut disk: blood.drive_core.Disk,
     root: str,
@@ -195,6 +197,62 @@ priv fn select_build_head(
     let .Some(member) = picked else { return fallback }
     let digest = blood.store_v2.head_id_digest([(member.name.clone(), member.root_rel.clone())])
     SelectedPkgHead { head: .TargetBuild(digest), roots: [member] }
+}
+
+/// Confirm a manifest-only `TargetBuild` candidate against the unfiltered discovered `PkgProgram`
+/// before narrowing, reusing [[qv2_target_package]] for library targets and `pkg_table`'s resolved
+/// `PkgMeta.entry` rows for entry symbols. Returns `false` whenever a fetched external package, a
+/// mounted sysroot package, or a conflicting entry owner would pick a different winner on a
+/// full-workspace build so the caller falls back to `HeadId.Default`.
+priv fn confirm_build_head(
+    program: blood.drive_core.PkgProgram,
+    mounted_pkgs: [blood.PkgMeta],
+    cmd: Command,
+    roots: [blood.drive_core.PkgMemberKey],
+) -> bool {
+    if roots.len() != 1 { return false }
+    let .Build { entry, kind, emit_ir: false, state_type: .None, .. } = cmd else { return false }
+    let want = roots[0]
+    if blood.drive_core.link_is_library(kind) {
+        let .Some(winner) = qv2_target_package(program, entry) else { return false }
+        if winner != want.name { return false }
+        // `QueryStd.mount` runs after filtering and inserts each mounted `pkg.root` into
+        // `program.names`, where it precedes a bare member-directory match of the same name.
+        for pkg in mounted_pkgs {
+            if pkg.root == entry && pkg.root != want.name { return false }
+        }
+        return true
+    }
+    if blood.host.has_blood_source_ext(entry) {
+        for f in program.files {
+            if f.path == entry { return true }
+        }
+    }
+    let matched_want = false
+    let local_i: u64 = 0
+    for pkg in program.pkgs {
+        let is_root_local = false
+        if !pkg.is_external {
+            if local_i >= program.member_dirs.len() { return false }
+            let folded = qv2_path_key(program.member_dirs[local_i])
+            is_root_local = folded == "" || folded == "."
+            local_i += 1
+        }
+        if pkg.entry.trim() != entry { continue }
+        let name = program.names.get_cloned(pkg.id) ?? pkg.name.clone()
+        if !pkg.is_external && name == want.name {
+            matched_want = true
+        } else if is_root_local && want.root_rel != "."
+            && (entry == want.name || blood.pkg_name_under(entry, want.name))
+        {
+            // A listed root that delegated `entry` to `want` keeps its literal `PkgMeta.entry` in
+            // `pkg_resolved_entries`; skip only that delegating root row.
+            continue
+        } else {
+            return false
+        }
+    }
+    matched_want && local_i == program.member_dirs.len()
 }
 
 /// Resolve normalized path targets (trailing `/` for directories, clean relative `.blood` paths)
@@ -420,7 +478,9 @@ priv fn backing_not_unavailable(
 
 /// Whether `lane_dir` holds a usable `.Selection` seal pinned at `cursor_dir`'s live non-zero
 /// `Default` fence (so an orphaned seal left behind by a cursor reset cannot suppress a new
-/// `TargetBuild` head).
+/// `TargetBuild` head). Intentionally skips [[backing_not_unavailable]] because this runs before
+/// `local_std_admit` populates `lib`'s backing; probing early would treat a valid
+/// local-`std`-backed `Default` cursor as unavailable.
 priv fn default_build_seal_live(
     cursor_dir: str,
     lane_dir: str,
@@ -626,7 +686,7 @@ priv fn enrich_unstaged_member_hints(
                     let clean = k2_sanitize_terminal_text(best, false)
                     let body = "${hint.missed} is not bound; workspace member `$clean` is "
                         .concat("outside this package's declared deps ")
-                        .concat("(add it to package.blood or run on the full workspace)")
+                        .concat("(add it to deps in package.blood)")
                     hint.apply(mut rows[fi].diags[di], body)
                 }
             }

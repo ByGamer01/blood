@@ -1059,6 +1059,28 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     }
     let manifest_hash = discovered.manifest
     let program = move discovered.program
+    if read_stats && cmd is .Build { entry, kind, emit_ir, .. } &&
+        blood.drive_core.link_is_library(kind) {
+        if admit_reload_root_manifest(mut disk, root, mut program, entry, !emit_ir) is .Err(text) {
+            return qv2_host_refused(HostRefusal { text, reason: .Workspace }, fmt, 1u8)
+        }
+    }
+    if head is .TargetBuild(_)
+        && !confirm_build_head(program, lib.packages.view_of(), cmd, head_roots.view_of())
+    {
+        head = .Default
+        head_roots = []
+        selection_dir = lane_dir.clone()
+        stat_path = "$lane_dir/sources.stat"
+        if read_stats {
+            let disc_bytes = std.mem.take(mut stats.discovery)
+            stats = stat_v3_load(mut disk, stat_path, stat_key)
+            if disc_bytes.len() != 0 {
+                stats.discovery = move disc_bytes
+                stats.dirty = true
+            }
+        }
+    }
     let unstaged_members: Vec<str> = []
     if !(head is .Default) {
         match move filter_program_for_head(move program, head_roots.view_of(), verb) {
@@ -1080,12 +1102,6 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
 
     if lib.mount(mut program) is .Some(reason) {
         return qv2_host_refused(HostRefusal { text: reason, reason: .Workspace }, fmt, 1u8)
-    }
-    if read_stats && cmd is .Build { entry, kind, emit_ir, .. } &&
-        blood.drive_core.link_is_library(kind) {
-        if admit_reload_root_manifest(mut disk, root, mut program, entry, !emit_ir) is .Err(text) {
-            return qv2_host_refused(HostRefusal { text, reason: .Workspace }, fmt, 1u8)
-        }
     }
     let discover_ns = blood.drive_core.advance_span(mut prof, mut phase, .Read)
     let capture = query_v2_capture_profiled(mut disk, root, program, mut stats, read_stats, mut prof)
@@ -2071,7 +2087,11 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
             }
         }
         if build && record && product.slot is .Some(_) && product.key is .Some(_) {
-            match build_product_second_chance(mut product, mut cs, mut disk, inv, root, lib, identity, request, store_dir, selected, shape, source_request, sites, program, capture.digests, records, mut prefetched_links, prefetched_sources) {
+            match build_product_second_chance(
+                mut product, mut cs, mut disk, inv, root, lib, identity, request, store_dir,
+                selected, shape, source_request, sites, program, capture.digests, records,
+                mut prefetched_links, prefetched_sources, head,
+            ) {
                 .Hit(answer) => {
                     warnings = move product.warnings
                     blood.drive_core.RunProfile.add_emit(mut prof, blood.drive_core.EmitProfile { artifact_hit: true })
