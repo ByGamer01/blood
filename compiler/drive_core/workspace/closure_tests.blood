@@ -169,3 +169,39 @@ test "pkg_filter_program keeps 1-hop test_deps, breaks cycles, handles std, and 
     // Passing `src` dir instead of manifest dir fails closed with `.None`.
     assert pkg_filter_program(prog, [member_key("app", "a/src")], .Test) is .None
 }
+
+test "pkg_resolve_build_root matches unique entry and library name/dir precedence" {
+    let members: Vec<PkgMemberEntry> = [
+        PkgMemberEntry { key: member_key("root", "."), entry: "" },
+        PkgMemberEntry { key: member_key("bhash", "apps/bhash"), entry: "bhash.main" },
+        PkgMemberEntry { key: member_key("dup1", "apps/dup1"), entry: "dup.main" },
+        PkgMemberEntry { key: member_key("dup2", "apps/dup2"), entry: "dup.main" },
+        PkgMemberEntry { key: member_key("lib", "pkg/lib"), entry: "" },
+        PkgMemberEntry { key: member_key("pkg/lib", "pkg/other"), entry: "" },
+    ]
+    let mv = members.view_of()
+    assert pkg_resolve_build_root(mv, .Entry("")) is .None
+    assert pkg_resolve_build_root(mv, .Entry("missing.main")) is .None
+    assert pkg_resolve_build_root(mv, .Entry("bhash.main"))
+        == .Some(member_key("bhash", "apps/bhash"))
+    assert pkg_resolve_build_root(mv, .Entry("dup.main")) is .None
+    assert pkg_resolve_build_root(mv, .Library { raw: "", dir_key: "" }) is .None
+    assert pkg_resolve_build_root(mv, .Library { raw: ".", dir_key: "." })
+        == .Some(member_key("root", "."))
+    // Exact Package.name takes precedence over a matching member directory.
+    assert pkg_resolve_build_root(mv, .Library { raw: "pkg/lib", dir_key: "pkg/lib" })
+        == .Some(member_key("pkg/lib", "pkg/other"))
+    assert pkg_resolve_build_root(mv, .Library { raw: "apps/bhash/", dir_key: "apps/bhash" })
+        == .Some(member_key("bhash", "apps/bhash"))
+    assert pkg_resolve_build_root(mv, .Library { raw: "unknown", dir_key: "unknown" }) is .None
+    // Single-member and duplicate-name workspaces stay on Default.
+    let solo: Vec<PkgMemberEntry> = [
+        PkgMemberEntry { key: member_key("bhash", "."), entry: "bhash.main" },
+    ]
+    assert pkg_resolve_build_root(solo.view_of(), .Entry("bhash.main")) is .None
+    let bad: Vec<PkgMemberEntry> = [
+        PkgMemberEntry { key: member_key("a", "a1"), entry: "a.main" },
+        PkgMemberEntry { key: member_key("a", "a2"), entry: "b.main" },
+    ]
+    assert pkg_resolve_build_root(bad.view_of(), .Entry("a.main")) is .None
+}
