@@ -64,6 +64,10 @@ test "dial_tcp falls back across dual-stack DNS answers and shares one deadline"
             let l6 = std.sys.Net.listen(std.sys.SocketAddr.v6(ip6, port), std.sys.ListenOptions { backlog: 4 })?
             defer std.sys.Net.close_quiet(move l6)
 
+            // Both listeners up with IPv6 listed first: IPv4 is tried before IPv6.
+            std.sys.DnsTable.set("both-v6-first.pg.local", ["2001:db8::2", "127.0.0.1"])
+            dial_and_accept("both-v6-first.pg.local", port, 5_000u64, l4)?
+
             // Unreachable IPv6 first, then reachable IPv4.
             std.sys.DnsTable.set("v6-then-v4.pg.local", ["2001:db8::9", "127.0.0.1"])
             dial_and_accept("v6-then-v4.pg.local", port, 5_000u64, l4)?
