@@ -1064,9 +1064,8 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
         }
     }
     let shared_key = tm_shared_key(m, ctx.env, id, r, scope)
-    let at_root = stack.len() == 0u64 || (stack.len() == 1u64 && stack[0].id == 0u32)
     if shared_key is Option.Some(sk) && tm_shared_lookup(
-        mut m, sk, id, q, is_kind, ctx.tracked, at_root, depth, mut open,
+        mut m, sk, id, q, is_kind, ctx.tracked, depth, mut open,
     ) is .Some(hit) {
         return hit
     }
@@ -1225,19 +1224,19 @@ priv fn closed_memo_finish_nodes<K: Eq + std.Hash + Copy>(mut nodes: Map<K, Clos
 
 /// Per-lane entry cap for `NominalOwnCache` (~1.2 MiB at 36 B/entry; cleared whole on overflow).
 priv const NOMINAL_OWN_CACHE_LIMIT: u64 = 32_768u64
-/// Low-32-bit sentinel in `SharedMemoRun.frame_kind` for unknown, cyclic, or saturated cost.
-priv const SHARED_FRAME_UNPRICED: u64 = 0xffff_ffffu64
+/// Sentinel in `SharedMemoRun.frame_kind` for unknown, cyclic, or saturated cost.
+priv const SHARED_FRAME_UNPRICED: u32 = std.u32.MAX
 
 /// Snapshot-local identity of a non-generic nominal (`DefSubject.Definition`, not `env.defs[row]`,
 /// which `body_slot_hashes` can rewrite). Never serialized or reused across snapshots.
 @derive(Copy, Eq, std.Hash)
 priv struct NominalOwnKey { priv hi: u64, priv lo: u64 }
 
-/// Packed closed `TypeMemo` words (`ans_pack`, `0` = absent) and conservative cold-`TypeMemo`
-/// inner `walk_basic_step` upper bounds (`< MAX_KIND_WALK_STEPS`, fits `u16`). Cyclic `Kind` and
-/// `HasClosure` entries pin height to `MAX_TYPE_DEPTH - 1` so they hit only at `depth == 0` with
-/// no nominal ancestor on `stack` (and never store a smaller height than a cold walk); cyclic
-/// `HasStr` (`stop = 1`) is skipped to prevent divergence across SCC entry points.
+/// Packed closed, strictly acyclic `TypeMemo` words (`ans_pack`, `0` = absent) and conservative
+/// `fbase`-free cold-`TypeMemo` inner `walk_basic_step` upper bounds (`< MAX_KIND_WALK_STEPS`,
+/// `<= u16.MAX`). Skipping cyclic nominals keeps heights order-independent and avoids
+/// `OpenKindCache` guard-order differences across queries; `HasStr` caches only `0` so a
+/// short-circuited `1` never stores a smaller height than a fused `Kind` slot.
 @derive(Copy)
 priv struct NominalOwnFacts {
     priv kind_raw: u32 = 0u32
@@ -1248,7 +1247,7 @@ priv struct NominalOwnFacts {
     priv has_str_steps: u16 = 0u16
 }
 
-/// Snapshot-scoped, in-memory, single-lane cache of closed, non-generic nominal ownership
+/// Snapshot-scoped, in-memory, single-lane cache of closed, acyclic, non-generic nominal ownership
 /// facts. Inactive (zero-alloc) by default; lane owners construct via `new()` and call `clear()` on
 /// every snapshot change and facet retirement (`Lane.expire`). Never persisted.
 pub struct NominalOwnCache {
@@ -1281,8 +1280,8 @@ priv struct SharedMemoRun {
     priv insert_extra: u64 = 0u64
     /// `tick` when `m.ans` first allocated per-node slots (`frame_len > 0`) for `frame_id`.
     priv frame_born: Vec<u32> = []
-    /// `(born_tick << 32) | cost` for `fbase` (`0` unset, `SHARED_FRAME_UNPRICED`, else `steps+1`).
-    priv frame_kind: Vec<u64> = []
+    /// `fbase`-free `Kind` cost per frame (`0` unset, `SHARED_FRAME_UNPRICED`, else `steps + 1`).
+    priv frame_kind: Vec<u32> = []
 }
 
 @derive(Copy)
@@ -1302,10 +1301,10 @@ priv fn tm_shared_mark_born(mut r: SharedMemoRun, k: u64) {
 }
 
 @inline
-priv fn tm_shared_set_frame_kind(mut r: SharedMemoRun, id: u32, born: u32, cost: u64) {
+priv fn tm_shared_set_frame_kind(mut r: SharedMemoRun, id: u32, cost: u32) {
     let k = id.to_u64()
-    compiler.grow_to(mut r.frame_kind, k + 1u64, 0u64)
-    r.frame_kind[k] = (born.to_u64() << 32u64) | (cost & SHARED_FRAME_UNPRICED)
+    compiler.grow_to(mut r.frame_kind, k + 1u64, 0u32)
+    r.frame_kind[k] = cost
 }
 
 @inline
@@ -1318,13 +1317,11 @@ priv fn tm_shared_note_local(mut r: SharedMemoRun, home: u32) {
 @inline
 priv fn tm_shared_note_frame(mut r: SharedMemoRun, id: u32) {
     if r.cur_tick == 0u32 { return }
-    let entry = r.frame_kind.get_cloned(id.to_u64()) ?? 0u64
-    // Frames populated inside the innermost active nominal are also populated on its cold walk,
-    // and any earlier dependency or cycle already propagated when that frame returned.
-    if (entry >> 32u64).to_u32() >= r.cur_tick { return }
-    let cost = entry & SHARED_FRAME_UNPRICED
-    if cost == 0u64 || cost == SHARED_FRAME_UNPRICED { r.min_born = 0u32 }
-    else { r.insert_extra = std.u64.saturating_add(r.insert_extra, cost - 1u64) }
+    // Charge every `fbase` hit (even frames born inside the active nominal): only `Kind` writes
+    // `fbase`, so non-`Kind` queries reusing `kind_steps` need an `fbase`-free upper bound.
+    let cost = r.frame_kind.get_cloned(id.to_u64()) ?? 0u32
+    if cost == 0u32 || cost == SHARED_FRAME_UNPRICED { r.min_born = 0u32 }
+    else { r.insert_extra = std.u64.saturating_add(r.insert_extra, (cost - 1u32).to_u64()) }
 }
 
 @inline
@@ -1342,15 +1339,16 @@ priv fn tm_shared_enter(mut r: SharedMemoRun, steps: u64) -> SharedFrameSave {
 }
 
 @inline
-priv fn tm_shared_leave(mut r: SharedMemoRun, s: SharedFrameSave, steps: u64) -> (u64, bool, bool) {
+priv fn tm_shared_leave(mut r: SharedMemoRun, s: SharedFrameSave, steps: u64) -> (u64, bool) {
     let (my_extra, my_min, my_cycle) = (r.insert_extra, r.min_born, r.saw_cycle)
     r.cur_tick = s.prev_tick
     r.min_born = if my_min < s.prev_min_born { my_min } else { s.prev_min_born }
     r.insert_extra = std.u64.saturating_add(s.prev_extra, my_extra)
     r.saw_cycle = s.prev_cycle || my_cycle
     let total = std.u64.saturating_add(steps - s.start_steps, my_extra)
-    let ok = s.enter_tick != 0u32 && my_min >= s.enter_tick && total < MAX_KIND_WALK_STEPS
-    (total, ok, my_cycle)
+    let ok = s.enter_tick != 0u32 && !my_cycle && my_min >= s.enter_tick
+        && total < MAX_KIND_WALK_STEPS && total <= std.u16.MAX.to_u64()
+    (total, ok)
 }
 
 @inline
@@ -1358,37 +1356,28 @@ priv fn tm_shared_charge(mut r: SharedMemoRun, q: TypeQ, tracked: bool, steps: u
     let s = steps.to_u64()
     r.used = true
     if tracked {
-        // `OwnsElements` on `Buf<T>` runs `Kind` and `HasClosure` when `Kind(T) == 0` (<= 2x).
-        let w = if q is TypeQ.OwnsElements { std.u64.saturating_mul(s, 2u64) } else { s }
+        // `OwnsElements` can walk a shared `Kind == 0` subgraph under `OwnsElements`, then `Kind`
+        // and `HasClosure` on `Buf<T>` (each non-`Buf` edge <= 1+1+1, each `Buf` edge <= 0+2+1).
+        let w = if q is TypeQ.OwnsElements { std.u64.saturating_mul(s, 3u64) } else { s }
         r.walk_extra = std.u64.saturating_add(r.walk_extra, w)
     }
     if r.cur_tick != 0u32 { r.insert_extra = std.u64.saturating_add(r.insert_extra, s) }
 }
 
 @inline
-priv fn tm_shared_fits(raw: u32, depth: u32, at_root: bool) -> bool {
-    tm_raw_fits(raw, depth) && (at_root || ans_height(raw) < MAX_TYPE_DEPTH - 1u32)
-}
-
-@inline
 priv fn tm_shared_lookup(
     mut m: TypeMemo, sk: NominalOwnKey, id: u32, q: TypeQ, is_kind: bool,
-    tracked: bool, at_root: bool, depth: u32, mut open: OpenKindCache,
+    tracked: bool, depth: u32, mut open: OpenKindCache,
 ) -> Option<Walked> {
     let Option.Some(sf) = m.shared.entries.get_cloned(sk) else { return Option.None }
-    if tm_shared_fits(sf.kind_raw, depth, at_root) {
+    if tm_raw_fits(sf.kind_raw, depth) {
         let span = ans_span_id(sf.kind_raw)
-        let kh = ans_height(sf.kind_raw)
-        let high = depth + kh
+        let high = depth + ans_height(sf.kind_raw)
         if is_kind {
             let khit = Walked { value: ans_value(sf.kind_raw), low: std.u64.MAX, high }
             tm_shared_charge(mut m.shared_run, q, tracked, sf.kind_steps)
             tm_keep_frame_kind(mut m, id, depth, 0u64, khit, span)
-            let tick = m.shared_run.tick
-            let fcost = if kh == MAX_TYPE_DEPTH - 1u32 {
-                SHARED_FRAME_UNPRICED
-            } else { sf.kind_steps.to_u64() + 1u64 }
-            tm_shared_set_frame_kind(mut m.shared_run, id, tick, fcost)
+            tm_shared_set_frame_kind(mut m.shared_run, id, sf.kind_steps.to_u32() + 1u32)
             open.cur_facts = open.cur_facts | span
             return Option.Some(khit)
         }
@@ -1404,7 +1393,7 @@ priv fn tm_shared_lookup(
         TypeQ.HasStr => (sf.has_str_raw, sf.has_str_steps)
         _ => (0u32, 0u16)
     }
-    if !tm_shared_fits(qraw, depth, at_root) { return Option.None }
+    if !tm_raw_fits(qraw, depth) { return Option.None }
     tm_shared_charge(mut m.shared_run, q, tracked, qsteps)
     Option.Some(Walked { value: ans_value(qraw), low: std.u64.MAX, high: depth + ans_height(qraw) })
 }
@@ -1414,30 +1403,27 @@ priv fn tm_shared_finish(
     mut m: TypeMemo, shared_key: Option<NominalOwnKey>, id: u32, q: TypeQ,
     depth: u32, saved: u64, out: Walked, nom_facts: u32, sframe: SharedFrameSave, steps: u64,
 ) {
-    let (total, ok, saw_cyc) = tm_shared_leave(mut m.shared_run, sframe, steps)
+    let (total, ok) = tm_shared_leave(mut m.shared_run, sframe, steps)
     let is_kind = q is TypeQ.Kind
-    let closed = out.low >= saved && out.high >= depth && out.high - depth < TM_HEIGHT_MASK
-    let is_cyc = saw_cyc || out.low != std.u64.MAX
-    if is_kind && closed {
-        let cost = if ok && !is_cyc { total + 1u64 } else { SHARED_FRAME_UNPRICED }
-        tm_shared_set_frame_kind(mut m.shared_run, id, sframe.enter_tick, cost)
+    let acyclic_ok = ok && out.low == std.u64.MAX
+    if is_kind && out.low >= saved && out.high >= depth && out.high - depth < TM_HEIGHT_MASK {
+        let cost = if acyclic_ok { (total + 1u64).to_u32() } else { SHARED_FRAME_UNPRICED }
+        tm_shared_set_frame_kind(mut m.shared_run, id, cost)
     }
     let Option.Some(sk) = shared_key else { return }
-    if !closed { return }
-    let root_h = MAX_TYPE_DEPTH - 1u32
-    let h = if is_cyc { root_h } else { out.high - depth }
-    if is_kind && ok && (nom_facts & BF_HAS_PARAM) == 0u32 {
+    if out.low != std.u64.MAX || out.high < depth || out.high - depth >= TM_HEIGHT_MASK { return }
+    let h = out.high - depth
+    if is_kind && acyclic_ok && (nom_facts & BF_HAS_PARAM) == 0u32 {
         tm_shared_put(mut m.shared, sk, q, ans_pack(nom_facts, h, out.value), total.to_u16())
     } else if q is TypeQ.HasClosure {
-        if ok {
+        if acyclic_ok {
             tm_shared_put(mut m.shared, sk, q, ans_pack(0u32, h, out.value), total.to_u16())
         } else if m.shared.entries.get_cloned(sk) is Option.Some(sf) && sf.kind_raw != 0u32 {
-            // `HasClosure` visits a subset of `Kind`'s edges, so a cached `Kind` bound still holds
-            // when `Kind` already allocated `frame_born` in this `TypeMemo`.
-            let ch = if is_cyc || ans_height(sf.kind_raw) == root_h { root_h } else { h }
-            tm_shared_put(mut m.shared, sk, q, ans_pack(0u32, ch, out.value), sf.kind_steps)
+            // `HasClosure` visits the same edges as acyclic `Kind`, so its `fbase`-free
+            // `kind_steps` bound still holds when `Kind` already allocated `frame_born`.
+            tm_shared_put(mut m.shared, sk, q, ans_pack(0u32, h, out.value), sf.kind_steps)
         }
-    } else if q is TypeQ.HasStr && ok && !is_cyc {
+    } else if q is TypeQ.HasStr && acyclic_ok && out.value == 0u8 {
         tm_shared_put(mut m.shared, sk, q, ans_pack(0u32, h, out.value), total.to_u16())
     }
 }

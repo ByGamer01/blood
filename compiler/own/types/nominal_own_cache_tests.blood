@@ -23,14 +23,27 @@ priv fn struct_field_ty(env: blood.Sigs, row: u64, idx: u64) -> Option<blood.TyI
     if idx < fields.len() { Option.Some(fields[idx].ty) } else { Option.None }
 }
 
-priv fn widen_struct_field_tuple(mut env: blood.Sigs, row: u64, count: u64) {
+priv fn widen_struct_fields(mut env: blood.Sigs, row: u64, count: u64) {
     let sig = env.sigs[row].clone()
     let blood.SigNode.Struct { origin, fields, ownership, interior_mut } = sig.node else { return }
-    let tup: blood.TyId = blood.Ordinal.of(sig.types.nodes.len())
-    sig.types.nodes.push(blood.TyNode.Tuple { items: Vec.filled(count, fields[0].ty) })
-    fields[0].ty = tup
-    sig.node = blood.SigNode.Struct { origin, fields, ownership, interior_mut }
+    let wide = Vec.filled(count, fields[0].clone())
+    sig.node = blood.SigNode.Struct { origin, fields: wide, ownership, interior_mut }
     env.sigs[row] = move sig
+}
+
+priv fn tag_env(base: blood.Sigs, hi: u64) -> blood.Sigs {
+    let env = base.clone()
+    let n = env.sig_count()
+    env.lineages = [blood.DefSubject.Definition { hi, lo: r + 1u64 } for r in 0..n]
+    env
+}
+
+priv fn solve_rejected(move inp: SccMemberInput, mut cache: NominalOwnCache) -> bool {
+    try { let _ = solve_one_cached([move inp], mut cache)?; false } catch {
+        SccRejected { .. } => true
+        SccGap { .. } => false
+        blood.Unsupported { .. } => false
+    }
 }
 
 test "NominalOwnCache stays inactive by default, clears, and resets at entry limit" {
@@ -50,7 +63,7 @@ test "NominalOwnCache stays inactive by default, clears, and resets at entry lim
     let raw_short = ans_pack(0u32, 2u32, 1u8)
     tm_shared_put(mut c, k1, TypeQ.Kind, raw_short, 9u16)
     tm_shared_put(mut c, k1, TypeQ.HasClosure, ans_pack(0u32, 1u32, 0u8), 2u16)
-    tm_shared_put(mut c, k1, TypeQ.HasStr, ans_pack(0u32, 4u32, 1u8), 3u16)
+    tm_shared_put(mut c, k1, TypeQ.HasStr, ans_pack(0u32, 4u32, 0u8), 3u16)
     let f3 = c.entries.get_cloned(k1) ?? NominalOwnFacts {}
     assert f3.kind_raw == raw_short && f3.kind_steps == 9u16
     assert f3.has_closure_raw != 0u32 && f3.has_str_raw != 0u32
@@ -73,10 +86,7 @@ test "solve_one_cached matches cold solve_scc_sigs and respects shells and gener
     src = "${src}struct Wrap { n: u64, label: view str, t: Tree }\n"
     src = "${src}fn touch(w: Wrap) -> u64 { w.n }\n"
     let p = compile_probe_closed("${STRICT_STD}${P0_STD}${src}", ".touch")?
-    assert p.cfg.blocks.rows.len() > 0u64
-    let env = p.env.clone()
-    let n = env.sig_count()
-    env.lineages = [blood.DefSubject.Definition { hi: 0x100u64, lo: r + 1u64 } for r in 0..n]
+    let env = tag_env(p.env, 0x100u64)
     let inp = SccMemberInput {
         cfg: p.cfg.clone(), env: env.clone(), base_callees: p.callees.clone(),
         slot_to_member: [], self_row: Option<u32>.None,
@@ -89,21 +99,19 @@ test "solve_one_cached matches cold solve_scc_sigs and respects shells and gener
     let _ = solve_one_cached([gen_in], mut cache)?
     assert cache.entries.len() == 0u64
 
-    // Acyclic Leaf is cached; cyclic Wrap's Kind (if cached) is root-only; defs are ignored.
+    // Acyclic Leaf is cached; cyclic Wrap stays uncached; defs are ignored.
     let warm1 = solve_one_cached([inp.clone()], mut cache)?
     assert cache.entries.len() > 0u64
     let mp = type_memo_new()
     let (_, wrap_row) = open_sig_row(
         p.cfg.header.hash, p.cfg.types, env, mut mp, 0u32, p.cfg.locals.rows[0].ty,
     )?
-    let wk = NominalOwnKey { hi: 0x100u64, lo: wrap_row + 1u64 }
-    let wf = cache.entries.get_cloned(wk) ?? NominalOwnFacts {}
-    assert wf.kind_raw == 0u32 || ans_height(wf.kind_raw) == MAX_TYPE_DEPTH - 1u32
-    assert wf.has_closure_raw == 0u32 || ans_height(wf.has_closure_raw) == MAX_TYPE_DEPTH - 1u32
+    let wf = cache.entries.get_cloned(NominalOwnKey { hi: 0x100u64, lo: wrap_row + 1u64 })
+        ?? NominalOwnFacts {}
+    assert wf.kind_raw == 0u32 && wf.has_closure_raw == 0u32
     assert blood_core.packed(warm1[0].facts) == blood_core.packed(cold[0].facts)
-    let inp2 = inp.clone()
-    for r in 0..inp2.env.defs.len() { inp2.env.defs[r] = blood.zero_hash() }
-    let warm2 = solve_one_cached([inp2], mut cache)?
+    for r in 0..inp.env.defs.len() { inp.env.defs[r] = blood.zero_hash() }
+    let warm2 = solve_one_cached([inp], mut cache)?
     assert blood_core.packed(warm2[0].facts) == blood_core.packed(cold[0].facts)
 }
 
@@ -111,10 +119,8 @@ test "NominalOwnCache hits at depth 0, enforces depth headroom, and skips non-De
     let src = "struct Inner { n: u64, s: str }\nstruct Outer { inner: Inner }\n"
     src = "${src}fn use_outer(o: Outer) -> u64 { o.inner.n }\n"
     let p = compile_probe_closed("${STRICT_STD}${P0_STD}${src}", ".use_outer")?
-    assert p.cfg.blocks.rows.len() > 0u64
-    let env = p.env.clone()
+    let env = tag_env(p.env, 0x200u64)
     let n = env.sig_count()
-    env.lineages = [blood.DefSubject.Definition { hi: 0x200u64, lo: r + 1u64 } for r in 0..n]
     let grants = type_grants(p.cfg.header.hash, p.cfg.types, env, [], [])
     let outer_ty = p.cfg.locals.rows[0].ty
     let outer_key = ArgKey { home: 0u32, ty: outer_ty }
@@ -165,12 +171,8 @@ test "NominalOwnCache preserves MAX_KIND_WALK_STEPS parity and propagates prior-
     src = "${src}@derive(Copy) struct Both { a: WrapA, b: PartB, c: WrapA2 }\n"
     src = "${src}fn dup(x: Both) -> [Both; 2] { [x; 2] }\n"
     let p = compile_probe_closed("${STRICT_STD}${P0_STD}${src}", ".dup")?
-    let env = p.env.clone()
-    let n = env.sig_count()
-    env.lineages = [blood.DefSubject.Definition { hi: 0x300u64, lo: r + 1u64 } for r in 0..n]
-
-    let dh = p.cfg.header.hash
-    let both_ty = p.cfg.locals.rows[0].ty
+    let env = tag_env(p.env, 0x300u64)
+    let (dh, both_ty) = (p.cfg.header.hash, p.cfg.locals.rows[0].ty)
     let mw = type_memo_new(); mw.shared = NominalOwnCache.new()
     let (both_fid, both_row) = open_sig_row(dh, p.cfg.types, env, mut mw, 0u32, both_ty)?
     let Option.Some(wa_fty) = struct_field_ty(env, both_row, 0u64) else { assert false; return }
@@ -182,26 +184,18 @@ test "NominalOwnCache preserves MAX_KIND_WALK_STEPS parity and propagates prior-
     let Option.Some(pa_fty) = struct_field_ty(env, wa2_row, 0u64) else { assert false; return }
     let (_, pa_row) = open_sig_row(dh, p.cfg.types, env, mut mw, wa2_fid, pa_fty)?
     let half = MAX_KIND_WALK_STEPS / 2u64 + 100u64
-    widen_struct_field_tuple(mut env, pa_row, half)
-    widen_struct_field_tuple(mut env, pb_row, half)
+    widen_struct_fields(mut env, pa_row, half)
+    widen_struct_fields(mut env, pb_row, half)
 
-    // Warm PartA via WrapA2's frame: WrapA2's own pre-warmed slot must prevent caching WrapA2,
-    // while WrapA (fresh frame) hits PartA in fbase and must inherit PartA's full step bound.
+    // Warm PartA via WrapA2's frame: WrapA2 stays uncached (pre-warmed slot), while WrapA
+    // (fresh frame) hits PartA in fbase and inherits PartA's full step bound.
     let grants = type_grants(dh, p.cfg.types, env, [], [])
     let st: Vec<StackFrame> = []
-    let _ = query_basic_at(
-        grants, p.cfg.types, env, mut mw, mut st, TypeQ.Kind, ArgKey { home: wa2_fid, ty: pa_fty },
-    )?
-    let _ = query_basic_at(
-        grants, p.cfg.types, env, mut mw, mut st, TypeQ.Kind,
-        ArgKey { home: both_fid, ty: wa2_fty },
-    )?
-    let _ = query_basic_at(
-        grants, p.cfg.types, env, mut mw, mut st, TypeQ.Kind, ArgKey { home: both_fid, ty: wa_fty },
-    )?
-    let _ = query_basic_at(
-        grants, p.cfg.types, env, mut mw, mut st, TypeQ.Kind, ArgKey { home: both_fid, ty: pb_fty },
-    )?
+    let keys = [
+        ArgKey { home: wa2_fid, ty: pa_fty }, ArgKey { home: both_fid, ty: wa2_fty },
+        ArgKey { home: both_fid, ty: wa_fty }, ArgKey { home: both_fid, ty: pb_fty },
+    ]
+    for k in keys { let _ = query_basic_at(grants, p.cfg.types, env, mut mw, mut st, .Kind, k)? }
     assert !mw.shared.entries.contains(NominalOwnKey { hi: 0x300u64, lo: wa2_row + 1u64 })
     let wa_key = NominalOwnKey { hi: 0x300u64, lo: wa_row + 1u64 }
     assert (mw.shared.entries.get_cloned(wa_key) ?? NominalOwnFacts {}).kind_steps.to_u64() >= half
@@ -214,19 +208,66 @@ test "NominalOwnCache preserves MAX_KIND_WALK_STEPS parity and propagates prior-
 
     // End-to-end: solve_one_cached with warmed WrapA/PartB rejects `dup` just like cold.
     let cache = NominalOwnCache {}; std.mem.swap(mut mb.shared, mut cache)
+    let off = NominalOwnCache.inactive()
     let inp = SccMemberInput {
-        cfg: p.cfg.clone(), env: env.clone(), base_callees: p.callees.clone(),
+        cfg: p.cfg.clone(), env, base_callees: p.callees.clone(),
         slot_to_member: [], self_row: Option<u32>.None,
     }
-    let cold_rej = try { let _ = solve_scc_sigs([inp.clone()])?; false } catch {
-        SccRejected { .. } => true
-        SccGap { .. } => false
-        blood.Unsupported { .. } => false
+    assert solve_rejected(inp.clone(), mut off) && solve_rejected(inp, mut cache)
+}
+
+test "NominalOwnCache bounds shared-child diamonds and 3x OwnsElements" {
+    let src = "@derive(Copy) struct S { x: u8 }\n@derive(Copy) struct W { s: S }\n"
+    src = "${src}@derive(Copy) struct Top { r: view str, w: W, s: S }\n"
+    src = "${src}@derive(Copy) struct Plain { w: W, s: S }\n"
+    src = "${src}struct Holder { v: view Plain }\nstruct BufTop { x: S, v: buf<S> }\n"
+    src = "${src}fn probe(t: Top, h: Holder, b: BufTop, pl: Plain) { let _ = [t; 2] }\n"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${src}", ".probe")?
+    let env = tag_env(p.env, 0x400u64)
+    let dh = p.cfg.header.hash
+    let (top_ty, hold_ty) = (p.cfg.locals.rows[0].ty, p.cfg.locals.rows[1].ty)
+    let (buf_ty, pl_ty) = (p.cfg.locals.rows[2].ty, p.cfg.locals.rows[3].ty)
+    let m0 = type_memo_new()
+    let (top_fid, top_row) = open_sig_row(dh, p.cfg.types, env, mut m0, 0u32, top_ty)?
+    let Option.Some(s_fty) = struct_field_ty(env, top_row, 2u64) else { assert false; return }
+    let (_, s_row) = open_sig_row(dh, p.cfg.types, env, mut m0, top_fid, s_fty)?
+    let (_, pl_row) = open_sig_row(dh, p.cfg.types, env, mut m0, 0u32, pl_ty)?
+    let g = type_grants(dh, p.cfg.types, env, [], [])
+    let top_key = NominalOwnKey { hi: 0x400u64, lo: top_row + 1u64 }
+
+    // Under-cap diamond: Top.kind_steps charges both W.s and Top.s (fbase-free).
+    let env_sm = env.clone(); widen_struct_fields(mut env_sm, s_row, 1_000u64)
+    let ms = type_memo_new(); ms.shared = NominalOwnCache.new()
+    let _ = walk_root(g, p.cfg.types, env_sm, .Kind, mut ms, top_ty, 0u32)?
+    assert (ms.shared.entries.get_cloned(top_key) ?? NominalOwnFacts {}).kind_steps >= 2_000u16
+
+    // Over-cap diamond: two warm solves both reject `probe`, and fused HasStr(Holder) matches cold.
+    let env_big = env.clone()
+    widen_struct_fields(mut env_big, s_row, MAX_KIND_WALK_STEPS / 2u64 + 100u64)
+    let cache = NominalOwnCache.new()
+    let inp = SccMemberInput {
+        cfg: p.cfg.clone(), env: env_big.clone(), base_callees: p.callees.clone(),
+        slot_to_member: [], self_row: Option<u32>.None,
     }
-    let warm_rej = try { let _ = solve_one_cached([inp], mut cache)?; false } catch {
-        SccRejected { .. } => true
-        SccGap { .. } => false
-        blood.Unsupported { .. } => false
-    }
-    assert cold_rej && warm_rej
+    assert solve_rejected(inp.clone(), mut cache) && solve_rejected(inp, mut cache)
+    assert !cache.entries.contains(top_key)
+    let mp = type_memo_new(); mp.shared = NominalOwnCache.new()
+    let _ = walk_root(g, p.cfg.types, env_big, .Kind, mut mp, pl_ty, 0u32)?
+    assert !mp.shared.entries.contains(NominalOwnKey { hi: 0x400u64, lo: pl_row + 1u64 })
+    let mc = type_memo_new()
+    assert (try walk_root(g, p.cfg.types, env_big, .HasStr, mut mc, hold_ty, 0u32)) is .Err(_)
+    let mh = type_memo_new(); std.mem.swap(mut mp.shared, mut mh.shared)
+    let hr = try walk_root(g, p.cfg.types, env_big, .HasStr, mut mh, hold_ty, 0u32)
+    assert hr is .Err(_) || mh.shared_run.replay
+
+    // OwnsElements on BufTop { x: S, v: buf<S> } walks S under OwnsElements, Kind, and HasClosure.
+    let env_oe = env.clone(); widen_struct_fields(mut env_oe, s_row, 25_000u64)
+    let m_oec = type_memo_new()
+    let oe_cold = try walk_root(g, p.cfg.types, env_oe, .OwnsElements, mut m_oec, buf_ty, 0u32)
+    assert oe_cold is .Err(_)
+    let m_oew = type_memo_new(); m_oew.shared = NominalOwnCache.new()
+    let _ = walk_root(g, p.cfg.types, env_oe, .Kind, mut m_oew, buf_ty, 0u32)?
+    let m_oeh = type_memo_new(); std.mem.swap(mut m_oew.shared, mut m_oeh.shared)
+    let _ = walk_root(g, p.cfg.types, env_oe, .OwnsElements, mut m_oeh, buf_ty, 0u32)?
+    assert m_oeh.shared_run.replay && m_oeh.shared_run.walk_extra >= 75_000u64
 }

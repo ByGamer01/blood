@@ -179,7 +179,7 @@ pub fn body_solve_one(one: Vec<blood.own.SccMemberInput>) -> std.Result<blood.ow
 }
 
 /// `body_solve_one` reusing a lane's snapshot-scoped `NominalOwnCache` when active.
-pub fn body_solve_one_cached(
+priv fn body_solve_one_cached(
     one: Vec<blood.own.SccMemberInput>, mut cache: blood.own.NominalOwnCache,
 ) -> std.Result<blood.own.CheckedBody, ConductFault> {
     let solved = try { blood.own.solve_one_cached(one, mut cache)? } catch {

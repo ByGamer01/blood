@@ -1009,9 +1009,8 @@ pub fn solve_scc_sigs(members: Vec<SccMemberInput>) -> Vec<CheckedBody> fails { 
 pub fn solve_one_cached(
     members: Vec<SccMemberInput>, mut cache: NominalOwnCache,
 ) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
-    if !cache.active { return solve_scc_sigs(members)? }
-    let keep_held = members.len() < SCC_BLOCK_SIZE
-    solve_scc_sigs_in(members, 1, SCC_GS_FALLBACK_ROUND, keep_held, mut cache)?
+    if !cache.active || members.len() != 1u64 { return solve_scc_sigs(members)? }
+    solve_scc_sigs_in(members, 1, SCC_GS_FALLBACK_ROUND, true, mut cache)?
 }
 
 pub fn solve_scc_sigs_with(members: Vec<SccMemberInput>, width: u64) -> Vec<CheckedBody> fails { SccRejected, SccGap, blood.Unsupported } {
