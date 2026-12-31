@@ -424,7 +424,6 @@ test "BCJ wrap transforms match XZ Utils 5.8.4 at the 2^32 boundary" {
     check_bcj_wrap(Filter.bcj(Bcj.Arm64, start)?, ARM64_WRAP_IN, ARM64_WRAP_OUT)?
     check_bcj_wrap(Filter.bcj(Bcj.RiscV, start)?, RISCV_WRAP_IN, RISCV_WRAP_OUT)?
 }
-
 priv const X86_CHAIN_XZ: [u8; 128] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x05\xc1\x3d\x39\x04\x04\x01\x00\x00\x00\x21\x01\x00\x00\x00\x00\x00\x00\x00\x00\x14\x4f\x08\x88\x01\x00\x38\xe8\xf7\x0e\x91\x00\xe8\xd2\x43\xb4\xff\x90\xe8\x05\xfc\x52\x00\x90\x90\xe8\xd6\xd7\xa4\x00\x90\x90\x90\x90\xe8\xe1\xcb\xd3\x00\x90\x90\x90\x90\x90\x90\x68\x65\x6c\x6c\x6f\xe8\x32\x02\x03\xff\xe9\x35\x00\x00\xff\x74\x61\x69\x6c\x00\x00\x00\x00\x25\x12\xc1\xd5\x90\x6e\xc5\xff\x00\x01\x5d\x39\x3a\x1e\x96\x70\x1f\xb6\xf3\x7d\x01\x00\x00\x00\x00\x04\x59\x5a"
 priv const DELTA_CHAIN_XZ: [u8; 92] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x01\x69\x22\xde\x36\x04\xc1\x1e\xbe\x01\x03\x01\x02\x21\x01\x00\x00\x00\x00\x00\x00\x32\xfa\x09\xa5\xe0\x00\xbd\x00\x16\x5d\x00\x00\x02\x0f\x58\x2c\x53\xae\x81\x48\x65\x93\xe7\xe2\xf2\x97\x1c\x2e\x2d\xd7\x4d\x00\x00\x00\x00\x00\xba\xe2\xbc\xcb\x00\x01\x36\xbe\x01\x00\x00\x00\x7d\xe1\x3d\x06\x3e\x30\x0d\x8b\x02\x00\x00\x00\x00\x01\x59\x5a"
 priv const ARM_CHAIN_XZ: [u8; 104] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x01\x69\x22\xde\x36\x05\xc1\x2b\x27\x07\x04\x08\x00\x00\x00\x21\x01\x00\x00\x00\x00\x00\x00\x00\x00\xd0\x85\x3c\x79\x01\x00\x26\x5a\x7e\xa3\xeb\xbd\x13\xcd\xeb\xf9\xc9\xda\xeb\x3a\x79\x61\xeb\x72\x98\x0c\xeb\x13\xb4\xb6\xeb\x89\x54\xd1\xeb\x95\xbd\x48\xeb\x57\x71\xa6\xeb\x01\x02\x03\x00\x00\xe3\x11\x47\x78\x00\x01\x47\x27\x82\xd9\xb4\x3a\x90\x42\x99\x0d\x01\x00\x00\x00\x00\x01\x59\x5a"
@@ -436,11 +435,9 @@ priv const SPARC_CHAIN_XZ: [u8; 104] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd
 priv const RISCV_CHAIN_XZ: [u8; 120] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x0a\xe1\xfb\x0c\xa1\x05\xc1\x20\x1c\x0b\x04\x02\x00\x00\x00\x21\x01\x00\x00\x00\x00\x00\x00\x00\x00\x70\x40\x86\x7d\x01\x00\x1b\xef\x10\x05\xa1\xef\x30\x0f\xc5\x17\x31\x00\x28\x12\x34\x54\x60\x97\x30\x22\x11\x03\x80\x40\x34\x13\x00\x00\x00\x00\xaa\xa2\x6c\x71\xc8\x32\x1a\xe3\xa0\x4c\xab\x37\xe8\x3c\x19\x9d\x65\x1d\x1e\xc2\x0a\x67\xec\xe5\x62\x15\x33\xd5\x6c\x14\x13\xc8\x00\x01\x58\x1c\x38\x3e\xe5\x46\x18\x9b\x4b\x9a\x01\x00\x00\x00\x00\x0a\x59\x5a"
 priv const CHAIN4_XZ: [u8; 132] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x06\xc3\x3d\x39\x03\x01\x01\x04\x04\x01\x00\x00\x00\x03\x01\x04\x21\x01\x00\x00\x00\x00\x00\x00\x1f\xc0\x5d\xef\x01\x00\x38\xe8\xf1\x26\xa0\xf2\x6f\xd6\x35\x4d\xca\x85\x22\x09\x26\xa2\x29\x55\x2c\x45\xd0\xea\xa8\x99\x94\x62\x11\x1a\x2f\x44\x53\x13\x35\x65\x60\x1d\xed\xcb\x43\x48\xd5\x04\x07\x03\xa4\xbd\x16\xfb\xfa\x6a\x6e\xfc\xfe\x04\x8f\x61\xdf\x0b\x00\x00\x00\x00\x25\x12\xc1\xd5\x90\x6e\xc5\xff\x00\x01\x61\x39\xc5\x67\x65\x03\x1f\xb6\xf3\x7d\x01\x00\x00\x00\x00\x04\x59\x5a"
 priv const MULTIBLOCK_CHAIN_XZ: [u8; 644] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x04\xc2\x60\x80\x01\x03\x01\x02\x04\x00\x21\x01\x00\x00\x00\x00\xb4\x0f\x6e\x8e\xe0\x00\x7f\x00\x58\x5d\x00\x30\x9b\x0a\x60\x87\x06\x70\x92\x46\xee\x30\x6e\xd2\xcb\x58\xd1\xaf\x3a\x6c\x5a\x25\x36\x9b\xf3\xbc\x8f\x56\x6e\x29\xf4\xea\xff\x65\x66\x96\xfe\x2b\xf9\x3c\xa3\xd1\x02\x85\x52\xbb\x7f\x79\x13\x42\x86\x22\x4c\x01\x6d\x06\xd7\xe7\x14\x12\xd6\xf8\x5f\xa0\x65\x9a\x72\xe1\x1b\x40\xb5\x4c\xc8\x42\x38\xe1\x9b\x4b\xd2\xb2\xf0\x44\x34\x1c\xf0\xaf\xd6\x00\x00\x00\x73\x09\xa7\x64\xfa\xcc\xcf\x00\x04\xc2\x60\x80\x01\x03\x01\x02\x04\x00\x21\x01\x00\x00\x00\x00\xb4\x0f\x6e\x8e\xe0\x00\x7f\x00\x58\x5d\x00\x10\x1a\x8a\xa4\xcd\x47\x8b\xf2\x54\xa9\x03\x17\x2d\xf0\x56\xf2\x34\xd5\xe3\x58\x69\xf5\xdb\x5c\x9e\x04\x86\x40\xff\x6c\x27\xb1\x81\x7a\x00\xb5\xd0\xae\x60\x4d\xd8\x65\x41\x82\x91\x54\xd6\xc4\xf6\x76\x60\x5a\x71\xc5\xfb\xa8\x76\x22\x57\x90\xa7\x66\xf9\x49\xa3\x9e\x62\x0a\xf7\x18\x2c\x3c\x0c\xdf\xa1\xaa\x23\xe8\x25\x0c\x4b\x1f\x83\xa2\xab\xfa\x00\x00\x00\x65\x5e\x7a\x0a\xbd\xef\x06\x3e\x04\xc2\x60\x80\x01\x03\x01\x02\x04\x00\x21\x01\x00\x00\x00\x00\xb4\x0f\x6e\x8e\xe0\x00\x7f\x00\x58\x5d\x00\x3a\x08\x08\xef\xb4\xe3\x84\x57\x66\x62\x00\xeb\xd8\x2e\x62\xbe\x57\x6d\xf8\x4b\x56\x33\x90\xc1\x21\xa2\xc7\xaf\x39\x91\xf0\x02\x52\x25\xd4\xcf\x10\x04\x33\x53\x0f\x23\x8c\xcf\xba\xe1\xf4\xe9\x86\xe4\x78\x13\x97\x7f\x72\xe6\xfd\x49\x5e\xb0\x02\x76\x3a\x02\x49\x8d\x76\xd7\x9b\xa8\x0d\x7a\x7a\x97\x97\x37\x47\x4f\x30\xc8\xc5\xc6\x70\x6e\x40\x1c\x00\x00\x00\xbd\xb9\x43\xa5\xc5\x6e\x55\x7a\x04\xc2\x60\x80\x01\x03\x01\x02\x04\x00\x21\x01\x00\x00\x00\x00\xb4\x0f\x6e\x8e\xe0\x00\x7f\x00\x58\x5d\x00\x10\x19\x08\xa4\xc5\x58\x4e\x8f\x26\x14\x03\xe4\x90\x31\x1b\x08\xd0\x1f\x95\x4f\xe9\xb1\x1c\x81\x18\xdf\xdc\xf8\x8f\xa2\xa5\xdb\x56\x6b\xc2\xee\x5e\xc9\x83\xfe\xe9\x35\xa1\x04\x1f\x6c\xa1\xa2\x6c\xa4\x05\xb9\xd9\x4b\x75\x5f\x94\x58\x8b\x96\xf6\xe5\x03\x83\xb8\x1b\x57\xa0\xfd\x6b\x41\xf0\xb2\x21\x5b\xe6\x13\x4d\xef\x20\x06\x4f\x13\xb5\x8d\xf8\x00\x00\x00\xc9\x83\xc2\xf4\x44\x08\xa7\x4a\x04\xc2\x4c\x48\x03\x01\x02\x04\x00\x21\x01\x00\x00\x00\x00\x00\x13\x74\x2d\xd5\x01\x00\x47\x6c\x70\x68\xf5\xb0\xfa\x11\x41\x14\xfd\xbf\xed\xf9\x41\x0f\x04\x08\xf3\xb4\xfb\x00\x4c\x10\xfc\xb4\xf1\x02\x48\x0a\xbd\xfe\x00\x58\x0e\x03\xf7\x00\xae\xf8\xfb\x4c\xff\xb1\xfc\x09\x54\xfd\xfd\xac\x04\x02\x44\x00\xf3\xbc\x01\x14\x4c\xff\xf0\x08\xb7\x06\xf5\x4c\x04\xb7\x00\xfa\x4d\xf5\xa1\x00\xfe\xc8\x14\x60\x68\x37\x68\xaf\x00\x05\x7c\x80\x01\x7c\x80\x01\x7c\x80\x01\x7c\x80\x01\x68\x48\xff\x27\x00\x9c\xac\x27\x3e\x2d\x04\x00\x00\x00\x00\x04\x59\x5a"
-priv const EMPTY_CHAIN_XZ: [u8; 32] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x00\x00\x00\x00\x1c\xdf\x44\x21\x1f\xb6\xf3\x7d\x01\x00\x00\x00\x00\x04\x59\x5a"
 
 priv fn chain_reverse_bytes(chain: Chain, input: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new<u8>()
-    out.push_bytes(input)
+    let out: Vec<u8> = vec_of(input)
     let n: u64 = out.len()
     {
         let data: [u8] = out.items.slice_u8_mut(0u64, n)
@@ -461,19 +458,17 @@ test "filter chain validation, property parsing, and reverse composition match X
     for i: u64 in 0u64..8u64 {
         let k: Bcj = kinds[i]
         assert bcj_from_id(ids[i]) == .Some(k)
-        let f: Filter = filter_from_props(ids[i], b"")?
-        assert f == Filter.Bcj { kind: k, start_offset: 0u32 }
+        assert filter_from_props(ids[i], b"")? == Filter.Bcj { kind: k, start_offset: 0u32 }
         let start: u32 = aligns[i] * 8u32
         let props: Vec<u8> = Vec.new<u8>()
         props.push_u32_le(start)
-        let g: Filter = filter_from_props(ids[i], props.view_of())?
-        assert g == Filter.Bcj { kind: k, start_offset: start }
+        assert filter_from_props(ids[i], props.view_of())? == Filter.Bcj { kind: k, start_offset: start }
         if aligns[i] > 1u32 {
             let bad: Vec<u8> = Vec.new<u8>()
             bad.push_u32_le(aligns[i] + 1u32)
-            assert filter_failure(try { .Ok(filter_from_props(ids[i], bad.view_of())?) } catch { e => .Err(e) }) == .Some(Filter.Error.MisalignedStart)
+            assert filter_failure(try filter_from_props(ids[i], bad.view_of())) == .Some(Filter.Error.MisalignedStart)
         }
-        assert filter_failure(try { .Ok(filter_from_props(ids[i], b"\x00\x00\x00")?) } catch { e => .Err(e) }) == .Some(Filter.Error.InvalidProps)
+        assert filter_failure(try filter_from_props(ids[i], b"\x00\x00\x00")) == .Some(Filter.Error.InvalidProps)
     }
     assert bcj_from_id(FILTER_DELTA) is .None && bcj_from_id(FILTER_LZMA2) is .None
     assert bcj_from_id(0x99u64) is .None
@@ -482,19 +477,19 @@ test "filter chain validation, property parsing, and reverse composition match X
     assert filter_from_props(FILTER_LZMA2, b"\x0c")? == Filter.Lzma2 { prop: 0x0cu8 }
     let zero_props: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     assert filter_from_props(FILTER_ARM64, zero_props)? == Filter.bcj(Bcj.Arm64, 0u32)?
-    assert filter_failure(try { .Ok(filter_from_props(FILTER_DELTA, b"")?) } catch { e => .Err(e) }) == .Some(Filter.Error.InvalidProps)
-    assert filter_failure(try { .Ok(filter_from_props(FILTER_DELTA, b"\x00\x01")?) } catch { e => .Err(e) }) == .Some(Filter.Error.InvalidProps)
-    assert filter_failure(try { .Ok(filter_from_props(FILTER_LZMA2, b"")?) } catch { e => .Err(e) }) == .Some(Filter.Error.InvalidProps)
-    assert filter_failure(try { .Ok(filter_from_props(FILTER_LZMA2, b"\x29")?) } catch { e => .Err(e) }) == .Some(Filter.Error.InvalidProps)
-    assert filter_failure(try { .Ok(filter_from_props(0x42u64, b"")?) } catch { e => .Err(e) }) == .Some(Filter.Error.UnknownFilter)
+    assert filter_failure(try filter_from_props(FILTER_DELTA, b"")) == .Some(Filter.Error.InvalidProps)
+    assert filter_failure(try filter_from_props(FILTER_DELTA, b"\x00\x01")) == .Some(Filter.Error.InvalidProps)
+    assert filter_failure(try filter_from_props(FILTER_LZMA2, b"")) == .Some(Filter.Error.InvalidProps)
+    assert filter_failure(try filter_from_props(FILTER_LZMA2, b"\x29")) == .Some(Filter.Error.InvalidProps)
+    assert filter_failure(try filter_from_props(0x42u64, b"")) == .Some(Filter.Error.UnknownFilter)
 
     let lz: Filter = Filter.lzma2(0u8)?
     let d3: Filter = Filter.delta(3u32)?
     let x86: Filter = Filter.bcj(Bcj.X86, 1u32)?
     let one: [Filter; 1] = [lz]
     let c1: Chain = chain_new(one)?
-    assert chain_len(c1) == 1u64
-    assert chain_filters(c1).len() == 1u64 && Filter.id(chain_filters(c1)[0u64]) == FILTER_LZMA2
+    assert chain_len(c1) == 1u64 && chain_filters(c1).len() == 1u64
+    assert Filter.id(chain_filters(c1)[0u64]) == FILTER_LZMA2
 
     let three: [Filter; 3] = [d3, x86, lz]
     let c3: Chain = chain_new(three)?
@@ -517,278 +512,221 @@ test "filter chain validation, property parsing, and reverse composition match X
     assert std.bytes.eq(only_lz.view_of(), data)
 
     let empty: [Filter; 0] = []
-    assert chain_failure(try { .Ok(chain_new(empty)?) } catch { e => .Err(e) }) == .Some(Filter.Error.EmptyChain)
-    assert validate_failure(try { .Ok(validate_chain(empty)?) } catch { e => .Err(e) }) == .Some(Filter.Error.EmptyChain)
+    assert chain_failure(try chain_new(empty)) == .Some(Filter.Error.EmptyChain)
+    assert validate_failure(try validate_chain(empty)) == .Some(Filter.Error.EmptyChain)
     let five: [Filter; 5] = [d3, d3, d3, d3, lz]
-    assert chain_failure(try { .Ok(chain_new(five)?) } catch { e => .Err(e) }) == .Some(Filter.Error.TooManyFilters)
-    let d_only: [Filter; 1] = [d3]
-    assert chain_failure(try { .Ok(chain_new(d_only)?) } catch { e => .Err(e) }) == .Some(Filter.Error.FilterCannotBeLast)
-    let b_only: [Filter; 1] = [x86]
-    assert chain_failure(try { .Ok(chain_new(b_only)?) } catch { e => .Err(e) }) == .Some(Filter.Error.FilterCannotBeLast)
-    let two_lz: [Filter; 2] = [lz, lz]
-    assert chain_failure(try { .Ok(chain_new(two_lz)?) } catch { e => .Err(e) }) == .Some(Filter.Error.FilterCannotBeNonLast)
-    let lz_mid: [Filter; 3] = [d3, lz, d3]
-    assert chain_failure(try { .Ok(chain_new(lz_mid)?) } catch { e => .Err(e) }) == .Some(Filter.Error.FilterCannotBeNonLast)
+    assert chain_failure(try chain_new(five)) == .Some(Filter.Error.TooManyFilters)
+    assert chain_failure(try chain_new([d3])) == .Some(Filter.Error.FilterCannotBeLast)
+    assert chain_failure(try chain_new([x86])) == .Some(Filter.Error.FilterCannotBeLast)
+    assert chain_failure(try chain_new([lz, lz])) == .Some(Filter.Error.FilterCannotBeNonLast)
+    assert chain_failure(try chain_new([d3, lz, d3])) == .Some(Filter.Error.FilterCannotBeNonLast)
     let bad_dist: Filter = Filter.Delta { distance: 0u32 }
-    let bad_chain: [Filter; 2] = [bad_dist, lz]
-    assert chain_failure(try { .Ok(chain_new(bad_chain)?) } catch { e => .Err(e) }) == .Some(Filter.Error.InvalidDistance)
+    assert chain_failure(try chain_new([bad_dist, lz])) == .Some(Filter.Error.InvalidDistance)
     let bad_start: Filter = Filter.Bcj { kind: Bcj.Arm64, start_offset: 2u32 }
-    let bad_chain2: [Filter; 2] = [bad_start, lz]
-    assert chain_failure(try { .Ok(chain_new(bad_chain2)?) } catch { e => .Err(e) }) == .Some(Filter.Error.MisalignedStart)
-    let bad_lz: Filter = Filter.Lzma2 { prop: 41u8 }
-    let bad_chain3: [Filter; 1] = [bad_lz]
-    assert chain_failure(try { .Ok(chain_new(bad_chain3)?) } catch { e => .Err(e) }) == .Some(Filter.Error.InvalidProps)
-}
-
-priv fn chain_vli(src: [u8], mut at: u64) -> u64 {
-    let value: u64 = 0u64
-    let shift: u64 = 0u64
-    while true {
-        let b: u8 = src[at]
-        at += 1u64
-        value |= (b & 0x7fu8).to_u64() << shift
-        if (b & 0x80u8) == 0u8 { return value }
-        shift += 7u64
-    }
-    0u64
+    assert chain_failure(try chain_new([bad_start, lz])) == .Some(Filter.Error.MisalignedStart)
+    assert chain_failure(try chain_new([Filter.Lzma2 { prop: 41u8 }])) == .Some(Filter.Error.InvalidProps)
 }
 
 priv fn chain_check_offset(archive: [u8]) -> u64 {
-    let header_start: u64 = 12u64
-    let header_size: u64 = (archive[header_start].to_u64() + 1u64) * 4u64
-    let header_end: u64 = header_start + header_size
-    let flags: u8 = archive[header_start + 1u64]
+    let header_size: u64 = (archive[12u64].to_u64() + 1u64) * 4u64
+    let flags: u8 = archive[13u64]
     if (flags & 0x40u8) == 0u8 { return 0u64 }
-    let at: u64 = header_start + 2u64
-    let csz: u64 = chain_vli(archive, mut at)
-    let pad: u64 = (4u64 - (csz % 4u64)) % 4u64
-    header_end + csz + pad
+    let at: u64 = 14u64
+    let csz: u64 = read_vli(archive, mut at, archive.len) ?? 0u64
+    12u64 + header_size + csz + ((4u64 - (csz % 4u64)) % 4u64)
 }
 
 priv fn chain_flip(archive: [u8], at: u64) -> Vec<u8> {
-    let s: Vec<u8> = Vec.new<u8>()
-    s.push_bytes(archive)
+    let s: Vec<u8> = vec_of(archive)
     s[at] = s[at] ^ 1u8
     s
 }
 
-priv fn chain_fix_stream_header_crc(mut s: Vec<u8>) {
-    let c: u32 = crc32(s.view_of()[6u64..8u64])
-    std.bytes.store_u32_le(mut s.items, 8u64, c)
-}
-
 priv fn chain_fix_footer_crc(mut s: Vec<u8>) {
     let n: u64 = s.len()
-    let c: u32 = crc32(s.view_of()[n - 8u64..n - 2u64])
-    std.bytes.store_u32_le(mut s.items, n - 12u64, c)
-}
-
-priv fn chain_fix_block_header_crc(mut s: Vec<u8>, block_start: u64) {
-    let hs: u64 = (s[block_start].to_u64() + 1u64) * 4u64
-    let crc_at: u64 = block_start + hs - 4u64
-    let c: u32 = crc32(s.view_of()[block_start..crc_at])
-    std.bytes.store_u32_le(mut s.items, crc_at, c)
+    std.bytes.store_u32_le(mut s.items, n - 12u64, crc32(s.view_of()[n - 8u64..n - 2u64]))
 }
 
 priv fn chain_set_check_id(archive: [u8], id: u8) -> Vec<u8> {
-    let s: Vec<u8> = Vec.new<u8>()
-    s.push_bytes(archive)
+    let s: Vec<u8> = vec_of(archive)
     s[7] = (s[7] & 0xf0u8) | id
-    chain_fix_stream_header_crc(mut s)
+    std.bytes.store_u32_le(mut s.items, 8u64, crc32(s.view_of()[6u64..8u64]))
     let n: u64 = s.len()
     s[n - 3u64] = (s[n - 3u64] & 0xf0u8) | id
     chain_fix_footer_crc(mut s)
     s
 }
 
-priv fn check_chain_archive(archive: [u8], expected: [u8]) fails { Error } {
-    let opts: Options = Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64 }
-    let got: Vec<u8> = decompress_with(archive, opts)?
-    assert std.bytes.eq(got.view_of(), expected)
-    let decoded: Decoded = decompress_consumed(archive, opts)?
-    assert std.bytes.eq(decoded.bytes.view_of(), expected)
-    assert decoded.consumed == archive.len
-    assert decoded.unsupported_check is .None
+priv fn chain_options(policy: CheckPolicy) -> Options {
+    Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64, check_policy: policy }
+}
+
+priv fn chain_accept_all(archive: [u8], opts: Options, expected: [u8]) fails { Error } {
+    assert std.bytes.eq(decompress_with(archive, opts)?.view_of(), expected)
+    let dec: Decoded = decompress_consumed(archive, opts)?
+    assert std.bytes.eq(dec.bytes.view_of(), expected)
+    assert dec.consumed == archive.len && dec.unsupported_check is .None
     let out: Vec<u8> = [1u8, 2u8]
-    let info: DecodedInto = decompress_consumed_into(archive, mut out, opts)?
-    assert info.written == expected.len
-    assert info.consumed == archive.len
-    assert info.unsupported_check is .None
-    assert out.len() == expected.len + 2u64
-    assert std.bytes.eq(out.view_of()[2u64..out.len()], expected)
+    assert decompress_into(archive, opts, mut out)? == expected.len
+    assert out.len() == expected.len + 2u64 && std.bytes.eq(out.view_of()[2u64..out.len()], expected)
+    let out2: Vec<u8> = [7u8]
+    let info: DecodedInto = decompress_consumed_into(archive, mut out2, opts)?
+    assert info.written == expected.len && info.consumed == archive.len && info.unsupported_check is .None
+    assert out2.len() == expected.len + 1u64 && out2[0] == 7u8
+    assert std.bytes.eq(out2.view_of()[1u64..out2.len()], expected)
+}
+
+priv fn chain_reject_all(archive: [u8], opts: Options, want: Error) {
+    expect_result_err(try decompress_with(archive, opts), want)
+    expect_result_err(try decompress_consumed(archive, opts), want)
+    let out: Vec<u8> = [9u8, 8u8]
+    expect_result_err(try decompress_into(archive, opts, mut out), want)
+    assert out.len() == 2u64 && out[0] == 9u8 && out[1] == 8u8
+    let out2: Vec<u8> = [3u8, 4u8, 5u8]
+    expect_result_err(try decompress_consumed_into(archive, mut out2, opts), want)
+    assert out2.len() == 3u64 && out2[0] == 3u8 && out2[1] == 4u8 && out2[2] == 5u8
 }
 
 test "XZ block filter chains decode native xz 5.8.4 archives" {
-    check_chain_archive(X86_CHAIN_XZ, X86_FIXTURE_IN)?
-    check_chain_archive(DELTA_CHAIN_XZ, DELTA_FIXTURE_IN)?
-    check_chain_archive(ARM_CHAIN_XZ, ARM_FIXTURE_IN)?
-    check_chain_archive(ARMTHUMB_CHAIN_XZ, ARMTHUMB_FIXTURE_IN)?
-    check_chain_archive(ARM64_CHAIN_XZ, ARM64_FIXTURE_IN)?
-    check_chain_archive(POWERPC_CHAIN_XZ, POWERPC_FIXTURE_IN)?
-    check_chain_archive(IA64_CHAIN_XZ, IA64_FIXTURE_IN)?
-    check_chain_archive(SPARC_CHAIN_XZ, SPARC_FIXTURE_IN)?
-    check_chain_archive(RISCV_CHAIN_XZ, RISCV_FIXTURE_IN)?
-    check_chain_archive(CHAIN4_XZ, X86_FIXTURE_IN)?
-    check_chain_archive(EMPTY_CHAIN_XZ, b"")?
-
+    let opts: Options = chain_options(.Verify)
+    chain_accept_all(X86_CHAIN_XZ, opts, X86_FIXTURE_IN)?
+    chain_accept_all(DELTA_CHAIN_XZ, opts, DELTA_FIXTURE_IN)?
+    chain_accept_all(ARM_CHAIN_XZ, opts, ARM_FIXTURE_IN)?
+    chain_accept_all(ARMTHUMB_CHAIN_XZ, opts, ARMTHUMB_FIXTURE_IN)?
+    chain_accept_all(ARM64_CHAIN_XZ, opts, ARM64_FIXTURE_IN)?
+    chain_accept_all(POWERPC_CHAIN_XZ, opts, POWERPC_FIXTURE_IN)?
+    chain_accept_all(IA64_CHAIN_XZ, opts, IA64_FIXTURE_IN)?
+    chain_accept_all(SPARC_CHAIN_XZ, opts, SPARC_FIXTURE_IN)?
+    chain_accept_all(RISCV_CHAIN_XZ, opts, RISCV_FIXTURE_IN)?
+    chain_accept_all(CHAIN4_XZ, opts, X86_FIXTURE_IN)?
+    chain_accept_all(EMPTY_XZ, opts, b"")?
     let unit: [u8] = b"alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima\n"
     let multi_expected: Vec<u8> = Vec.new<u8>()
     for _: u64 in 0u64..8u64 { multi_expected.push_bytes(unit) }
     assert multi_expected.len() == 584u64
-    check_chain_archive(MULTIBLOCK_CHAIN_XZ, multi_expected.view_of())?
+    chain_accept_all(MULTIBLOCK_CHAIN_XZ, opts, multi_expected.view_of())?
+}
+
+priv fn chain_check_failure(archive: [u8], opts: Options, opts_ignore: Options, expected: [u8]) fails { Error } {
+    let at: u64 = chain_check_offset(archive)
+    assert at > 0u64 && at < archive.len
+    let bad: Vec<u8> = chain_flip(archive, at)
+    expect_result_err(try decompress_consumed(bad.view_of(), opts), Error.ChecksumMismatch)
+    expect_result_err(try decompress_consumed(bad.view_of(), chain_options(.AllowUnsupported)), Error.ChecksumMismatch)
+    let good: Decoded = decompress_consumed(bad.view_of(), opts_ignore)?
+    assert std.bytes.eq(good.bytes.view_of(), expected) && good.unsupported_check is .None
+}
+
+priv fn expect_flip_err(archive: [u8], at: u64, opts: Options, want: Error) {
+    let bad: Vec<u8> = chain_flip(archive, at)
+    expect_result_err(try decompress_consumed(bad.view_of(), opts), want)
 }
 
 test "chain checksum verification runs over reversed bytes and CheckPolicy.Ignore skips only payload checks" {
-    let opts_ignore: Options = Options {
-        max_out: 100_000u64,
-        max_dict: DEFAULT_MAX_DICT,
-        max_blocks: 64u64,
-        single_stream: false,
-        check_policy: .Ignore,
-    }
-    let opts: Options = Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64 }
-
-    // Corrupt each supported payload check: default fails; CheckPolicy.Ignore returns the reversed data.
-    let x86_check_at: u64 = chain_check_offset(X86_CHAIN_XZ)
-    assert x86_check_at > 0u64 && x86_check_at < X86_CHAIN_XZ.len
-    let bad_x86: Vec<u8> = chain_flip(X86_CHAIN_XZ, x86_check_at)
-    let r: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_x86.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r is .Err(.ChecksumMismatch)
-    let r2: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_x86.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r2 is .Ok
-    let good: Decoded = decompress_consumed(bad_x86.view_of(), opts_ignore)?
-    assert std.bytes.eq(good.bytes.view_of(), X86_FIXTURE_IN)
-    assert good.unsupported_check is .None
-
-    let arm64_check_at: u64 = chain_check_offset(ARM64_CHAIN_XZ)
-    let bad_arm64: Vec<u8> = chain_flip(ARM64_CHAIN_XZ, arm64_check_at)
-    let r3: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_arm64.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r3 is .Ok
-    let arm64_good: Decoded = decompress_consumed(bad_arm64.view_of(), opts_ignore)?
-    assert std.bytes.eq(arm64_good.bytes.view_of(), ARM64_FIXTURE_IN)
-    let r4: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_arm64.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r4 is .Err(.ChecksumMismatch)
-
-    let delta_check_at: u64 = chain_check_offset(DELTA_CHAIN_XZ)
-    let bad_delta: Vec<u8> = chain_flip(DELTA_CHAIN_XZ, delta_check_at)
-    let r5: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_delta.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r5 is .Err(.ChecksumMismatch)
-    let delta_good: Decoded = decompress_consumed(bad_delta.view_of(), opts_ignore)?
-    assert std.bytes.eq(delta_good.bytes.view_of(), DELTA_FIXTURE_IN)
-
+    let opts: Options = chain_options(.Verify)
+    let opts_ignore: Options = chain_options(.Ignore)
+    chain_check_failure(X86_CHAIN_XZ, opts, opts_ignore, X86_FIXTURE_IN)?
+    chain_check_failure(ARM64_CHAIN_XZ, opts, opts_ignore, ARM64_FIXTURE_IN)?
+    chain_check_failure(DELTA_CHAIN_XZ, opts, opts_ignore, DELTA_FIXTURE_IN)?
     // Header, block-header, index, and footer CRCs remain enforced under CheckPolicy.Ignore.
-    let bad_hcrc: Vec<u8> = chain_flip(X86_CHAIN_XZ, 8u64)
-    let r6: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_hcrc.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r6 is .Err(.HeaderChecksumMismatch)
-
-    let header_start: u64 = 12u64
-    let header_size: u64 = (X86_CHAIN_XZ[header_start].to_u64() + 1u64) * 4u64
-    let bad_bhcrc: Vec<u8> = chain_flip(X86_CHAIN_XZ, header_start + header_size - 4u64)
-    let r7: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_bhcrc.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r7 is .Err(.BlockHeaderChecksumMismatch)
-
+    expect_flip_err(X86_CHAIN_XZ, 8u64, opts_ignore, Error.HeaderChecksumMismatch)
+    let header_size: u64 = (X86_CHAIN_XZ[12u64].to_u64() + 1u64) * 4u64
+    expect_flip_err(X86_CHAIN_XZ, 12u64 + header_size - 4u64, opts_ignore, Error.BlockHeaderChecksumMismatch)
     let n: u64 = X86_CHAIN_XZ.len
-    let bad_icrc: Vec<u8> = chain_flip(X86_CHAIN_XZ, n - 16u64)
-    let r8: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_icrc.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r8 is .Err(.IndexChecksumMismatch)
-
-    let bad_fcrc: Vec<u8> = chain_flip(X86_CHAIN_XZ, n - 12u64)
-    let r9: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_fcrc.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r9 is .Err(.FooterChecksumMismatch)
-
-    let mismatched: Vec<u8> = Vec.new<u8>()
-    mismatched.push_bytes(X86_CHAIN_XZ)
-    mismatched[n - 3u64] = mismatched[n - 3u64] ^ 1u8
-    chain_fix_footer_crc(mut mismatched)
-    let r10: Result<Decoded, Error> = try { .Ok(decompress_consumed(mismatched.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r10 is .Err(.FooterMismatch)
-
+    expect_flip_err(X86_CHAIN_XZ, n - 16u64, opts_ignore, Error.IndexChecksumMismatch)
+    expect_flip_err(X86_CHAIN_XZ, n - 12u64, opts_ignore, Error.FooterChecksumMismatch)
+    let mismatch: Vec<u8> = vec_of(X86_CHAIN_XZ)
+    mismatch[n - 3u64] = mismatch[n - 3u64] ^ 1u8
+    chain_fix_footer_crc(mut mismatch)
+    expect_result_err(try decompress_consumed(mismatch.view_of(), opts_ignore), Error.FooterMismatch)
     // Declared uncompressed size and rollback remain enforced with CheckPolicy.Ignore.
-    let mutbad: Vec<u8> = Vec.new<u8>()
-    mutbad.push_bytes(X86_CHAIN_XZ)
-    mutbad[15] = 56u8
-    chain_fix_block_header_crc(mut mutbad, 12u64)
-    let r11: Result<Decoded, Error> = try { .Ok(decompress_consumed(mutbad.view_of(), opts_ignore)?) } catch { e => .Err(e) }
-    assert r11 is .Err(.SizeMismatch)
+    let usz_bad: Vec<u8> = vec_of(X86_CHAIN_XZ)
+    usz_bad[15] = 56u8
+    fix_block_header_crc(mut usz_bad, 12u64)
+    expect_result_err(try decompress_consumed(usz_bad.view_of(), opts_ignore), Error.SizeMismatch)
+    let bad_x86: Vec<u8> = chain_flip(X86_CHAIN_XZ, chain_check_offset(X86_CHAIN_XZ))
     let kept: Vec<u8> = [5u8, 6u8]
-    let r12: Result<DecodedInto, Error> = try { .Ok(decompress_consumed_into(bad_x86.view_of(), mut kept, opts)?) } catch { e => .Err(e) }
-    assert r12 is .Err(.ChecksumMismatch)
+    expect_result_err(try decompress_consumed_into(bad_x86.view_of(), mut kept, opts), Error.ChecksumMismatch)
     assert kept.len() == 2u64 && kept[0] == 5u8 && kept[1] == 6u8
 }
 
-test "unsupported check IDs decode with native-style warnings and suppress under CheckPolicy.Ignore" {
-    let opts: Options = Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64 }
-    let opts_warn: Options = Options {
-        max_out: 100_000u64,
-        max_dict: DEFAULT_MAX_DICT,
-        max_blocks: 64u64,
-        check_policy: .AllowUnsupported,
-    }
-    let opts_ignore: Options = Options {
-        max_out: 100_000u64,
-        max_dict: DEFAULT_MAX_DICT,
-        max_blocks: 64u64,
-        check_policy: .Ignore,
-    }
-
+test "unsupported check IDs honor CheckPolicy and report the first warning" {
+    let opts: Options = chain_options(.Verify)
+    let opts_warn: Options = chain_options(.AllowUnsupported)
+    let opts_ignore: Options = chain_options(.Ignore)
     let u5: Vec<u8> = chain_set_check_id(X86_CHAIN_XZ, 5u8)
-    let r_default: Result<Decoded, Error> = try { .Ok(decompress_consumed(u5.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r_default is .Err(.UnsupportedCheck)
+    expect_result_err(try decompress(u5.view_of(), 100_000u64), Error.UnsupportedCheck)
+    expect_result_err(try decompress_with(u5.view_of(), opts), Error.UnsupportedCheck)
+    expect_result_err(try decompress_consumed(u5.view_of(), opts), Error.UnsupportedCheck)
+    let kept: Vec<u8> = [7u8, 8u8, 9u8]
+    expect_result_err(try decompress_into(u5.view_of(), opts, mut kept), Error.UnsupportedCheck)
+    assert kept.len() == 3u64 && kept[0] == 7u8 && kept[1] == 8u8 && kept[2] == 9u8
+
     let d5: Decoded = decompress_consumed(u5.view_of(), opts_warn)?
     assert std.bytes.eq(d5.bytes.view_of(), X86_FIXTURE_IN)
-    assert d5.consumed == u5.len()
-    assert d5.unsupported_check == .Some(5u8)
-    let strict_warn: Vec<u8> = decompress_with(u5.view_of(), opts_warn)?
-    assert std.bytes.eq(strict_warn.view_of(), X86_FIXTURE_IN)
+    assert d5.consumed == u5.len() && d5.unsupported_check == .Some(5u8)
+    assert std.bytes.eq(decompress_with(u5.view_of(), opts_warn)?.view_of(), X86_FIXTURE_IN)
     // Unsupported check bytes are not verified.
-    let u5_check_at: u64 = chain_check_offset(u5.view_of())
-    let u5_bad: Vec<u8> = chain_flip(u5.view_of(), u5_check_at)
+    let u5_bad: Vec<u8> = chain_flip(u5.view_of(), chain_check_offset(u5.view_of()))
     let d5b: Decoded = decompress_consumed(u5_bad.view_of(), opts_warn)?
-    assert std.bytes.eq(d5b.bytes.view_of(), X86_FIXTURE_IN)
-    assert d5b.unsupported_check == .Some(5u8)
+    assert std.bytes.eq(d5b.bytes.view_of(), X86_FIXTURE_IN) && d5b.unsupported_check == .Some(5u8)
     let d5i: Decoded = decompress_consumed(u5_bad.view_of(), opts_ignore)?
-    assert std.bytes.eq(d5i.bytes.view_of(), X86_FIXTURE_IN)
-    assert d5i.unsupported_check is .None
-    let strict: Result<Vec<u8>, Error> = try { .Ok(decompress(u5.view_of(), 100_000u64)?) } catch { e => .Err(e) }
-    assert strict is .Err(.UnsupportedCheck)
+    assert std.bytes.eq(d5i.bytes.view_of(), X86_FIXTURE_IN) && d5i.unsupported_check is .None
 
+    // Strict rejection happens at the stream header before block-header validation.
+    let header_size: u64 = (u5[12u64].to_u64() + 1u64) * 4u64
+    let bad_bh: Vec<u8> = chain_flip(u5.view_of(), 12u64 + header_size - 4u64)
+    expect_result_err(try decompress_with(bad_bh.view_of(), opts), Error.UnsupportedCheck)
+    expect_result_err(try decompress_consumed(bad_bh.view_of(), opts_warn), Error.BlockHeaderChecksumMismatch)
+    // Wider unsupported check field fails strictly before framing can report truncation.
+    let u15: Vec<u8> = chain_set_check_id(X86_CHAIN_XZ, 15u8)
+    expect_result_err(try decompress_with(u15.view_of(), opts), Error.UnsupportedCheck)
+    expect_result_err(try decompress_consumed(u15.view_of(), opts_warn), Error.Truncated)
+    // CheckPolicy.Ignore permits unsupported checks through strict wrappers without a warning.
+    assert std.bytes.eq(decompress_with(u5.view_of(), opts_ignore)?.view_of(), X86_FIXTURE_IN)
+    let kept2: Vec<u8> = [1u8, 2u8]
+    assert decompress_into(u5.view_of(), opts_ignore, mut kept2)? == X86_FIXTURE_IN.len
+    assert std.bytes.eq(kept2.view_of()[2u64..kept2.len()], X86_FIXTURE_IN)
+    // Other unsupported IDs and empty stream.
     let u2: Vec<u8> = chain_set_check_id(DELTA_CHAIN_XZ, 2u8)
     let d2: Decoded = decompress_consumed(u2.view_of(), opts_warn)?
-    assert std.bytes.eq(d2.bytes.view_of(), DELTA_FIXTURE_IN)
-    assert d2.unsupported_check == .Some(2u8)
-
-    let u15: Vec<u8> = chain_set_check_id(EMPTY_CHAIN_XZ, 15u8)
-    let d15: Decoded = decompress_consumed(u15.view_of(), opts_warn)?
-    assert d15.bytes.len() == 0u64 && d15.consumed == u15.len()
-    assert d15.unsupported_check == .Some(15u8)
-    let d15i: Decoded = decompress_consumed(u15.view_of(), opts_ignore)?
-    assert d15i.unsupported_check is .None
-
-    // Concatenated: warning comes from the stream that declares the unsupported check.
+    assert std.bytes.eq(d2.bytes.view_of(), DELTA_FIXTURE_IN) && d2.unsupported_check == .Some(2u8)
+    let u15_empty: Vec<u8> = chain_set_check_id(EMPTY_XZ, 15u8)
+    let d15: Decoded = decompress_consumed(u15_empty.view_of(), opts_warn)?
+    assert d15.bytes.len() == 0u64 && d15.consumed == u15_empty.len() && d15.unsupported_check == .Some(15u8)
+    assert decompress_consumed(u15_empty.view_of(), opts_ignore)?.unsupported_check is .None
+    // Concatenated streams: strict failure rolls back the first stream; warnings report the first ID.
     let cat: Vec<u8> = Vec.new<u8>()
     cat.push_bytes(X86_CHAIN_XZ)
     cat.push_bytes(b"\x00\x00\x00\x00")
     cat.push_bytes(u5.view_of())
+    let kept3: Vec<u8> = [4u8, 5u8]
+    expect_result_err(try decompress_into(cat.view_of(), opts, mut kept3), Error.UnsupportedCheck)
+    assert kept3.len() == 2u64 && kept3[0] == 4u8 && kept3[1] == 5u8
+    expect_result_err(try decompress_with(cat.view_of(), opts), Error.UnsupportedCheck)
     let dc: Decoded = decompress_consumed(cat.view_of(), opts_warn)?
-    assert dc.consumed == cat.len()
-    assert dc.bytes.len() == X86_FIXTURE_IN.len * 2u64
+    assert dc.consumed == cat.len() && dc.bytes.len() == X86_FIXTURE_IN.len * 2u64
     assert dc.unsupported_check == .Some(5u8)
+    let cat52: Vec<u8> = Vec.new<u8>()
+    cat52.push_bytes(u5.view_of())
+    cat52.push_bytes(b"\x00\x00\x00\x00")
+    cat52.push_bytes(u2.view_of())
+    let d52: Decoded = decompress_consumed(cat52.view_of(), opts_warn)?
+    assert d52.consumed == cat52.len() && d52.unsupported_check == .Some(5u8)
+    assert d52.bytes.len() == X86_FIXTURE_IN.len + DELTA_FIXTURE_IN.len
+    assert std.bytes.eq(d52.bytes.view_of()[0u64..X86_FIXTURE_IN.len], X86_FIXTURE_IN)
+    assert std.bytes.eq(d52.bytes.view_of()[X86_FIXTURE_IN.len..d52.bytes.len()], DELTA_FIXTURE_IN)
+    let out52: Vec<u8> = Vec.new<u8>()
+    let info52: DecodedInto = decompress_consumed_into(cat52.view_of(), mut out52, opts_warn)?
+    assert info52.consumed == cat52.len() && info52.unsupported_check == .Some(5u8)
+    assert out52.len() == X86_FIXTURE_IN.len + DELTA_FIXTURE_IN.len
 }
 
 test "single_stream, consumed counts, concatenated padding, and rollback" {
-    let opts: Options = Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64 }
-    let opts_single: Options = Options {
-        max_out: 100_000u64,
-        max_dict: DEFAULT_MAX_DICT,
-        max_blocks: 64u64,
-        single_stream: true,
-        check_policy: .Verify,
-    }
-
+    let opts: Options = chain_options(.Verify)
+    let opts_single: Options = Options { single_stream: true, ..opts }
     let single: Decoded = decompress_consumed(X86_CHAIN_XZ, opts)?
-    assert single.consumed == X86_CHAIN_XZ.len
-    assert std.bytes.eq(single.bytes.view_of(), X86_FIXTURE_IN)
-
+    assert single.consumed == X86_CHAIN_XZ.len && std.bytes.eq(single.bytes.view_of(), X86_FIXTURE_IN)
     let padded: Vec<u8> = Vec.new<u8>()
     padded.push_bytes(X86_CHAIN_XZ)
     padded.push_bytes(b"\x00\x00\x00\x00")
@@ -796,172 +734,55 @@ test "single_stream, consumed counts, concatenated padding, and rollback" {
     assert dp.consumed == padded.len() && std.bytes.eq(dp.bytes.view_of(), X86_FIXTURE_IN)
     let dps: Decoded = decompress_consumed(padded.view_of(), opts_single)?
     assert dps.consumed == X86_CHAIN_XZ.len && std.bytes.eq(dps.bytes.view_of(), X86_FIXTURE_IN)
-
     let cat: Vec<u8> = Vec.new<u8>()
     cat.push_bytes(X86_CHAIN_XZ)
     cat.push_bytes(b"\x00\x00\x00\x00")
     cat.push_bytes(DELTA_CHAIN_XZ)
     cat.push_bytes(b"\x00\x00\x00\x00")
     let dc: Decoded = decompress_consumed(cat.view_of(), opts)?
-    assert dc.consumed == cat.len()
-    assert dc.bytes.len() == X86_FIXTURE_IN.len + DELTA_FIXTURE_IN.len
+    assert dc.consumed == cat.len() && dc.bytes.len() == X86_FIXTURE_IN.len + DELTA_FIXTURE_IN.len
     assert std.bytes.eq(dc.bytes.view_of()[0u64..X86_FIXTURE_IN.len], X86_FIXTURE_IN)
     assert std.bytes.eq(dc.bytes.view_of()[X86_FIXTURE_IN.len..dc.bytes.len()], DELTA_FIXTURE_IN)
     let dcs: Decoded = decompress_consumed(cat.view_of(), opts_single)?
-    assert dcs.consumed == X86_CHAIN_XZ.len
-    assert std.bytes.eq(dcs.bytes.view_of(), X86_FIXTURE_IN)
-
+    assert dcs.consumed == X86_CHAIN_XZ.len && std.bytes.eq(dcs.bytes.view_of(), X86_FIXTURE_IN)
+    assert std.bytes.eq(decompress_with(cat.view_of(), opts_single)?.view_of(), X86_FIXTURE_IN)
     let garbage: Vec<u8> = Vec.new<u8>()
     garbage.push_bytes(X86_CHAIN_XZ)
     garbage.push_bytes(b"\x01\x02\x03\x04")
-    let rg: Result<Decoded, Error> = try { .Ok(decompress_consumed(garbage.view_of(), opts)?) } catch { e => .Err(e) }
-    assert rg is .Err(.TrailingData)
+    expect_result_err(try decompress(garbage.view_of(), 64u64), Error.TrailingData)
+    expect_result_err(try decompress_consumed(garbage.view_of(), opts), Error.TrailingData)
     let gs: Decoded = decompress_consumed(garbage.view_of(), opts_single)?
     assert gs.consumed == X86_CHAIN_XZ.len && std.bytes.eq(gs.bytes.view_of(), X86_FIXTURE_IN)
-
+    assert std.bytes.eq(decompress_with(garbage.view_of(), opts_single)?.view_of(), X86_FIXTURE_IN)
     let short_pad: Vec<u8> = Vec.new<u8>()
     short_pad.push_bytes(X86_CHAIN_XZ)
-    short_pad.push_bytes(b"\x00")
-    let rp: Result<Decoded, Error> = try { .Ok(decompress_consumed(short_pad.view_of(), opts)?) } catch { e => .Err(e) }
-    assert rp is .Err(.TrailingData)
+    short_pad.push(0u8)
+    expect_result_err(try decompress_consumed(short_pad.view_of(), opts), Error.TrailingData)
     let sp: Decoded = decompress_consumed(short_pad.view_of(), opts_single)?
     assert sp.consumed == X86_CHAIN_XZ.len && std.bytes.eq(sp.bytes.view_of(), X86_FIXTURE_IN)
-
-    let empty: Decoded = decompress_consumed(EMPTY_CHAIN_XZ, Options { max_out: 0u64 })?
-    assert empty.bytes.len() == 0u64 && empty.consumed == EMPTY_CHAIN_XZ.len
-    assert empty.unsupported_check is .None
-
+    let empty: Decoded = decompress_consumed(EMPTY_XZ, Options { max_out: 0u64 })?
+    assert empty.bytes.len() == 0u64 && empty.consumed == EMPTY_XZ.len && empty.unsupported_check is .None
     let kept: Vec<u8> = [9u8, 8u8]
-    let truncated: Vec<u8> = Vec.new<u8>()
-    truncated.push_bytes(X86_CHAIN_XZ[0u64..X86_CHAIN_XZ.len - 1u64])
-    let rt: Result<DecodedInto, Error> = try { .Ok(decompress_consumed_into(truncated.view_of(), mut kept, opts)?) } catch { e => .Err(e) }
-    assert rt is .Err(.Truncated)
+    let truncated: Vec<u8> = vec_of(X86_CHAIN_XZ[0u64..X86_CHAIN_XZ.len - 1u64])
+    expect_result_err(try decompress_consumed_into(truncated.view_of(), mut kept, opts), Error.Truncated)
     assert kept.len() == 2u64 && kept[0] == 9u8 && kept[1] == 8u8
 }
 
 test "chain decoding enforces dictionary, max_out, block limits, and rollback" {
+    let opts: Options = chain_options(.Verify)
     let expected_len: u64 = X86_FIXTURE_IN.len
-    let r_dict: Result<Decoded, Error> = try {
-        .Ok(decompress_consumed(X86_CHAIN_XZ, Options { max_out: 1000u64, max_dict: 4095u64, max_blocks: 1u64 })?)
-    } catch { e => .Err(e) }
-    assert r_dict is .Err(.DictionaryTooLarge)
-    let r_ok_dict: Result<Decoded, Error> = try {
-        .Ok(decompress_consumed(X86_CHAIN_XZ, Options { max_out: 1000u64, max_dict: 4096u64, max_blocks: 1u64 })?)
-    } catch { e => .Err(e) }
-    assert r_ok_dict is .Ok
-
-    let r_out: Result<Decoded, Error> = try {
-        .Ok(decompress_consumed(X86_CHAIN_XZ, Options { max_out: expected_len - 1u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 1u64 })?)
-    } catch { e => .Err(e) }
-    assert r_out is .Err(.OutputTooLarge)
-    let r_out_eq: Result<Decoded, Error> = try {
-        .Ok(decompress_consumed(X86_CHAIN_XZ, Options { max_out: expected_len, max_dict: DEFAULT_MAX_DICT, max_blocks: 1u64 })?)
-    } catch { e => .Err(e) }
-    assert r_out_eq is .Ok
-
-    let r_blocks: Result<Decoded, Error> = try {
-        .Ok(decompress_consumed(X86_CHAIN_XZ, Options { max_out: 1000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 0u64 })?)
-    } catch { e => .Err(e) }
-    assert r_blocks is .Err(.TooManyBlocks)
-
-    let kept: Vec<u8> = [3u8, 4u8, 5u8]
-    let r_roll: Result<DecodedInto, Error> = try {
-        .Ok(decompress_consumed_into(X86_CHAIN_XZ, mut kept, Options { max_out: expected_len - 1u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 1u64 })?)
-    } catch { e => .Err(e) }
-    assert r_roll is .Err(.OutputTooLarge)
-    assert kept.len() == 3u64 && kept[0] == 3u8 && kept[1] == 4u8 && kept[2] == 5u8
-
-    let bad_usz: Vec<u8> = Vec.new<u8>()
-    bad_usz.push_bytes(X86_CHAIN_XZ)
+    chain_accept_all(X86_CHAIN_XZ, Options { max_dict: 4096u64, ..opts }, X86_FIXTURE_IN)?
+    chain_reject_all(X86_CHAIN_XZ, Options { max_dict: 4095u64, ..opts }, Error.DictionaryTooLarge)
+    chain_accept_all(X86_CHAIN_XZ, Options { max_out: expected_len, ..opts }, X86_FIXTURE_IN)?
+    chain_reject_all(X86_CHAIN_XZ, Options { max_out: expected_len - 1u64, ..opts }, Error.OutputTooLarge)
+    chain_reject_all(X86_CHAIN_XZ, Options { max_blocks: 0u64, ..opts }, Error.TooManyBlocks)
+    let bad_usz: Vec<u8> = vec_of(X86_CHAIN_XZ)
     bad_usz[15] = 58u8
-    chain_fix_block_header_crc(mut bad_usz, 12u64)
-    let r_size: Result<Decoded, Error> = try {
-        .Ok(decompress_consumed(bad_usz.view_of(), Options { max_out: 1000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 1u64 })?)
-    } catch { e => .Err(e) }
-    assert r_size is .Err(.SizeMismatch)
-
+    fix_block_header_crc(mut bad_usz, 12u64)
+    chain_reject_all(bad_usz.view_of(), Options { max_out: 1000u64, ..opts }, Error.SizeMismatch)
     // Corrupt compressed payload fails even when payload checks are ignored.
     let bad_data: Vec<u8> = chain_flip(X86_CHAIN_XZ, 36u64)
-    let r_data: Result<Decoded, Error> = try {
-        .Ok(decompress_consumed(bad_data.view_of(), Options {
-            max_out: 1000u64,
-            max_dict: DEFAULT_MAX_DICT,
-            max_blocks: 1u64,
-            single_stream: false,
-            check_policy: .Ignore,
-        })?)
-    } catch { e => .Err(e) }
-    match r_data {
-        .Ok { value: _ } => assert false,
-        .Err { error: _ } => (),
-    }
-}
-
-test "strict wrappers reject valid unsupported check IDs before block decode with rollback" {
-    let u5: Vec<u8> = chain_set_check_id(X86_CHAIN_XZ, 5u8)
-    let opts: Options = Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64 }
-    let opts_warn: Options = Options {
-        max_out: 100_000u64,
-        max_dict: DEFAULT_MAX_DICT,
-        max_blocks: 64u64,
-        check_policy: .AllowUnsupported,
-    }
-    let opts_ignore: Options = Options {
-        max_out: 100_000u64,
-        max_dict: DEFAULT_MAX_DICT,
-        max_blocks: 64u64,
-        check_policy: .Ignore,
-    }
-
-    let r1: Result<Vec<u8>, Error> = try { .Ok(decompress(u5.view_of(), 100_000u64)?) } catch { e => .Err(e) }
-    assert r1 is .Err(.UnsupportedCheck)
-    let r2: Result<Vec<u8>, Error> = try { .Ok(decompress_with(u5.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r2 is .Err(.UnsupportedCheck)
-
-    let kept: Vec<u8> = [7u8, 8u8, 9u8]
-    let r3: Result<u64, Error> = try { .Ok(decompress_into(u5.view_of(), opts, mut kept)?) } catch { e => .Err(e) }
-    assert r3 is .Err(.UnsupportedCheck)
-    assert kept.len() == 3u64 && kept[0] == 7u8 && kept[1] == 8u8 && kept[2] == 9u8
-
-    // Strict rejection happens at the stream header before block-header validation.
-    let header_start: u64 = 12u64
-    let header_size: u64 = (u5[header_start].to_u64() + 1u64) * 4u64
-    let bad_block_header: Vec<u8> = chain_flip(u5.view_of(), header_start + header_size - 4u64)
-    let r4: Result<Vec<u8>, Error> = try { .Ok(decompress_with(bad_block_header.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r4 is .Err(.UnsupportedCheck)
-    let r5: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_block_header.view_of(), opts_warn)?) } catch { e => .Err(e) }
-    assert r5 is .Err(.BlockHeaderChecksumMismatch)
-
-    // Even a wider unsupported check field fails strictly before framing can report truncation.
-    let u15: Vec<u8> = chain_set_check_id(X86_CHAIN_XZ, 15u8)
-    let r15: Result<Vec<u8>, Error> = try { .Ok(decompress_with(u15.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r15 is .Err(.UnsupportedCheck)
-    let r15w: Result<Decoded, Error> = try { .Ok(decompress_consumed(u15.view_of(), opts_warn)?) } catch { e => .Err(e) }
-    assert r15w is .Err(.Truncated)
-
-    // CheckPolicy.Ignore explicitly permits unsupported checks through strict wrappers.
-    let ok: Vec<u8> = decompress_with(u5.view_of(), opts_ignore)?
-    assert std.bytes.eq(ok.view_of(), X86_FIXTURE_IN)
-    let kept2: Vec<u8> = [1u8, 2u8]
-    let w2: u64 = decompress_into(u5.view_of(), opts_ignore, mut kept2)?
-    assert w2 == X86_FIXTURE_IN.len && std.bytes.eq(kept2.view_of()[2u64..kept2.len()], X86_FIXTURE_IN)
-
-    // Concatenated: failure in the second stream rolls back the first stream's output.
-    let cat: Vec<u8> = Vec.new<u8>()
-    cat.push_bytes(X86_CHAIN_XZ)
-    cat.push_bytes(b"\x00\x00\x00\x00")
-    cat.push_bytes(u5.view_of())
-    let kept3: Vec<u8> = [4u8, 5u8]
-    let r6: Result<u64, Error> = try { .Ok(decompress_into(cat.view_of(), opts, mut kept3)?) } catch { e => .Err(e) }
-    assert r6 is .Err(.UnsupportedCheck)
-    assert kept3.len() == 2u64 && kept3[0] == 4u8 && kept3[1] == 5u8
-    let r7: Result<Vec<u8>, Error> = try { .Ok(decompress_with(cat.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r7 is .Err(.UnsupportedCheck)
-    // Warning policy decodes the same inputs with a detectable warning.
-    let dc: Decoded = decompress_consumed(cat.view_of(), opts_warn)?
-    assert dc.consumed == cat.len()
-    assert dc.unsupported_check == .Some(5u8)
-    assert dc.bytes.len() == X86_FIXTURE_IN.len * 2u64
+    expect_result_err(try decompress_consumed(bad_data.view_of(), Options { check_policy: .Ignore, ..opts }), Error.Corrupt)
 }
 
 priv const CHAIN_MEM_X86: u64 = 71_288u64
@@ -969,62 +790,18 @@ priv const CHAIN_MEM_DELTA: u64 = 70_616u64
 priv const CHAIN_MEM_CHAIN4: u64 = 71_992u64
 
 priv fn chain_mem_options(max_memusage: u64) -> Options {
-    Options {
-        max_out: 100_000u64,
-        max_dict: DEFAULT_MAX_DICT,
-        max_blocks: 64u64,
-        max_memusage: .Some(max_memusage),
-    }
+    Options { max_memusage: .Some(max_memusage), ..chain_options(.Verify) }
 }
 
 priv fn chain_check_mem_boundary(archive: [u8], expected: [u8], memusage: u64) fails { Error } {
     let exact: Options = chain_mem_options(memusage)
     let below: Options = chain_mem_options(memusage - 1u64)
-
     // One-shot wrappers without explicit Options still decode under the unlimited default.
-    let plain: Vec<u8> = decompress(archive, expected.len)?
-    assert std.bytes.eq(plain.view_of(), expected)
-    let plain_c: Decoded = decompress_consumed(archive)?
-    assert std.bytes.eq(plain_c.bytes.view_of(), expected)
-    assert plain_c.consumed == archive.len
-
-    // decompress_with / decompress_consumed exact boundary and rejection.
-    let got: Vec<u8> = decompress_with(archive, exact)?
-    assert std.bytes.eq(got.view_of(), expected)
-    let r_dw: Result<Vec<u8>, Error> = try { .Ok(decompress_with(archive, below)?) } catch { e => .Err(e) }
-    assert r_dw is .Err(.DictionaryTooLarge)
-    let dec: Decoded = decompress_consumed(archive, exact)?
-    assert std.bytes.eq(dec.bytes.view_of(), expected)
-    assert dec.consumed == archive.len && dec.unsupported_check is .None
-    let r_dc: Result<Decoded, Error> = try { .Ok(decompress_consumed(archive, below)?) } catch { e => .Err(e) }
-    assert r_dc is .Err(.DictionaryTooLarge)
-
-    // decompress_into: size includes the pre-existing prefix; written counts appended bytes only.
-    let out_ok: Vec<u8> = [1u8, 2u8]
-    let w: u64 = decompress_into(archive, exact, mut out_ok)?
-    assert w == expected.len
-    assert out_ok.len() == expected.len + 2u64
-    assert out_ok[0] == 1u8 && out_ok[1] == 2u8
-    assert std.bytes.eq(out_ok.view_of()[2u64..out_ok.len()], expected)
-    let out_bad: Vec<u8> = [1u8, 2u8]
-    let r_di: Result<u64, Error> = try { .Ok(decompress_into(archive, below, mut out_bad)?) } catch { e => .Err(e) }
-    assert r_di is .Err(.DictionaryTooLarge)
-    assert out_bad.len() == 2u64 && out_bad[0] == 1u8 && out_bad[1] == 2u8
-
-    // decompress_consumed_into: same boundary, prefix, rollback, and consumed/written counts.
-    let out_ok2: Vec<u8> = [7u8]
-    let info: DecodedInto = decompress_consumed_into(archive, mut out_ok2, exact)?
-    assert info.written == expected.len && info.consumed == archive.len && info.unsupported_check is .None
-    assert out_ok2.len() == expected.len + 1u64
-    assert out_ok2[0] == 7u8
-    assert std.bytes.eq(out_ok2.view_of()[1u64..out_ok2.len()], expected)
-    let out_bad2: Vec<u8> = [3u8, 4u8, 5u8]
-    let r_dic: Result<DecodedInto, Error> = try {
-        .Ok(decompress_consumed_into(archive, mut out_bad2, below)?)
-    } catch { e => .Err(e) }
-    assert r_dic is .Err(.DictionaryTooLarge)
-    assert out_bad2.len() == 3u64 && out_bad2[0] == 3u8 && out_bad2[1] == 4u8 && out_bad2[2] == 5u8
-
+    assert std.bytes.eq(decompress(archive, expected.len)?.view_of(), expected)
+    let plain: Decoded = decompress_consumed(archive)?
+    assert std.bytes.eq(plain.bytes.view_of(), expected) && plain.consumed == archive.len
+    chain_accept_all(archive, exact, expected)?
+    chain_reject_all(archive, below, Error.DictionaryTooLarge)
 }
 
 test "max_memusage enforces exact Delta/BCJ chain boundaries across all entry points" {
@@ -1039,26 +816,10 @@ test "max_memusage rejects concatenated chain at exact cap and rolls back prefix
     cat.push_bytes(X86_CHAIN_XZ)
     cat.push_bytes(b"\x00\x00\x00\x00")
     cat.push_bytes(CHAIN4_XZ)
-    let opts: Options = chain_mem_options(CHAIN_MEM_X86)
-    let kept: Vec<u8> = [9u8, 8u8, 7u8]
-    let r_dic: Result<DecodedInto, Error> = try {
-        .Ok(decompress_consumed_into(cat.view_of(), mut kept, opts)?)
-    } catch { e => .Err(e) }
-    assert r_dic is .Err(.DictionaryTooLarge)
-    assert kept.len() == 3u64 && kept[0] == 9u8 && kept[1] == 8u8 && kept[2] == 7u8
-    let kept2: Vec<u8> = [6u8, 5u8]
-    let r_di: Result<u64, Error> = try { .Ok(decompress_into(cat.view_of(), opts, mut kept2)?) } catch { e => .Err(e) }
-    assert r_di is .Err(.DictionaryTooLarge)
-    assert kept2.len() == 2u64 && kept2[0] == 6u8 && kept2[1] == 5u8
-    let r_dc: Result<Decoded, Error> = try { .Ok(decompress_consumed(cat.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r_dc is .Err(.DictionaryTooLarge)
-    let r_dw: Result<Vec<u8>, Error> = try { .Ok(decompress_with(cat.view_of(), opts)?) } catch { e => .Err(e) }
-    assert r_dw is .Err(.DictionaryTooLarge)
+    chain_reject_all(cat.view_of(), chain_mem_options(CHAIN_MEM_X86), Error.DictionaryTooLarge)
     // Raising the cap to the second stream's need decodes both streams.
-    let both_opts: Options = chain_mem_options(CHAIN_MEM_CHAIN4)
-    let both: Decoded = decompress_consumed(cat.view_of(), both_opts)?
-    assert both.consumed == cat.len()
-    assert both.bytes.len() == X86_FIXTURE_IN.len * 2u64
+    let both: Decoded = decompress_consumed(cat.view_of(), chain_mem_options(CHAIN_MEM_CHAIN4))?
+    assert both.consumed == cat.len() && both.bytes.len() == X86_FIXTURE_IN.len * 2u64
     assert std.bytes.eq(both.bytes.view_of()[0u64..X86_FIXTURE_IN.len], X86_FIXTURE_IN)
     assert std.bytes.eq(both.bytes.view_of()[X86_FIXTURE_IN.len..both.bytes.len()], X86_FIXTURE_IN)
 }
