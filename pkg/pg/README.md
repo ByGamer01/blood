@@ -1,16 +1,16 @@
 # pg
 
 > [!WARNING]
-> **Blood's pure-Blood cryptography, TLS, and AWS-LC bindings are early pre-alpha and unaudited.
-> Do not use them in production.** APIs will change. Upstream AWS-LC is maintained separately
-> (see [`tls.awslc`](../tls/awslc/README.md) and [`crypto.awslc`](../crypto/awslc/README.md)).
+> **Blood's pure-Blood cryptography and TLS (`crypto.Unaudited`, `tls.Unaudited`, `std.crypto`)
+> are early pre-alpha and unaudited. Do not use them in production.** APIs will change. For real
+> apps, provide the AWS-LC backends [`crypto.awslc`](../crypto/awslc/README.md) and
+> [`tls.awslc`](../tls/awslc/README.md); upstream AWS-LC is maintained separately, while Blood's
+> thin wrappers are new and have not been audited separately.
 >
 > SCRAM-SHA-256 authentication requires `crypto.Crypto` (plus `std.crypto.sha256` and `std.crypto.ct_eq`) even without TLS. Optional TLS 1.3
-> `SSLRequest` upgrades run via `pkg/tls/io` over a caller-provided `tls.Tls` backend (no default layer):
-> `tls.awslc.Sys, tls.awslc.Live` (AWS-LC `v5.19.0-1`, `allow_ffi: true`), `tls.Unaudited`
-> ([pure-Blood TLS 1.3](../tls/README.md)), or `tls.Disabled` (rejects TLS upgrades). See the [security policy](../../.github/SECURITY.md).
+> `SSLRequest` upgrades run via `pkg/tls/io` over a caller-provided `tls.Tls` backend (see below). See the [security policy](../../.github/SECURITY.md).
 
-PostgreSQL v3.0 wire-protocol client (`namespace pg`). Depends on `std`, `pkg/crypto`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`SSLRequest`) upgrades. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`. SCRAM-SHA-256 key derivation and HMAC flow through `crypto.Crypto` (callers explicitly `provide` `crypto.awslc.Sys, crypto.awslc.Live` from [`pkg/crypto/awslc`](../crypto/awslc/README.md) with `allow_ffi: true`, or `crypto.Unaudited` for tests). Connection open and I/O methods also declare `needs { tls.Tls }`, which has no default layer: `provide` `tls.awslc.Sys, tls.awslc.Live` from [`pkg/tls/awslc`](../tls/awslc/README.md) (with `allow_ffi: true`, pinned AWS-LC `v5.19.0-1` static archives), `tls.Unaudited` (pure Blood, unaudited), or `tls.Disabled` (rejects TLS upgrades, for plain-TCP `SslMode.Disable` callers).
+PostgreSQL v3.0 wire-protocol client (`namespace pg`). Depends on `std`, `pkg/crypto`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`SSLRequest`) upgrades. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`. SCRAM-SHA-256 key derivation and HMAC flow through `crypto.Crypto` (provide `crypto.awslc.Sys, crypto.awslc.Live` from [`pkg/crypto/awslc`](../crypto/awslc/README.md) with `allow_ffi: true` for real apps, or `crypto.Unaudited` for tests). Connection open, I/O, and close methods also declare `needs { tls.Tls }`, which has no default layer: provide `tls.awslc.Sys, tls.awslc.Live` from [`pkg/tls/awslc`](../tls/awslc/README.md) (`allow_ffi: true`, `caps: [.Fs, .Random]`; see its README for the pinned AWS-LC archive version and full `Dep` entry) for real apps, `tls.Unaudited` ([pure-Blood TLS 1.3](../tls/README.md), unaudited) for tests, or `tls.Disabled` to reject TLS upgrades (set `sslmode=disable`; the default `SslMode.Prefer` fails if the server replies `'S'`).
 
 ## Modules
 
