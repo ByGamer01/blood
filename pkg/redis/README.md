@@ -1,11 +1,11 @@
 # redis
 
-Pure-Blood RESP2/RESP3 bounded incremental codec and Redis client (`namespace redis`). Zero `unsafe` and zero C FFI; depends on `std`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`rediss://`) connections. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`.
+Pure-Blood RESP2/RESP3 bounded incremental codec and Redis client (`namespace redis`). Zero `unsafe` and zero C FFI in `pkg/redis` itself; depends on `std`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`rediss://`) connections. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`, and `Client` open/I/O methods declare `needs { tls.Tls }` (no default layer): callers explicitly `provide` `tls.awslc.Sys, tls.awslc.Live` from [`pkg/tls/awslc`](../tls/awslc/README.md) (with `allow_ffi: true`, pinned AWS-LC `v5.19.0-1` static archives), `tls.Unaudited` (pure Blood, unaudited), or `tls.Disabled` (rejects TLS connections, for plain-TCP `TlsMode.Disable` callers).
 
 > [!WARNING]
-> **Blood TLS is early pre-alpha and unaudited. Do not use it in production.** APIs will change.
+> **Blood's pure-Blood TLS and AWS-LC bindings are early pre-alpha and unaudited. Do not use them in production.** APIs will change. Upstream AWS-LC is maintained separately (see [`tls.awslc`](../tls/awslc/README.md)).
 >
-> `redis` uses TLS 1.3 (`rediss://`, `TlsMode.Require`, `TlsMode.VerifyFull`) via `pkg/tls/io` and [Blood's TLS 1.3 implementation](../tls/README.md) when configured with TLS. See the [security policy](../../.github/SECURITY.md).
+> `redis` runs TLS 1.3 (`rediss://`, `TlsMode.Require`, `TlsMode.VerifyFull`) via `pkg/tls/io` over the caller-provided `tls.Tls` backend (`tls.awslc` or [`tls.Unaudited`](../tls/README.md)) when configured with TLS. See the [security policy](../../.github/SECURITY.md).
 
 ## Modules
 
@@ -45,4 +45,4 @@ let replies = client.exec_pipeline(move pipe)?
 
 - Single-connection client; connection pooling (`pkg/pool`), Sentinel discovery, and automatic Cluster `MOVED`/`ASK` slot routing are not yet built in (`ServerError.kind()` exposes parsed `Moved`/`Ask` slot and address for caller-side routing).
 - `Client` is a synchronous blocking client (no multiplexed concurrent callers on one connection); use one `Client` per task or a pool.
-- TLS 1.3 relies on `pkg/tls` / `pkg/tls/io` (unaudited; supports TLS 1.3 only, no TLS 1.2 or client-cert mTLS yet).
+- TLS 1.3 runs through `pkg/tls/io` over the caller-provided `tls.Tls` backend (`tls.awslc` or pure-Blood `tls.Unaudited`; Blood bindings and `tls.Unaudited` are unaudited; supports TLS 1.3 only, no TLS 1.2 or client-cert mTLS yet).
