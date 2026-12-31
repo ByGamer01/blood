@@ -82,28 +82,29 @@ priv fn q15_wire(kind: LaneOpKind, width: u32, target: str, sym_id: u64) -> BirW
     simd_lane_leaf_wire(kind, types, param_tys, 0u32, target, sym_id)
 }
 
+priv fn bin_dedup_wire(
+    kinds: (LaneOpKind, LaneOpKind, LaneOpKind), types: Vec<BirTypeNode>,
+    param_tys: Vec<u32>, res_ty: u32, target: str, sym_id: u64,
+) -> BirWire {
+    let w = simd_lane_leaf_wire(kinds.0, types, param_tys, res_ty, target, sym_id)
+    let f0 = w.module.functions[0].function.clone()
+    let insts = f0.blocks[0].insts.clone()
+    let regs = f0.reg_types.clone()
+    for (dst, kind, a, b) in [(3u32, kinds.1, 0u32, 1u32), (4u32, kinds.2, 2u32, 3u32)] {
+        insts.push(ir_probe_inst(.LaneOp {
+            dst: .Some(dst), ty: res_ty, kind, args: [a, b], place: .None, bounds: .Proved,
+        }))
+        regs.push(res_ty)
+    }
+    w.module.functions[0].function = ir_probe_fn(0, f0.params, f0.slots, res_ty, regs, insts, 4)
+    w
+}
+
 priv fn q15_dedup_wire(target: str, sym_id: u64) -> BirWire {
-    let m = empty_module()
-    m.types = [BirTypeNode.Simd { lane: BirScalar.I16, width: 16u32 }]
-    m.refs = [tcallee(sym_id)]
-    let params: Vec<BirParam> = [
-        BirParam { name: "a", slot: 0u32, ty: 0u32, convention: ParamConvention.Read },
-        BirParam { name: "b", slot: 1u32, ty: 0u32, convention: ParamConvention.Read },
-    ]
-    let slots: Vec<BirSlot> = [
-        BirSlot { id: 0u32, name: "a", ty: 0u32, kind: BirSlotKind.ParamBorrow },
-        BirSlot { id: 1u32, name: "b", ty: 0u32, kind: BirSlotKind.ParamBorrow },
-    ]
-    let insts: Vec<BirInst> = [
-        ir_probe_copy_load(0u32, BirPlace { root: 0u32, projections: [] }),
-        ir_probe_copy_load(1u32, BirPlace { root: 1u32, projections: [] }),
-        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(2u32), ty: 0u32, kind: LaneOpKind.MulQ15, args: [0u32, 1u32], place: Option.None, bounds: Bounds.Proved }),
-        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(3u32), ty: 0u32, kind: LaneOpKind.WrappingMulQ15, args: [0u32, 1u32], place: Option.None, bounds: Bounds.Proved }),
-        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(4u32), ty: 0u32, kind: LaneOpKind.WrappingMulQ15, args: [2u32, 3u32], place: Option.None, bounds: Bounds.Proved }),
-    ]
-    let f = ir_probe_fn(0u32, params, slots, 0u32, [0u32, 0u32, 0u32, 0u32, 0u32], insts, 4u32)
-    m.functions.push(BirFunctionEntry { def: 0u32, function: f })
-    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    bin_dedup_wire(
+        (.MulQ15, .WrappingMulQ15, .WrappingMulQ15),
+        [.Simd { lane: .I16, width: 16u32 }], [0u32, 0u32], 0u32, target, sym_id,
+    )
 }
 
 test "target_has_rdm enables AArch64 FEAT_RDM for rdm, ARMv8.1-A+, Apple A10+/M, and modern CPUs" {
@@ -385,7 +386,7 @@ test "q15 MulQ15 and WrappingMulQ15 deduplicate shared intrinsic declarations in
     }
 }
 
-test "host clang execution matches scalar references for q15 mul, wrap, and fused add/sub" {
+test "host clang execution matches scalar references for q15 and sat_usmadd" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
         if std.os.windows() { return }
@@ -443,6 +444,35 @@ test "host clang execution matches scalar references for q15 mul, wrap, and fuse
         harness.push("  }\n")
         harness.push("  return 0;\n")
         harness.push("}\n")
+        harness.push("extern void run_sm8(int16_t *, const uint8_t *, const int8_t *);\n")
+        harness.push("extern void run_sm16(int16_t *, const uint8_t *, const int8_t *);\n")
+        harness.push("typedef void (*sm_fn)(int16_t *, const uint8_t *, const int8_t *);\n")
+        harness.push("static const uint8_t SM_EA[32] = {\n")
+        harness.push("  255,255, 255,255, 255,191, 254,255, 255,128, 255,129, 200,0, 255,0,\n")
+        harness.push("  255,3,   255,127, 255,255, 128,128, 0,0,     1,2,     128,0, 127,128\n};\n")
+        harness.push("static const int8_t SM_EB[32] = {\n")
+        harness.push("  127,127, -128,-128, 127,2, 127,2, -128,-1, -128,-1, -1,0, -56,0,\n")
+        harness.push("  127,127,-128,-1,127,-128,1,-128,-128,127,3,-4,-128,0,127,-128\n};\n")
+        let sm_rand = std.rand.stream_bytes(0x5a71u64, 128u64 * 64u64)
+        harness.push("static const uint8_t SM_RAND[8192] = {")
+        for b in sm_rand { harness.push("${b},") }
+        harness.push("};\n")
+        harness.push("static int check_sm(sm_fn fn, int w) {\n")
+        harness.push("  _Alignas(32) uint8_t a[32]; _Alignas(32) int8_t b[32];\n")
+        harness.push("  _Alignas(32) int16_t out[16];\n")
+        harness.push("  for (int t = 0; t < 130; t++) {\n")
+        harness.push("    if (t < 2) {\n")
+        harness.push("      int off = t * 16; if (off + 2 * w > 32) continue;\n")
+        harness.push("      memcpy(a, SM_EA + off, (size_t)(2 * w));\n")
+        harness.push("      memcpy(b, SM_EB + off, (size_t)(2 * w));\n")
+        harness.push("    } else {\n")
+        harness.push("      const uint8_t *p = SM_RAND + (t - 2) * 64;\n")
+        harness.push("      memcpy(a, p, (size_t)(2 * w)); memcpy(b, p + 32, (size_t)(2 * w));\n")
+        harness.push("    }\n    fn(out, a, b);\n")
+        harness.push("    for (int k = 0; k < w; k++) {\n")
+        harness.push("      int32_t s = (int32_t)a[2*k]*b[2*k] + (int32_t)a[2*k+1]*b[2*k+1];\n")
+        harness.push("      if (out[k] != q15_clamp(s)) return 1 + (t < 2 ? k : 16 + k);\n")
+        harness.push("    }\n  }\n  return 0;\n}\n")
         harness.push("int main(void) {\n")
         harness.push("#if defined(REQUIRE_AVX2) && defined(__x86_64__)\n")
         harness.push("  __builtin_cpu_init();\n")
@@ -460,6 +490,8 @@ test "host clang execution matches scalar references for q15 mul, wrap, and fuse
         harness.push("  if ((e = check_bin(run_wrap16, 16, 1))) return 60 + (e % 31);\n")
         harness.push("  if ((e = check_ter(run_add16, 16, 0))) return 70 + (e % 31);\n")
         harness.push("  if ((e = check_ter(run_sub16, 16, 1))) return 80 + (e % 31);\n")
+        harness.push("  if ((e = check_sm(run_sm8, 8))) return 120 + (e % 31);\n")
+        harness.push("  if ((e = check_sm(run_sm16, 16))) return 160 + (e % 31);\n")
         harness.push("  return 0;\n")
         harness.push("}\n")
         shard_test_write("$dir/main.c", harness)?
@@ -486,12 +518,18 @@ test "host clang execution matches scalar references for q15 mul, wrap, and fuse
                 ("add8", .MulQ15Add, 8u32, true), ("sub8", .MulQ15Sub, 8u32, true),
                 ("mul16", .MulQ15, 16u32, false), ("wrap16", .WrappingMulQ15, 16u32, false),
                 ("add16", .MulQ15Add, 16u32, true), ("sub16", .MulQ15Sub, 16u32, true),
+                ("sm8", .SatUsMadd, 8u32, false), ("sm16", .SatUsMadd, 16u32, false),
             ]
             let objs: Vec<str> = Vec.new()
             for pi in 0..pairs.len() {
                 let (tag, kind, width, ternary) = pairs[pi]
                 let sid = 0x9600u64 + mi * 16u64 + pi
-                let u = ir_probe_unit(q15_wire(kind, width, host, sid), [])?
+                let wire = if kind is .SatUsMadd {
+                    sat_usmadd_wire(.U8, .I8, .I16, width * 2u32, width, host, sid)
+                } else {
+                    q15_wire(kind, width, host, sid)
+                }
+                let u = ir_probe_unit(wire, [])?
                 u.target_attrs = attrs.clone()
                 u.simd_isa = isa
                 let ir = std.text.replace(emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0")
@@ -1612,44 +1650,6 @@ priv fn sat_usmadd_wire(
     ], [0u32, 1u32], 2u32, target, sym_id)
 }
 
-priv fn sat_usmadd_dedup_wire(out_w: u32, target: str, sym_id: u64) -> BirWire {
-    let in_w = out_w * 2u32
-    let m = empty_module()
-    m.types = [
-        .Simd { lane: .U8, width: in_w },
-        .Simd { lane: .I8, width: in_w },
-        .Simd { lane: .I16, width: out_w },
-    ]
-    m.refs = [tcallee(sym_id)]
-    let params: Vec<BirParam> = [
-        BirParam { name: "a", slot: 0, ty: 0, convention: .Read },
-        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
-    ]
-    let slots: Vec<BirSlot> = [
-        BirSlot { id: 0, name: "a", ty: 0, kind: .ParamBorrow },
-        BirSlot { id: 1, name: "b", ty: 1, kind: .ParamBorrow },
-    ]
-    let insts: Vec<BirInst> = [
-        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
-        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
-        ir_probe_inst(.LaneOp {
-            dst: .Some(2), ty: 2, kind: .SatUsMadd, args: [0, 1], place: .None, bounds: .Proved,
-        }),
-        ir_probe_inst(.LaneOp {
-            dst: .Some(3), ty: 2, kind: .SatUsMadd, args: [0, 1], place: .None, bounds: .Proved,
-        }),
-        ir_probe_inst(.LaneOp {
-            dst: .Some(4), ty: 2, kind: .SatAdd, args: [2, 3], place: .None, bounds: .Proved,
-        }),
-    ]
-    let f = ir_probe_fn(0, params, slots, 2, [0, 1, 2, 2, 2], insts, 4)
-    m.functions.push(BirFunctionEntry { def: 0, function: f })
-    BirWire {
-        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
-        unchecked_bounds: false, module: m, library: .None,
-    }
-}
-
 test "sat_usmadd lowers to pmadd.ub.sw on x86 SSSE3+ and sadd.sat elsewhere, and rejects bad BIR" {
     let x64 = "x86_64-unknown-linux-gnu"
     let n128 = "llvm.x86.ssse3.pmadd.ub.sw.128"
@@ -1729,13 +1729,22 @@ test "sat_usmadd deduplicates shared decls and compiles cleanly across x86, arm6
     let x64 = "x86_64-unknown-linux-gnu"
     let arm = "aarch64-unknown-linux-gnu"
     let wasm = "wasm32-unknown-unknown"
-    let ug = ir_probe_unit(sat_usmadd_dedup_wire(8, x64, 0x9770), [])?
+    let sm_k = (LaneOpKind.SatUsMadd, LaneOpKind.SatUsMadd, LaneOpKind.SatAdd)
+    let t8: Vec<BirTypeNode> = [
+        .Simd { lane: .U8, width: 16 }, .Simd { lane: .I8, width: 16 },
+        .Simd { lane: .I16, width: 8 },
+    ]
+    let ug = ir_probe_unit(bin_dedup_wire(sm_k, t8, [0, 1], 2, x64, 0x9770), [])?
     ug.simd_isa = .Generic
     let irg = emit_fn_unit(ug)?
     assert std.text.count(irg, "declare <8 x i16> @llvm.sadd.sat.v8i16(") == 1
     assert std.text.count(irg, "call <8 x i16> @llvm.sadd.sat.v8i16(") == 3
 
-    let uv3 = ir_probe_unit(sat_usmadd_dedup_wire(16, x64, 0x9771), [])?
+    let t16: Vec<BirTypeNode> = [
+        .Simd { lane: .U8, width: 32 }, .Simd { lane: .I8, width: 32 },
+        .Simd { lane: .I16, width: 16 },
+    ]
+    let uv3 = ir_probe_unit(bin_dedup_wire(sm_k, t16, [0, 1], 2, x64, 0x9771), [])?
     uv3.simd_isa = .X86Avx2
     let irv3 = emit_fn_unit(uv3)?
     assert std.text.count(irv3, "declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(") == 1
@@ -1780,125 +1789,5 @@ test "sat_usmadd deduplicates shared decls and compiles cleanly across x86, arm6
             cc, "sm_wasm", wasm, ["-O3", "-msimd128"], emit_fn_unit(u_w)?,
         )?
         assert a_w.contains("i16x8.add_sat_s")
-    }
-}
-
-test "sat_usmadd host clang execution matches scalar saturating reference" {
-    provide { std.os.Libc } {
-        let cc = ir_judge_cc(); assert cc != ""
-        if std.os.windows() { return }
-        let host = ir_judge_host_target()
-        let dir = std.os.temp_dir("/tmp", "blood-simd-sat-usmadd-run")?
-        defer {
-            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
-        }
-        let h: str = "#include <stdint.h>\n"
-        h.push("extern void run_sm8(int16_t *, const uint8_t *, const int8_t *);\n")
-        h.push("extern void run_sm16(int16_t *, const uint8_t *, const int8_t *);\n")
-        h.push("typedef void (*sm_fn)(int16_t *, const uint8_t *, const int8_t *);\n")
-        h.push("static int16_t ref_sm(uint8_t a0, int8_t b0, uint8_t a1, int8_t b1) {\n")
-        h.push("  int32_t s = (int32_t)a0 * (int32_t)b0 + (int32_t)a1 * (int32_t)b1;\n")
-        h.push("  return s > 32767 ? 32767 : (s < -32768 ? -32768 : (int16_t)s);\n}\n")
-        h.push("static const uint8_t EA[32] = {\n")
-        h.push("  255,255, 255,255, 255,191, 254,255, 255,128, 255,129, 200,0, 255,0,\n")
-        h.push("  255,3,   255,127, 255,255, 128,128, 0,0,     1,2,     128,0, 127,128\n};\n")
-        h.push("static const int8_t EB[32] = {\n")
-        h.push("  127,127, -128,-128, 127,2, 127,2, -128,-1, -128,-1, -1,0, -56,0,\n")
-        h.push("  127,127, -128,-1,   127,-128, 1,-128, -128,127, 3,-4, -128,0, 127,-128\n};\n")
-        h.push("static int check_sm(sm_fn fn, int w) {\n")
-        h.push("  _Alignas(32) uint8_t a[32]; _Alignas(32) int8_t b[32];\n")
-        h.push("  _Alignas(32) int16_t out[16];\n")
-        h.push("  for (int off = 0; off + 2 * w <= 32; off += 16) {\n")
-        h.push("    for (int i = 0; i < 2 * w; i++) { a[i] = EA[off + i]; b[i] = EB[off + i]; }\n")
-        h.push("    fn(out, a, b);\n")
-        h.push("    for (int k = 0; k < w; k++)\n")
-        h.push("      if (out[k] != ref_sm(a[2*k], b[2*k], a[2*k+1], b[2*k+1])) return 1 + k;\n")
-        h.push("  }\n")
-        h.push("  uint32_t st = 0x9e3779b9u;\n")
-        h.push("  for (int t = 0; t < 128; t++) {\n")
-        h.push("    for (int i = 0; i < 2 * w; i++) {\n")
-        h.push("      st = st * 1664525u + 1013904223u; a[i] = (uint8_t)(st >> 24);\n")
-        h.push("      st = st * 1664525u + 1013904223u; b[i] = (int8_t)(uint8_t)(st >> 24);\n")
-        h.push("    }\n    fn(out, a, b);\n")
-        h.push("    for (int k = 0; k < w; k++)\n")
-        h.push("      if (out[k] != ref_sm(a[2*k], b[2*k], a[2*k+1], b[2*k+1])) return 32 + k;\n")
-        h.push("  }\n  return 0;\n}\n")
-        h.push("int main(void) {\n")
-        h.push("#if defined(REQUIRE_AVX2) && defined(__x86_64__)\n")
-        h.push("  __builtin_cpu_init();\n")
-        h.push("  if (!__builtin_cpu_supports(\"avx2\")) return 0;\n")
-        h.push("#elif defined(REQUIRE_V2) && defined(__x86_64__)\n")
-        h.push("  __builtin_cpu_init();\n")
-        h.push("  if (!(__builtin_cpu_supports(\"ssse3\") && __builtin_cpu_supports(\"sse4.2\")\n")
-        h.push("        && __builtin_cpu_supports(\"popcnt\"))) return 0;\n")
-        h.push("#endif\n")
-        h.push("  int e = check_sm(run_sm8, 8); if (e) return e;\n")
-        h.push("  e = check_sm(run_sm16, 16); if (e) return 64 + e;\n")
-        h.push("  return 0;\n}\n")
-        shard_test_write("$dir/main.c", h)?
-
-        let modes: Vec<(str, SimdIsa, TargetCpuAttrs, str)> = [
-            ("sw", .Generic, TargetCpuAttrs {}, ""),
-        ]
-        if std.os.host_cpu() is .X86_64 {
-            modes.push(("v2", .X86Ssse3, TargetCpuAttrs { cpu: "x86-64-v2" }, "-DREQUIRE_V2"))
-            modes.push(("v3", .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3" }, "-DREQUIRE_AVX2"))
-        } else if std.os.host_cpu() is .Aarch64 {
-            modes.push(("neon", .Neon, TargetCpuAttrs {}, ""))
-        }
-        for mi in 0..modes.len() {
-            let (mode, isa, attrs, def_flag) = modes[mi]
-            let main_obj = "$dir/main_${mode}.o"
-            let margs: Vec<str> = if def_flag != "" {
-                ["-O3", def_flag.clone(), "-c", "$dir/main.c", "-o", main_obj.clone()]
-            } else {
-                ["-O3", "-c", "$dir/main.c", "-o", main_obj.clone()]
-            }
-            dot_run_cc(cc, margs, "sat_usmadd main ($mode)")?
-            let link_args: Vec<str> = ["-O3", "-Wno-override-module", main_obj]
-            for w in [8u32, 16u32] {
-                let sid = 0x9780u64 + mi * 4u64 + (if w == 8 { 0u64 } else { 1u64 })
-                let u = ir_probe_unit(sat_usmadd_wire(.U8, .I8, .I16, w * 2, w, host, sid), [])?
-                u.target_attrs = attrs.clone()
-                u.simd_isa = isa
-                let ir = std.text.replace(
-                    emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0",
-                )
-                let sym = fn_symbol(tsym(sid))
-                let sty: str = ""
-                push_simd_mem_ty(mut sty, .I16, w)
-                let sret_out = render_sret_arg(sty, 16, .Blood, "%out")
-                let rest = "ptr readonly align 16 %a, ptr readonly align 16 %b"
-                ir.push("\ndefine void @run_sm${w}(ptr noalias nonnull align 16 %out, ${rest}) ")
-                ir.push("nounwind {\nentry:\n  call fastcc void ${sym}(${sret_out}, ${rest})\n")
-                ir.push("  ret void\n}\n")
-                let ll = "$dir/${mode}_${w}.ll"
-                let obj = "$dir/${mode}_${w}.o"
-                shard_test_write(ll, ir)?
-                let cargs: Vec<str> = if attrs.cpu.starts_with("x86-64-") {
-                    ["-O3", "-march=${attrs.cpu}", "-Wno-override-module",
-                        "-x", "ir", "-c", ll.clone(), "-o", obj.clone()]
-                } else {
-                    ["-O3", "-Wno-override-module",
-                        "-x", "ir", "-c", ll.clone(), "-o", obj.clone()]
-                }
-                dot_run_cc(cc, cargs, "sat_usmadd compile $mode $w")?
-                link_args.push(obj)
-            }
-            let bin = "$dir/run_${mode}"
-            link_args.push("-o"); link_args.push(bin.clone())
-            dot_run_cc(cc, link_args, "sat_usmadd link ($mode)")?
-            let run = provide { std.sys.SystemProcess } {
-                std.sys.Process.run_status(std.sys.command(bin))?
-            }
-            match run.status {
-                std.sys.Exit.Code { code: 0 } => ()
-                std.sys.Exit.Code { code } => {
-                    std.os.print("sat_usmadd run ($mode) exit=${code}\n")?
-                    assert false
-                }
-                _ => { std.os.print("sat_usmadd run ($mode) signaled\n")?; assert false }
-            }
-        }
     }
 }

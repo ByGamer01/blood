@@ -1322,27 +1322,33 @@ test "BIR VM eval_lane_op SatUsMadd covers 16/32 lanes, saturation edges, sign o
         assert eval_bits(got16[8 + i])? == want_hi[i]
     }
 
-    // Invalid dst, shapes, arity, and OOB fail with Gap without mutating heap or clock.
+    // Supply valid operand records matching each candidate width and check the exact Gap reason
+    // so an unrelated operand-shape failure cannot mask a missing guard.
+    let z16 = heap_put(mut h, Cell.Record { fields: Vec.filled(16u64, Val.Bits { bits: 1 }) })
+    let z8 = heap_put(mut h, Cell.Record { fields: Vec.filled(8u64, Val.Bits { bits: 1 }) })
+    let z64 = heap_put(mut h, Cell.Record { fields: Vec.filled(64u64, Val.Bits { bits: 1 }) })
+    let f_bad = place_test_frame(move [z16, z8, Val.Unit, z64], move [])
     let cells0 = h.cells.len()
     let (steps0, allocs0, bytes0, hbytes0) = (clk.steps, clk.allocs, clk.bytes, clk.heap_bytes)
-    let f_bad = place_test_frame(move [Val.Unit, Val.Unit, Val.Unit], move [])
-    let gaps: Vec<(Option<u32>, u32, Vec<u32>)> = [
-        (.None, 8u32, [0u32, 1u32]),
-        (.Some(99u32), 8u32, [0u32, 1u32]),
-        (.Some(2u32), 10u32, [0u32, 1u32]),
-        (.Some(2u32), 11u32, [0u32, 1u32]),
-        (.Some(2u32), 12u32, [0u32, 1u32]),
-        (.Some(2u32), 13u32, [0u32, 1u32]),
-        (.Some(2u32), 8u32, [0u32]),
-        (.Some(2u32), 8u32, [0u32, 1u32, 0u32]),
+    let bad_ty = "expects simd<i16, 8|16>"
+    let gaps: Vec<(Option<u32>, u32, Vec<u32>, str)> = [
+        (.None, 8u32, [0u32, 0u32], "missing dst"),
+        (.Some(99u32), 8u32, [0u32, 0u32], "register outside frame"),
+        (.Some(2u32), 10u32, [1u32, 1u32], bad_ty.clone()),
+        (.Some(2u32), 11u32, [3u32, 3u32], bad_ty.clone()),
+        (.Some(2u32), 12u32, [0u32, 0u32], bad_ty.clone()),
+        (.Some(2u32), 13u32, [0u32, 0u32], bad_ty.clone()),
+        (.Some(2u32), 8u32, [0u32], "missing arg"),
+        (.Some(2u32), 8u32, [0u32, 0u32, 0u32], "expects 2 args, got 3"),
+        (.Some(2u32), 9u32, [0u32, 0u32], "lane width mismatch: expected 32, got 16"),
     ]
-    for (gdst, gty, gargs) in gaps {
+    for (gdst, gty, gargs, needle) in gaps {
         assert try {
             eval_lane_op(
                 m, gdst, gty, .SatUsMadd, gargs, Option.None, .Proved, mut f_bad, mut h, mut clk,
             )?
             false
-        } catch { Gap { .. } => true, Trap { .. } => false }
+        } catch { Gap { what } => what.contains(needle), Trap { .. } => false }
         assert h.cells.len() == cells0 && clk.steps == steps0 && clk.allocs == allocs0
             && clk.bytes == bytes0 && clk.heap_bytes == hbytes0
     }
