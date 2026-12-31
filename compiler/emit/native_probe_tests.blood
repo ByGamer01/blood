@@ -1194,8 +1194,8 @@ priv fn npt_expect_ext_refused(
         let _ = emit_native_objs(plan, mut disk)?
         ""
     } catch {
-        blood.drive_core.IoFailed { path, .. } => path.clone()
-        NativeFault.Cc { stderr, .. } => stderr.clone()
+        blood.drive_core.IoFailed { code, .. } => "iofailed:$code"
+        NativeFault.Cc { exit, stderr, .. } => if exit == 2u32 { stderr.clone() } else { "cc:$exit" }
         NativeFault.Spawn { path, .. } => "spawn:$path"
         NativeFault.Io { code, path, .. } => "io:$code:$path"
         NotFound {} => "notfound"
@@ -1866,7 +1866,7 @@ priv fn npt_assert_stale_dt0_rejected(
     src_path: str,
     hdr_path: str,
     mut disk: blood.drive_core.Disk,
-) needs { std.os.Libc } fails { std.os.Errno, NotFound, blood.drive_core.IoFailed } {
+) needs { std.os.Libc } fails { std.os.Errno, NotFound, blood.drive_core.IoFailed, NativeExternalRefusal } {
     std.os.mkdir_all(plan.objs_dir.clone())?
     let src_abs = np_lexical_abs_preserve_case(src_path)
     let hdr_abs = np_lexical_abs_preserve_case(hdr_path)
