@@ -135,7 +135,7 @@ pub fn PublicKey.to_xy(pk: PublicKey) -> [u8; 64] {
 }
 
 /// Returns the 65-byte SEC 1 uncompressed point encoding (`0x04 || x || y`).
-pub fn PublicKey.to_sec1_uncompressed(pk: PublicKey) -> [u8; 65] {
+pub fn PublicKey.to_uncompressed(pk: PublicKey) -> [u8; 65] {
     let out: [u8; 65] = [0u8; 65]
     out[0] = 0x04u8
     let _ = std.slice.copy_bytes(mut out[1..65], pk.xy)

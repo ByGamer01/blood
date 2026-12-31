@@ -382,7 +382,7 @@ test "p256 key validation, OpenSSL public key vector, sign/verify, and error cas
         assert show_str(sk) == "<REDACTED>"
 
         let pk = sk.public_key()?
-        assert pk.to_sec1_uncompressed() == want_sec1.view_of()
+        assert pk.to_uncompressed() == want_sec1.view_of()
         let pk_u = crypto.p256.PublicKey.from_uncompressed(want_sec1.view_of())?
         let pk_xy = crypto.p256.PublicKey.from_xy(want_sec1.view_of()[1..33], want_sec1.view_of()[33..65])?
         assert pk == pk_u
@@ -467,7 +467,7 @@ test "p384 key validation, OpenSSL public key vector, sign/verify, and error cas
         assert show_str(sk) == "<REDACTED>"
 
         let pk = sk.public_key()?
-        assert pk.to_sec1_uncompressed() == want_sec1.view_of()
+        assert pk.to_uncompressed() == want_sec1.view_of()
         let pk_u = crypto.p384.PublicKey.from_uncompressed(want_sec1.view_of())?
         let pk_xy = crypto.p384.PublicKey.from_xy(want_sec1.view_of()[1..49], want_sec1.view_of()[49..97])?
         assert pk == pk_u
