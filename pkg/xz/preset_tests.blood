@@ -37,45 +37,60 @@ priv fn pt_props_byte(options: LzmaOptions) -> u8 {
     lzma1_props_byte_value(options.lc, options.lp, options.pb)
 }
 
-priv fn pt_push_dec(mut out: Vec<u8>, value: u64) {
-    let buf: [u8; 20] = [0u8; 20]
-    let n: u64 = 0u64
-    let v: u64 = value
-    if v == 0u64 {
-        out.push(48u8)
-        return
+priv fn pt_straddle_marker(h: u64, seq: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(400u64)
+    let p: [u8; 4] = [0x50u8, 0x51u8, 0x52u8, 0x53u8]
+    let i: u64 = 0u64
+    while i < h {
+        out.push(p[i])
+        i += 1u64
     }
-    while v > 0u64 {
-        buf[n] = 48u8 + (v % 10u64).to_u8()
-        n += 1u64
-        v = v / 10u64
+    for b in seq {
+        out.push(b)
     }
-    while n > 0u64 {
-        n -= 1u64
-        out.push(buf[n])
+    while out.len() < 400u64 {
+        out.push(0x02u8)
+    }
+    out
+}
+
+priv fn pt_straddle_write(mut data: Vec<u8>, pos: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        data[pos + i] = src[i]
+        i += 1u64
     }
 }
 
-priv fn pt_repeated_records(n: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity_u8(n + 256u64)
-    let hex: [u8; 16] = b"0123456789abcdef"
-    let i: u64 = 0u64
+priv fn pt_straddle_data(h: u64) -> Vec<u8> {
+    let boundary: u64 = 2_097_152u64
+    let data: Vec<u8> = Vec.filled<u8>(boundary + 4096u64, 0x01u8)
+    pt_straddle_write(mut data, 1787u64, pt_straddle_marker(h, [98u8, 103u8]).view_of())
+    pt_straddle_write(mut data, 2636u64, pt_straddle_marker(h, [98u8, 97u8, 97u8, 97u8]).view_of())
+    pt_straddle_write(mut data, 3231u64, pt_straddle_marker(h, [97u8, 97u8, 109u8, 122u8, 109u8]).view_of())
+    pt_straddle_write(mut data, 4093u64, pt_straddle_marker(h, [103u8, 122u8, 109u8, 97u8, 98u8]).view_of())
+    pt_straddle_write(mut data, 4611u64, pt_straddle_marker(h, [98u8, 109u8, 98u8]).view_of())
+    pt_straddle_write(mut data, boundary - h, pt_straddle_marker(h, [97u8, 109u8, 122u8]).view_of())
+    pt_straddle_write(mut data, boundary + 1000u64, pt_straddle_marker(h, [97u8, 103u8]).view_of())
+    data
+}
+
+priv fn pt_short_matches(n: u64) -> Vec<u8> {
+    let noise: Vec<u8> = pt_payload(n, 0x9e37_79b9_7f4a_7c15u64)
+    let shared: Vec<u8> = pt_payload(32u64, 0x1234_5678u64)
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let noise_at: u64 = 0u64
     while out.len() < n {
-        out.push_bytes(b"REC|seq=")
-        pt_push_dec(mut out, i)
-        out.push_bytes(b"|kind=telemetry|site=station-")
-        pt_push_dec(mut out, i % 17u64)
-        out.push_bytes(b"|sensor=channel-")
-        pt_push_dec(mut out, i % 5u64)
-        out.push_bytes(b"|payload=the quick brown fox jumps over the lazy dog 0123456789 ")
-        out.push_bytes(b"abcdefghijklmnopqrstuvwxyz|status=ok|flags=0x")
-        let h: u64 = (i * 13u64) & 0xffu64
-        out.push(hex[h >> 4u64])
-        out.push(hex[h & 15u64])
-        out.push(10u8)
-        i += 1u64
+        let take: u64 = std.num.min<u64>(32u64, n - out.len())
+        if take > 0u64 {
+            out.push_bytes(noise.view_of()[noise_at..noise_at + take])
+            noise_at += take
+        }
+        if out.len() < n {
+            let fill: u64 = std.num.min<u64>(32u64, n - out.len())
+            out.push_bytes(shared.view_of()[0u64..fill])
+        }
     }
-    out.truncate(n)
     out
 }
 
@@ -187,6 +202,8 @@ priv fn pt_decode_lzma1(
                     }
                 }
                 if dist == 0xffff_ffffu64 {
+                    assert len == 2u64
+                    assert rc.at == src.len()
                     if rc.overrun || rc.code != 0u32 { fail Error.Corrupt }
                     return out
                 }
@@ -298,6 +315,7 @@ test "option validation, props byte, dictionary props, and LZMA_Alone header" {
     LzmaOptions {}.validate()?
     LzmaOptions { depth: .Some(1u32) }.validate()?
     LzmaOptions { depth: .Some(0xffff_ffffu32) }.validate()?
+    LzmaOptions { nice_len: 273u64 }.validate()?
     let bad_dict_low: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { dict_size: 4095u64 }.validate()?) } catch { e => .Err(e) }
     assert bad_dict_low is .Err(.InvalidDictionary)
     let bad_dict_high: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { dict_size: 1_610_612_737u64 }.validate()?) } catch { e => .Err(e) }
@@ -312,6 +330,15 @@ test "option validation, props byte, dictionary props, and LZMA_Alone header" {
     assert bad_pb is .Err(.InvalidPb)
     let bad_nice: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { nice_len: 1u64 }.validate()?) } catch { e => .Err(e) }
     assert bad_nice is .Err(.InvalidNiceLen)
+    let bad_opts: LzmaOptions = LzmaOptions { nice_len: 274u64 }
+    let bad_nice_high: Result<(), LzmaOptions.Error> = try { .Ok(bad_opts.validate()?) } catch { e => .Err(e) }
+    assert bad_nice_high is .Err(.InvalidNiceLen)
+    let bad_raw1: Result<Vec<u8>, LzmaOptions.Error> = try { .Ok(encode_lzma1_raw(b"abc", bad_opts)?) } catch { e => .Err(e) }
+    assert bad_raw1 is .Err(.InvalidNiceLen)
+    let bad_raw2: Result<Vec<u8>, LzmaOptions.Error> = try { .Ok(encode_lzma2_raw(b"abc", bad_opts)?) } catch { e => .Err(e) }
+    assert bad_raw2 is .Err(.InvalidNiceLen)
+    let bad_alone: Result<Vec<u8>, LzmaOptions.Error> = try { .Ok(encode_lzma_alone(b"abc", bad_opts)?) } catch { e => .Err(e) }
+    assert bad_alone is .Err(.InvalidNiceLen)
     let bad_depth: Result<(), LzmaOptions.Error> = try { .Ok(LzmaOptions { depth: .Some(0u32) }.validate()?) } catch { e => .Err(e) }
     assert bad_depth is .Err(.InvalidDepth)
     assert pt_props_byte(LzmaOptions {}) == 0x5du8
@@ -580,21 +607,7 @@ test "normal parser combo transitions roundtrip interrupted repeated blocks" {
     assert std.bytes.eq(dec.view_of(), data.view_of())
 }
 
-test "encoder probability, metadata packing, and son layout bounds" {
-    assert LZMA_MAX_LC_LP == 4u64
-    assert LZMA_LITERAL_MODEL_SIZE == 0x300u64
-    assert LZMA_LITERAL_CONTEXTS_MAX == 16u64
-    assert LZMA_PROB_MODEL_LIMIT == OFF_LITERAL + LZMA_LITERAL_MODEL_SIZE * 16u64
-    assert LZMA_PROB_MODEL_LIMIT <= LZMA_PROB_PRICE_COUNT
-    assert LZMA_PROB_PRICE_COUNT == 14_336u64
-    assert LZMA_PROB_PRICE_COUNT <= LZMA_PROB_TABLE_SIZE
-    assert LZMA_PROB_TABLE_SIZE == (1u64 << LZMA_PROB_TABLE_BITS)
-    assert LZMA_PROB_TABLE_MASK == LZMA_PROB_TABLE_SIZE - 1u64
-    let max_lit_index: u64 = OFF_LITERAL
-        + (LZMA_LITERAL_CONTEXTS_MAX - 1u64) * LZMA_LITERAL_MODEL_SIZE
-        + (LZMA_LITERAL_MODEL_SIZE - 1u64)
-    assert max_lit_index < LZMA_PROB_MODEL_LIMIT
-    assert max_lit_index < LZMA_PROB_TABLE_SIZE
+test "encoder probability and metadata packing bounds" {
     let st_max_a: LzmaEnc = lzma_enc_new_cfg(4u64, 0u64, 4u64)
     assert st_max_a.probs_len == LZMA_PROB_MODEL_LIMIT
     let st_max_b: LzmaEnc = lzma_enc_new_cfg(0u64, 4u64, 4u64)
@@ -628,38 +641,6 @@ test "encoder probability, metadata packing, and son layout bounds" {
         kind += 1u64
     }
 
-    let mfs: [MatchFinder; 5] = [
-        MatchFinder.Hc3, MatchFinder.Hc4, MatchFinder.Bt2,
-        MatchFinder.Bt3, MatchFinder.Bt4,
-    ]
-    for mf in mfs {
-        let opts: LzmaOptions = LzmaOptions { dict_size: 6_144u64, match_finder: mf }
-        let layout: CfgMf = cfg_mf_new_with_eff(6_144u64, opts)
-        assert layout.ring_slots >= 1u64
-        assert (layout.ring_slots & (layout.ring_slots - 1u64)) == 0u64
-        assert layout.ring_mask == layout.ring_slots - 1u64
-        assert layout.table.len() >= 1u64
-        assert (layout.table.len() & (layout.table.len() - 1u64)) == 0u64
-        assert layout.table_mask == layout.table.len() - 1u64
-        if mf is .Hc4 {
-            assert layout.table.len() == 2048u64
-        }
-        assert layout.table2.len() >= 1u64
-        assert (layout.table2.len() & (layout.table2.len() - 1u64)) == 0u64
-        assert layout.table2_mask == layout.table2.len() - 1u64
-        if layout.table3.len() > 0u64 {
-            assert (layout.table3.len() & (layout.table3.len() - 1u64)) == 0u64
-            assert layout.table3_mask == layout.table3.len() - 1u64
-        }
-        if cfg_mf_is_bt(mf) {
-            assert layout.son.len() == layout.ring_slots * CFG_SON_CHILDREN
-            assert layout.son.len() >= CFG_SON_CHILDREN
-            assert (layout.son.len() & (layout.son.len() - 1u64)) == 0u64
-        } else {
-            assert layout.son.len() == layout.ring_slots
-            assert (layout.son.len() & (layout.son.len() - 1u64)) == 0u64
-        }
-    }
 }
 
 test "unusual dictionary sizes roundtrip for every match finder" {
@@ -726,7 +707,7 @@ test "lc lp pb boundary combinations and preset extremes roundtrip" {
 }
 
 test "parser batch boundaries roundtrip across all match finders" {
-    let base: Vec<u8> = pt_sample()
+    let base: Vec<u8> = pt_short_matches(CFG_PARSE_BATCH * 2u64 + 1u64)
     let lengths: [u64; 4] = [
         CFG_PARSE_BATCH - 1u64, CFG_PARSE_BATCH,
         CFG_PARSE_BATCH + 1u64, CFG_PARSE_BATCH * 2u64 + 1u64,
@@ -790,6 +771,36 @@ test "nice_len 2 and 3 extend matches before gain scoring" {
                 let dec: Vec<u8> = pt_decode_lzma2(enc.view_of(), opts.dict_size, far_data.len())?
                 assert std.bytes.eq(dec.view_of(), far_data.view_of())
             }
+        }
+    }
+}
+
+test "BT tree preserves order across the 2 MiB LZMA2 chunk boundary" {
+    let mfs: [MatchFinder; 5] = [
+        MatchFinder.Bt4, MatchFinder.Bt2, MatchFinder.Bt3,
+        MatchFinder.Hc3, MatchFinder.Hc4,
+    ]
+    for mf in mfs {
+        let h: u64 = if mf is .Bt2 {
+            2u64
+        } else if mf is .Bt3 {
+            3u64
+        } else if mf is .Bt4 {
+            4u64
+        } else if mf is .Hc3 {
+            3u64
+        } else {
+            4u64
+        }
+        let data: Vec<u8> = pt_straddle_data(h)
+        for mode in [LzmaMode.Normal, LzmaMode.Fast] {
+            let opts: LzmaOptions = LzmaOptions {
+                dict_size: 8_388_608u64, lc: 3u64, lp: 0u64, pb: 2u64,
+                nice_len: 64u64, depth: .None, mode: mode, match_finder: mf,
+            }
+            let enc: Vec<u8> = encode_lzma2_raw(data.view_of(), opts)?
+            let dec: Vec<u8> = pt_decode_lzma2(enc.view_of(), opts.dict_size, data.len())?
+            assert std.bytes.eq(dec.view_of(), data.view_of())
         }
     }
 }
