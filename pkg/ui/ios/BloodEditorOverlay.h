@@ -34,12 +34,15 @@ NS_ASSUME_NONNULL_BEGIN
            markedFrom:(uint32_t)markedFrom
              markedTo:(uint32_t)markedTo
              isSecret:(BOOL)isSecret;
-/// Called when the user presses Return on a single-line field (`returnKey` is
-/// `BLOOD_IOS_RETURN_KEY_*`). Multiline `UITextView` inserts newlines instead.
+/// Called when the user presses Return on a single-line field with no active
+/// marked IME text (`returnKey` is `BLOOD_IOS_RETURN_KEY_*`). Resigns first
+/// responder afterward if the same editor remains active. Multiline
+/// `UITextView` inserts newlines instead.
 - (void)editorOverlay:(BloodEditorOverlay *)overlay
           didSubmitId:(uint64_t)editorId
             returnKey:(uint8_t)returnKey;
-/// Called when a multiline `UITextView`'s fitted content height changes by >= 0.5 pt.
+/// Called after a user edit in a multiline `UITextView` when its fitted
+/// content height changes by >= 0.5 pt.
 - (void)editorOverlay:(BloodEditorOverlay *)overlay
       didChangeHeight:(CGFloat)height
                 forId:(uint64_t)editorId;
@@ -48,6 +51,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)editorOverlay:(BloodEditorOverlay *)overlay
      didTriggerAction:(uint32_t)action
                 forId:(uint64_t)editorId;
+/// Reports readiness transitions matching `BLOOD_IOS_EV_EDITOR_READY`: the
+/// active field id when visible, or 0 when an active inline editor becomes
+/// clipped out.
 - (void)editorOverlay:(BloodEditorOverlay *)overlay didBecomeReadyForId:(uint64_t)editorId;
 - (void)editorOverlay:(BloodEditorOverlay *)overlay didDismissId:(uint64_t)editorId;
 @end
@@ -62,7 +68,8 @@ NS_ASSUME_NONNULL_BEGIN
 ///   UTF-16 length before setting `selectedTextRange`.
 /// - `maxBytes` is enforced in UTF-8 bytes (including `maxBytes == 0`, which
 ///   permits only the empty string); committed IME text exceeding `maxBytes` is
-///   truncated to a valid UTF-8/UTF-16 prefix before emitting.
+///   clamped to a valid UTF-8 prefix via `ui_utf8_clamp` before emitting, and
+///   replacements containing unpaired surrogates are rejected.
 /// - `contentType` maps common names (`username`, `password`, `newPassword`,
 ///   `oneTimeCode`, `emailAddress`/`email`, `url`, `name`, `telephoneNumber`)
 ///   to UIKit `UITextContentType` constants and passes other non-empty strings

@@ -111,6 +111,7 @@ typedef NSString * UISheetPresentationControllerDetentIdentifier;
 @interface UIAlertController : NSObject @end
 @interface NSLayoutConstraint : NSObject
 @property(nonatomic, getter=isActive) BOOL active;
+@property(nonatomic) UILayoutPriority priority;
 + (void)activateConstraints:(NSArray<NSLayoutConstraint *> *)cs;
 @end
 @interface NSLayoutAnchor : NSObject
@@ -251,6 +252,8 @@ typedef NSString * UISheetPresentationControllerDetentIdentifier;
 @property(nonatomic) UITextAutocapitalizationType autocapitalizationType;
 @property(nonatomic) UITextAutocorrectionType autocorrectionType;
 @property(nonatomic) UITextSpellCheckingType spellCheckingType;
+@property(nonatomic) UITextSmartQuotesType smartQuotesType;
+@property(nonatomic) UITextSmartDashesType smartDashesType;
 @property(nonatomic, getter=isSecureTextEntry) BOOL secureTextEntry;
 @property(nonatomic) CGFloat stubFitHeight;
 - (CGSize)sizeThatFits:(CGSize)sz;
@@ -372,6 +375,9 @@ void BloodApplyGlassEffect(UIVisualEffectView *v, uint8_t s, uint8_t a, BOOL ht,
 - (NSInteger)offsetFromPosition:(UITextPosition *)a toPosition:(UITextPosition *)b { return b.off - a.off; }
 - (UITextPosition *)positionFromPosition:(UITextPosition *)p offset:(NSInteger)o { UITextPosition *r = [UITextPosition new]; r.off = p.off + o; return r; }
 - (UITextRange *)textRangeFromPosition:(UITextPosition *)a toPosition:(UITextPosition *)b { UITextRange *r = [UITextRange new]; r.start = a; r.end = b; return r; }
+// Mirror UIKit: UITextField drops selectedTextRange while unfocused and moves caret to end on focus.
+- (void)setSelectedTextRange:(UITextRange *)r { if (self.isFirstResponder) _selectedTextRange = r; }
+- (BOOL)becomeFirstResponder { BOOL ok = [super becomeFirstResponder]; UITextPosition *end = [self positionFromPosition:_beginningOfDocument offset:(NSInteger)_text.length]; _selectedTextRange = [self textRangeFromPosition:end toPosition:end]; return ok; }
 - (void)addTarget:(id)t action:(SEL)a forControlEvents:(UIControlEvents)ev { (void)ev; _editTarget = t; _editAction = a; }
 @end
 @implementation UITextView
@@ -390,7 +396,7 @@ void BloodApplyGlassEffect(UIVisualEffectView *v, uint8_t s, uint8_t a, BOOL ht,
 @property(nonatomic) BOOL hasMarked, lastSecret, dismissOnChange;
 @property(nonatomic) uint8_t lastReturnKey;
 @property(nonatomic) CGFloat lastHeight;
-@property(nonatomic) uint64_t lastDismissId;
+@property(nonatomic) uint64_t lastDismissId, lastReadyId;
 @end
 @implementation EditorSpy
 - (void)editorOverlay:(BloodEditorOverlay *)o didChangeText:(NSString *)t forId:(uint64_t)eid revision:(uint64_t)rev selectionFrom:(uint32_t)sf selectionTo:(uint32_t)st hasMarked:(BOOL)hm markedFrom:(uint32_t)mf markedTo:(uint32_t)mt isSecret:(BOOL)sec {
@@ -401,7 +407,7 @@ void BloodApplyGlassEffect(UIVisualEffectView *v, uint8_t s, uint8_t a, BOOL ht,
 - (void)editorOverlay:(BloodEditorOverlay *)o didSubmitId:(uint64_t)eid returnKey:(uint8_t)rk { (void)o;(void)eid; _submits++; _lastReturnKey = rk; }
 - (void)editorOverlay:(BloodEditorOverlay *)o didChangeHeight:(CGFloat)h forId:(uint64_t)eid { (void)o;(void)eid; _heights++; _lastHeight = h; }
 - (void)editorOverlay:(BloodEditorOverlay *)o didTriggerAction:(uint32_t)a forId:(uint64_t)eid { (void)o;(void)eid; _actions++; _lastAction = a; }
-- (void)editorOverlay:(BloodEditorOverlay *)o didBecomeReadyForId:(uint64_t)eid { (void)o;(void)eid; _readies++; }
+- (void)editorOverlay:(BloodEditorOverlay *)o didBecomeReadyForId:(uint64_t)eid { (void)o; _readies++; _lastReadyId = eid; }
 - (void)editorOverlay:(BloodEditorOverlay *)o didDismissId:(uint64_t)eid { (void)o; _dismisses++; _lastDismissId = eid; }
 @end
 
@@ -462,15 +468,48 @@ int main(void) {
         #pragma clang diagnostic pop
         assert([spy.lastText isEqualToString:@"ab"] && [tf.text isEqualToString:@"ab"]);
 
+        // Unpaired surrogate is rejected (lengthOfBytesUsingEncoding: returns 0).
+        unichar lone = 0xD800;
+        NSString *badSurr = [NSString stringWithCharacters:&lone length:1];
+        assert(![tf.delegate textField:tf shouldChangeCharactersInRange:NSMakeRange(0, 0) replacementString:badSurr]);
+
         // maxBytes = 0 allows only empty string (not unlimited).
         ed.revision = 2; ed.maxBytes = 0; ed.text = @"";
         [ov applyEditor:ed inLayoutPass:NO];
         assert(![tf.delegate textField:tf shouldChangeCharactersInRange:NSMakeRange(0, 0) replacementString:@"x"]);
         assert([tf.delegate textField:tf shouldChangeCharactersInRange:NSMakeRange(0, 0) replacementString:@""]);
 
-        // Submit passes returnKey.
+        // Submit is suppressed during active IME marked text, otherwise passes returnKey.
+        tf.markedTextRange = [tf textRangeFromPosition:tf.beginningOfDocument toPosition:tf.beginningOfDocument];
+        assert(![tf.delegate textFieldShouldReturn:tf] && spy.submits == 0);
+        tf.markedTextRange = nil;
         [tf.delegate textFieldShouldReturn:tf];
         assert(spy.submits == 1 && spy.lastReturnKey == BLOOD_IOS_RETURN_KEY_SEND);
+
+        // First-focus caret survives becomeFirstResponder (not reset to end of "hello").
+        [ov applyEditor:nil inLayoutPass:NO];
+        BloodEditorSync *mid = [BloodEditorSync new];
+        mid.editorId = 10; mid.revision = 1; mid.rect = CGRectMake(0, 0, 200, 40);
+        mid.fontPt = 16.0f; mid.maxBytes = 32; mid.text = @"hello";
+        mid.selectionFromUtf16 = 2; mid.selectionToUtf16 = 2;
+        [ov applyEditor:mid inLayoutPass:NO];
+        assert(tf.isFirstResponder && tf.selectedTextRange.start.off == 2 && tf.selectedTextRange.end.off == 2);
+
+        // Clipped -> visible -> clipped readiness transitions with unchanged id.
+        [ov applyEditor:nil inLayoutPass:NO];
+        int r0 = spy.readies;
+        BloodEditorSync *cl = [BloodEditorSync new];
+        cl.editorId = 7; cl.revision = 1; cl.rect = CGRectMake(10, 10, 100, 40);
+        cl.hasClip = YES; cl.clipRect = CGRectZero;
+        cl.fontPt = 16.0f; cl.maxBytes = 32; cl.text = @"x";
+        [ov applyEditor:cl inLayoutPass:NO];
+        assert(spy.readies == r0); // clipped out -> does not report ready 7
+        cl.clipRect = CGRectMake(0, 0, 200, 200);
+        [ov applyEditor:cl inLayoutPass:NO];
+        assert(spy.readies == r0 + 1 && spy.lastReadyId == 7u);
+        cl.clipRect = CGRectMake(300, 300, 10, 10); // disjoint clip -> clipped out
+        [ov applyEditor:cl inLayoutPass:NO];
+        assert(spy.readies == r0 + 2 && spy.lastReadyId == 0u);
 
         // 3. Secret + multiline still routes through BloodTextField; suspendForBackground clears & dismisses.
         BloodEditorSync *sec = [BloodEditorSync new];
@@ -479,6 +518,14 @@ int main(void) {
         sec.flags = BLOOD_IOS_EDITOR_FLAG_SECRET | BLOOD_IOS_EDITOR_FLAG_MULTILINE;
         [ov applyEditor:sec inLayoutPass:NO];
         assert(ov.isSecret && [ov.activeAccessibilityElement isKindOfClass:BloodTextField.class]);
+        // Show-password toggle: clearing SECRET at the same id and revision preserves text.
+        sec.flags = 0;
+        [ov applyEditor:sec inLayoutPass:NO];
+        assert(!ov.isSecret && [tf.text isEqualToString:@"topsecret"]);
+        assert(tf.smartInsertDeleteType == UITextSmartInsertDeleteTypeDefault);
+        sec.flags = BLOOD_IOS_EDITOR_FLAG_SECRET;
+        [ov applyEditor:sec inLayoutPass:NO];
+        assert(ov.isSecret && [tf.text isEqualToString:@"topsecret"]);
         int changesBefore = spy.changes;
         [ov suspendForBackground];
         assert(!ov.isActive && spy.lastDismissId == 2 && spy.changes == changesBefore);

@@ -1,5 +1,6 @@
 #import "BloodEditorOverlay.h"
 #import <QuartzCore/QuartzCore.h>
+#include "../ui_ime.h"
 #include <math.h>
 
 #if defined(__IPHONE_26_0) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_26_0
@@ -72,37 +73,23 @@ static inline bool rgba_eq(BloodIosRgba8 a, BloodIosRgba8 b) {
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
 }
 
+static bool utf8_fits(NSString *s, uint32_t maxBytes) {
+    if (s.length == 0u) return true;
+    // lengthOfBytesUsingEncoding: returns 0 when s contains an unpaired surrogate.
+    NSUInteger n = [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    return n > 0u && n <= (NSUInteger)maxBytes;
+}
+
 static NSString *truncate_utf8(NSString *s, uint32_t maxBytes) {
     if (maxBytes == 0u || s.length == 0u) return @"";
-    NSUInteger total = [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    if (total > 0u && total <= (NSUInteger)maxBytes) return s;
-    NSUInteger len = s.length;
-    NSUInteger used = 0u;
-    NSUInteger i = 0u;
-    while (i < len) {
-        unichar ch = [s characterAtIndex:i];
-        NSUInteger step = 1u;
-        NSUInteger bytes = 1u;
-        if (ch >= 0xD800u && ch <= 0xDBFFu && i + 1u < len) {
-            unichar lo = [s characterAtIndex:i + 1u];
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                step = 2u;
-                bytes = 4u;
-            } else {
-                break;
-            }
-        } else if (ch >= 0xD800u && ch <= 0xDFFFu) {
-            break;
-        } else if (ch >= 0x0800u) {
-            bytes = 3u;
-        } else if (ch >= 0x0080u) {
-            bytes = 2u;
-        }
-        if (bytes > (NSUInteger)maxBytes - used) break;
-        used += bytes;
-        i += step;
+    NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+    if (!data) {
+        data = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+        if (!data) return @"";
     }
-    return [s substringToIndex:i];
+    size_t keep = ui_utf8_clamp((const uint8_t *)data.bytes, (size_t)data.length, (size_t)maxBytes);
+    if (keep == 0u) return @"";
+    return [[NSString alloc] initWithBytes:data.bytes length:keep encoding:NSUTF8StringEncoding] ?: @"";
 }
 
 static void read_text_input_ranges(id<UITextInput> input,
@@ -180,6 +167,7 @@ static void set_text_input_selection(id<UITextInput> input,
         }
 #endif
     } else {
+        self.smartInsertDeleteType = UITextSmartInsertDeleteTypeDefault;
         self.inlinePredictionType = UITextInlinePredictionTypeDefault;
 #if BLOOD_IOS_HAS_WRITING_TOOLS_SDK
         if (@available(iOS 18.0, *)) {
@@ -259,6 +247,7 @@ static void set_text_input_selection(id<UITextInput> input,
     BOOL _isSecret;
     BOOL _isAccessoryBar;
     BOOL _isMultiline;
+    BOOL _isClippedOut;
     BOOL _applying;
     BOOL _pendingFocus;
     BOOL _endingEditing;
@@ -302,8 +291,12 @@ static void set_text_input_selection(id<UITextInput> input,
     btn.translatesAutoresizingMaskIntoConstraints = NO;
     btn.accessibilityLabel = label;
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    // Keep width just below required so hiding an arranged subview in UIStackView
+    // (which installs a required 0-width constraint) does not conflict.
+    NSLayoutConstraint *w = [btn.widthAnchor constraintEqualToConstant:44.0];
+    w.priority = UILayoutPriorityRequired - 1.0f;
     [NSLayoutConstraint activateConstraints:@[
-        [btn.widthAnchor constraintEqualToConstant:44.0],
+        w,
         [btn.heightAnchor constraintEqualToConstant:44.0],
     ]];
     return btn;
@@ -587,6 +580,7 @@ static void set_text_input_selection(id<UITextInput> input,
     _isSecret = NO;
     _isAccessoryBar = NO;
     _isMultiline = NO;
+    _isClippedOut = NO;
     _pendingFocus = NO;
     _endingEditing = NO;
     _lastReportedHeight = 0.0;
@@ -632,7 +626,8 @@ static void set_text_input_selection(id<UITextInput> input,
     UIView *prevResponder = [self activeResponderView];
     UIView *targetResponder = isAccessory ? _numericField : (isMultiline ? (UIView *)_textView : (UIView *)_textField);
     BOOL responderChanged = (targetResponder != prevResponder);
-    BOOL syncText = idChanged || revChanged || responderChanged;
+    BOOL syncText = idChanged || revChanged || responderChanged || secretChanged;
+    BOOL clippedOut = NO;
 
     _applying = YES;
     if (_isSecret && (idChanged || !isSecret || responderChanged)) {
@@ -714,7 +709,9 @@ static void set_text_input_selection(id<UITextInput> input,
     } else {
         _numericBar.hidden = YES;
         CGRect rect = editor.rect;
-        BOOL clippedOut = editor.hasClip && (editor.clipRect.size.width <= 0.0 || editor.clipRect.size.height <= 0.0);
+        clippedOut = editor.hasClip && (editor.clipRect.size.width <= 0.0 ||
+                                        editor.clipRect.size.height <= 0.0 ||
+                                        CGRectIsEmpty(CGRectIntersection(rect, editor.clipRect)));
         CGRect clip = clippedOut ? CGRectZero : (editor.hasClip ? editor.clipRect : rect);
         _clipView.hidden = clippedOut;
         if (!CGRectEqualToRect(_clipView.frame, clip)) {
@@ -742,6 +739,8 @@ static void set_text_input_selection(id<UITextInput> input,
             _textView.autocapitalizationType = cap;
             _textView.autocorrectionType = autocorrect ? UITextAutocorrectionTypeYes : UITextAutocorrectionTypeNo;
             _textView.spellCheckingType = autocorrect ? UITextSpellCheckingTypeYes : UITextSpellCheckingTypeNo;
+            _textView.smartQuotesType = autocorrect ? UITextSmartQuotesTypeDefault : UITextSmartQuotesTypeNo;
+            _textView.smartDashesType = autocorrect ? UITextSmartDashesTypeDefault : UITextSmartDashesTypeNo;
             _textView.secureTextEntry = NO;
             if (tvTraitsChanged && _textView.isFirstResponder) {
                 [_textView reloadInputViews];
@@ -816,33 +815,38 @@ static void set_text_input_selection(id<UITextInput> input,
     _isSecret = isSecret;
     _isAccessoryBar = isAccessory;
     _isMultiline = isMultiline;
+    _isClippedOut = clippedOut;
     _applying = NO;
 
     uint64_t expectedId = _activeId;
     uint64_t expectedRev = _activeRev;
+    uint32_t reqFrom = editor.selectionFromUtf16;
+    uint32_t reqTo = editor.selectionToUtf16;
     if (idChanged || secretChanged || responderChanged) {
         _pendingFocus = YES;
         _endingEditing = NO;
     } else if (targetResponder.isFirstResponder) {
         _pendingFocus = NO;
     }
-    BOOL shouldSelectAll = selectAll && syncText;
     // Gate becomeFirstResponder on _pendingFocus && !_endingEditing so an
     // EV_INSETS frame arriving mid interactive keyboard dismiss cannot re-focus.
     BOOL needsFocus = (_pendingFocus && !_endingEditing && !targetResponder.isFirstResponder);
-    BOOL needsReady = (!_endingEditing && _readySentForId != expectedId);
+    uint64_t desiredReady = clippedOut ? 0u : expectedId;
+    BOOL needsReady = (!_endingEditing && _readySentForId != desiredReady);
 
-    void (^applyPostFocusSelectAll)(BloodEditorOverlay *, UIView *) = ^(BloodEditorOverlay *s, UIView *resp) {
-        if (!shouldSelectAll || !resp || s->_activeId != expectedId || s->_activeRev != expectedRev) return;
+    // UITextField drops selectedTextRange assigned while unfocused, so reapply
+    // the clamped requested selection (or full range for SELECT_ALL) post-focus.
+    void (^applyPostFocusSelection)(BloodEditorOverlay *, UIView *) = ^(BloodEditorOverlay *s, UIView *resp) {
+        if (!syncText || !resp || s->_activeId != expectedId || s->_activeRev != expectedRev) return;
         s->_applying = YES;
         if ([resp isKindOfClass:UITextField.class]) {
             UITextField *tf = (UITextField *)resp;
             NSUInteger len = tf.text.length;
-            set_text_input_selection(tf, len, 0u, (uint32_t)len);
+            set_text_input_selection(tf, len, selectAll ? 0u : reqFrom, selectAll ? (uint32_t)len : reqTo);
         } else if ([resp isKindOfClass:UITextView.class]) {
             UITextView *tv = (UITextView *)resp;
             NSUInteger len = tv.text.length;
-            set_text_input_selection(tv, len, 0u, (uint32_t)len);
+            set_text_input_selection(tv, len, selectAll ? 0u : reqFrom, selectAll ? (uint32_t)len : reqTo);
         }
         s->_applying = NO;
     };
@@ -859,13 +863,16 @@ static void set_text_input_selection(id<UITextInput> input,
                     [resp becomeFirstResponder];
                     s->_applying = NO;
                     if (resp.isFirstResponder) s->_pendingFocus = NO;
-                    applyPostFocusSelectAll(s, resp);
+                    applyPostFocusSelection(s, resp);
                 } else if (resp && resp.isFirstResponder) {
                     s->_pendingFocus = NO;
                 }
-                if (s->_activeId == expectedId && s->_readySentForId != expectedId) {
-                    s->_readySentForId = expectedId;
-                    [s->_delegate editorOverlay:s didBecomeReadyForId:expectedId];
+                if (s->_activeId == expectedId) {
+                    uint64_t readyNow = s->_isClippedOut ? 0u : expectedId;
+                    if (s->_readySentForId != readyNow) {
+                        s->_readySentForId = readyNow;
+                        [s->_delegate editorOverlay:s didBecomeReadyForId:readyNow];
+                    }
                 }
             });
         } else {
@@ -874,11 +881,14 @@ static void set_text_input_selection(id<UITextInput> input,
                 [targetResponder becomeFirstResponder];
                 _applying = NO;
                 if (targetResponder.isFirstResponder) _pendingFocus = NO;
-                applyPostFocusSelectAll(self, targetResponder);
+                applyPostFocusSelection(self, targetResponder);
             }
-            if (needsReady && _activeId == expectedId) {
-                _readySentForId = expectedId;
-                [_delegate editorOverlay:self didBecomeReadyForId:expectedId];
+            if (_activeId == expectedId) {
+                uint64_t readyNow = _isClippedOut ? 0u : expectedId;
+                if (!_endingEditing && _readySentForId != readyNow) {
+                    _readySentForId = readyNow;
+                    [_delegate editorOverlay:self didBecomeReadyForId:readyNow];
+                }
             }
         }
     }
@@ -911,8 +921,7 @@ static void set_text_input_selection(id<UITextInput> input,
 - (void)emitChangeForText:(NSString *)text input:(id<UITextInput>)input {
     if (_applying || _activeId == 0) return;
     NSString *safe = text ?: @"";
-    if (input.markedTextRange == nil &&
-        [safe lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > (NSUInteger)_maxBytes) {
+    if (input.markedTextRange == nil && !utf8_fits(safe, _maxBytes)) {
         safe = truncate_utf8(safe, _maxBytes);
         _applying = YES;
         if ([input isKindOfClass:UITextField.class]) {
@@ -964,9 +973,7 @@ static void set_text_input_selection(id<UITextInput> input,
         NSString *stripped = [[string componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@""];
         if (stripped.length == 0 && range.length == 0) return NO;
         NSString *candidate = [current stringByReplacingCharactersInRange:range withString:stripped];
-        if ([candidate lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > (NSUInteger)_maxBytes) {
-            return NO;
-        }
+        if (!utf8_fits(candidate, _maxBytes)) return NO;
         _applying = YES;
         textField.text = candidate;
         uint32_t caret = (uint32_t)(range.location + stripped.length);
@@ -977,11 +984,12 @@ static void set_text_input_selection(id<UITextInput> input,
     }
 
     NSString *candidate = [current stringByReplacingCharactersInRange:range withString:string];
-    return [candidate lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= (NSUInteger)_maxBytes;
+    return utf8_fits(candidate, _maxBytes);
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     if (_activeId == 0 || textField != [self activeResponderView]) return YES;
+    if (textField.markedTextRange != nil) return NO;
     uint64_t eid = _activeId;
     uint8_t rk = _activeReturnKey;
     [_delegate editorOverlay:self didSubmitId:eid returnKey:rk];
@@ -1033,7 +1041,7 @@ static void set_text_input_selection(id<UITextInput> input,
     NSString *current = textView.text ?: @"";
     if (range.location > current.length || range.length > current.length - range.location) return NO;
     NSString *candidate = [current stringByReplacingCharactersInRange:range withString:text];
-    return [candidate lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= (NSUInteger)_maxBytes;
+    return utf8_fits(candidate, _maxBytes);
 }
 
 - (BOOL)textViewShouldEndEditing:(UITextView *)textView {
