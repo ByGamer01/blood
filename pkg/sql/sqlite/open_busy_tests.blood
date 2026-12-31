@@ -298,6 +298,7 @@ priv fn probe_writer_until_err(
                 false,
                 .None,
                 .On,
+                .Ignore,
             )
             match move attempt {
                 .Ok((c, _)) => {
@@ -1048,7 +1049,7 @@ test "file-backed pool recovers after transient disk-full and failed writer reop
                 assert sql.scalar<i64>("SELECT count(*) FROM q", [])? == 2
             }
 
-            // Explicit EIO on COMMIT, rollback's immediate reopen, and the next query, then recovery.
+            // Explicit EIO on COMMIT and rollback's immediate reopen, then recovery once cleared.
             let p = pool_open("/eio_reopen_recover.db", 0, 0)?
             defer pool_close(move p)
             pool_exec_script(p, "CREATE TABLE q(k INT); INSERT INTO q VALUES(1)")?
@@ -1129,6 +1130,96 @@ test "file-backed pool recovers after transient disk-full and failed writer reop
                 release_writer(cp, move dirty, true)
                 assert !is_poisoned(cp)
                 OpenProbe.set_fault(.None)
+            }
+            let s = OpenProbe.snap()
+            assert s.opens > 0
+            assert s.opens == s.closes
+        }
+    }
+}
+
+priv fn wait_for_probe_hit(after: u32) needs { OpenProbe } {
+    let limit = std.perf.now_ns().saturating_add(5_000 * NS_PER_MS)
+    while OpenProbe.snap().faults_hit <= after {
+        assert std.perf.now_ns() < limit
+        sleep_flag_ms(1)
+    }
+}
+
+priv fn run_deferred_reopen_insert(pool: Pool, val: i64) -> Option<sql.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    err_of(try pool_run(pool, .Auto, .Exec, "INSERT INTO t VALUES (?)", [sql.int(val)], 0))
+}
+
+@timeout(ms: 10_000)
+test "cancelling a deferred writer reopen stops retries, skips write, and preserves FIFO slot" {
+    if !supports_wal_readers() { return }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let keep = bsqlite.Database.open_rw("/cancel_reopen.db")?
+        defer bsqlite.Database.close(move keep)
+        let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);")?
+
+        provide { OpenProbe.Memory(.None, 0) } {
+            provide { Fs.Probe } {
+                let fp = pool_open("/cancel_reopen.db", 0, 6_000)?
+                defer pool_close(move fp)
+
+                let dirty = acquire_writer(fp)?
+                OpenProbe.set_fault(.DenyRwOpen)
+                release_writer(fp, move dirty, true)
+                assert !is_poisoned(fp)
+
+                // (a) Cancel after the first LockBusy retry, then clear the fault before busy_ms:
+                //     the cancelled INSERT must fail Connection without running, and return the slot.
+                let h1 = OpenProbe.snap().faults_hit
+                OpenProbe.set_fault(.LockBusy { from_db_open: 0, count: std.u32.MAX })
+                let err_a: Option<sql.Error> = scope {
+                    let token = std.tasks.scope_token()
+                    let worker = fork { run_deferred_reopen_insert(fp, 99) }
+                    wait_for_probe_hit(h1)
+                    token.cancel()
+                    OpenProbe.set_fault(.None)
+                    worker.join_ok()
+                }
+                assert err_a == .Some(.Connection)
+                assert !is_poisoned(fp)
+                let after_a = pool_rows_at(fp, .Auto, .Query, "SELECT count(*) FROM t", [], 0)?
+                assert after_a.items[0].vals[0] == sql.int(1)
+
+                // (b) Cancel while LockBusy stays armed: fails Connection instead of waiting out Busy.
+                let dirty_b = acquire_writer(fp)?
+                OpenProbe.set_fault(.DenyRwOpen)
+                release_writer(fp, move dirty_b, true)
+                let h2 = OpenProbe.snap().faults_hit
+                OpenProbe.set_fault(.LockBusy { from_db_open: 0, count: std.u32.MAX })
+                let cancel_at: u64 = 0
+                let err_b: Option<sql.Error> = scope {
+                    let token = std.tasks.scope_token()
+                    let worker = fork { run_deferred_reopen_insert(fp, 100) }
+                    wait_for_probe_hit(h2)
+                    cancel_at = std.perf.now_ns()
+                    token.cancel()
+                    worker.join_ok()
+                }
+                let elapsed_b = std.perf.now_ns() - cancel_at
+                OpenProbe.set_fault(.None)
+                assert err_b == .Some(.Connection)
+                assert elapsed_b < RT_SMOKE_MAX_NS
+                assert !is_poisoned(fp)
+
+                // (c) Already-cancelled scope on a pending reopen fails Connection with no fault.
+                let err_c: Option<sql.Error> = scope {
+                    let token = std.tasks.scope_token()
+                    token.cancel()
+                    run_deferred_reopen_insert(fp, 101)
+                }
+                assert err_c == .Some(.Connection)
+
+                // Subsequent checkout reopens cleanly and sees only the original row.
+                let _ = pool_run(fp, .Auto, .Exec, "INSERT INTO t VALUES (2)", [], 0)?
+                let final_rows = pool_rows_at(fp, .Auto, .Query, "SELECT n FROM t ORDER BY n", [], 0)?
+                assert final_rows.items.len() == 2
+                assert final_rows.items[0].vals[0] == sql.int(1)
+                assert final_rows.items[1].vals[0] == sql.int(2)
             }
             let s = OpenProbe.snap()
             assert s.opens > 0
