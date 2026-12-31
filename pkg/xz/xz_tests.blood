@@ -1005,25 +1005,31 @@ test "block header rejects zero compressed size as malformed" {
     }
     assert ro is .Err(.Malformed)
 }
-test "check names and field sizes cover reserved IDs" {
-    assert Check.name(0u8) == "None" && Check.name(1u8) == "CRC32"
-    assert Check.name(4u8) == "CRC64" && Check.name(10u8) == "SHA-256"
-    assert Check.name(2u8) == "Unknown-2" && Check.name(15u8) == "Unknown-15"
-    assert Check.name(Check.id(Check.Crc64)) == "CRC64"
-    assert Check.size_bytes(0u8) == 0u64
-    assert Check.size_bytes(1u8) == 4u64 && Check.size_bytes(3u8) == 4u64
-    assert Check.size_bytes(4u8) == 8u64 && Check.size_bytes(6u8) == 8u64
-    assert Check.size_bytes(7u8) == 16u64 && Check.size_bytes(9u8) == 16u64
-    assert Check.size_bytes(10u8) == 32u64 && Check.size_bytes(12u8) == 32u64
-    assert Check.size_bytes(13u8) == 64u64 && Check.size_bytes(15u8) == 64u64
-    assert Check.size(Check.Crc64) == Check.size_bytes(Check.id(Check.Crc64))
-    assert Check.size(Check.Sha256) == Check.size_bytes(Check.id(Check.Sha256))
+test "check name and size lookups cover valid and out-of-range IDs" {
+    assert Check.name_for_id(0u8) == .Some("None")
+    assert Check.name_for_id(1u8) == .Some("CRC32")
+    assert Check.name_for_id(4u8) == .Some("CRC64")
+    assert Check.name_for_id(10u8) == .Some("SHA-256")
+    assert Check.name_for_id(2u8) == .Some("Unknown-2")
+    assert Check.name_for_id(15u8) == .Some("Unknown-15")
+    assert Check.name_for_id(Check.id(Check.Crc64)) == .Some("CRC64")
+    assert Check.name_for_id(16u8) is .None && Check.name_for_id(255u8) is .None
+    assert Check.size_for_id(0u8) == .Some(0u64)
+    assert Check.size_for_id(1u8) == .Some(4u64) && Check.size_for_id(3u8) == .Some(4u64)
+    assert Check.size_for_id(4u8) == .Some(8u64) && Check.size_for_id(6u8) == .Some(8u64)
+    assert Check.size_for_id(7u8) == .Some(16u64) && Check.size_for_id(9u8) == .Some(16u64)
+    assert Check.size_for_id(10u8) == .Some(32u64) && Check.size_for_id(12u8) == .Some(32u64)
+    assert Check.size_for_id(13u8) == .Some(64u64) && Check.size_for_id(15u8) == .Some(64u64)
+    assert Check.size_for_id(16u8) is .None && Check.size_for_id(255u8) is .None
+    assert Check.size_for_id(Check.id(Check.Crc64)) == .Some(Check.size(Check.Crc64))
+    assert Check.size_for_id(Check.id(Check.Sha256)) == .Some(Check.size(Check.Sha256))
 }
 
 test "consumed decode APIs report counts, warnings, and rollback" {
     let defaults: Options = Options.default()
     assert defaults.max_memusage is .None && !defaults.single_stream
-    assert !defaults.ignore_check && !defaults.allow_unsupported_checks
+    assert defaults.check_policy is .Verify
+    assert std.mem.size_of<Options>() <= 64u64
 
     let plain: Decoded = decompress_consumed(HELLO_XZ)?
     assert std.bytes.eq(plain.bytes.view_of(), b"hello world\n")
@@ -1031,7 +1037,7 @@ test "consumed decode APIs report counts, warnings, and rollback" {
     assert plain.unsupported_check is .None
 
     let out: Vec<u8> = [1u8, 2u8]
-    let info: DecodedInto = decompress_into_consumed(HELLO_XZ, mut out)?
+    let info: DecodedInto = decompress_consumed_into(HELLO_XZ, mut out)?
     assert info.written == 12u64 && info.consumed == HELLO_XZ.len && info.unsupported_check is .None
     assert out.len() == 14u64 && out[0] == 1u8 && out[1] == 2u8
     assert std.bytes.eq(out.view_of()[2u64..14u64], b"hello world\n")
@@ -1040,7 +1046,7 @@ test "consumed decode APIs report counts, warnings, and rollback" {
     let short: Vec<u8> = Vec.new<u8>()
     short.push_bytes(HELLO_XZ[0u64..HELLO_XZ.len - 1u64])
     let r_roll: Result<DecodedInto, Error> = try {
-        .Ok(decompress_into_consumed(short.view_of(), mut kept)?)
+        .Ok(decompress_consumed_into(short.view_of(), mut kept)?)
     } catch { e => .Err(e) }
     assert r_roll is .Err(.Truncated)
     assert kept.len() == 2u64 && kept[0] == 7u8 && kept[1] == 8u8
@@ -1059,7 +1065,7 @@ test "consumed decode APIs report counts, warnings, and rollback" {
     } catch { e => .Err(e) }
     assert r_into_default is .Err(.UnsupportedCheck)
 
-    let warn_opts: Options = Options { allow_unsupported_checks: true }
+    let warn_opts: Options = Options { check_policy: .AllowUnsupported }
     let warned: Decoded = decompress_consumed(unknown.view_of(), warn_opts)?
     assert std.bytes.eq(warned.bytes.view_of(), b"hello world\n")
     assert warned.consumed == unknown.len() && warned.unsupported_check == .Some(5u8)
@@ -1071,17 +1077,21 @@ test "consumed decode APIs report counts, warnings, and rollback" {
     let strict_warn: Vec<u8> = decompress_with(unknown.view_of(), warn_opts)?
     assert std.bytes.eq(strict_warn.view_of(), b"hello world\n")
 
-    let ignore_opts: Options = Options { ignore_check: true, allow_unsupported_checks: true }
+    let ignore_opts: Options = Options { check_policy: .Ignore }
     let ignored: Decoded = decompress_consumed(unknown.view_of(), ignore_opts)?
     assert std.bytes.eq(ignored.bytes.view_of(), b"hello world\n")
     assert ignored.unsupported_check is .None
 
-    // ignore_check skips supported payload verification but keeps header/footer checks.
+    // CheckPolicy.Ignore skips supported payload verification but keeps header/footer checks.
     let bad_crc: Vec<u8> = vec_of(HELLO_XZ)
     bad_crc[48u64] ^= 1u8
     let r_bad: Result<Vec<u8>, Error> = try { .Ok(decompress(bad_crc.view_of(), 64u64)?) } catch { e => .Err(e) }
     assert r_bad is .Err(.ChecksumMismatch)
-    let ignored_bad: Vec<u8> = decompress_with(bad_crc.view_of(), Options { ignore_check: true })?
+    let r_allow_bad: Result<Vec<u8>, Error> = try {
+        .Ok(decompress_with(bad_crc.view_of(), Options { check_policy: .AllowUnsupported })?)
+    } catch { e => .Err(e) }
+    assert r_allow_bad is .Err(.ChecksumMismatch)
+    let ignored_bad: Vec<u8> = decompress_with(bad_crc.view_of(), Options { check_policy: .Ignore })?
     assert std.bytes.eq(ignored_bad.view_of(), b"hello world\n")
 
     // single_stream stops after the first stream and ignores trailing bytes.

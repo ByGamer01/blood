@@ -610,7 +610,7 @@ priv fn check_chain_archive(archive: [u8], expected: [u8]) fails { Error } {
     assert decoded.consumed == archive.len
     assert decoded.unsupported_check is .None
     let out: Vec<u8> = [1u8, 2u8]
-    let info: DecodedInto = decompress_into_consumed(archive, mut out, opts)?
+    let info: DecodedInto = decompress_consumed_into(archive, mut out, opts)?
     assert info.written == expected.len
     assert info.consumed == archive.len
     assert info.unsupported_check is .None
@@ -638,17 +638,17 @@ test "XZ block filter chains decode native xz 5.8.4 archives" {
     check_chain_archive(MULTIBLOCK_CHAIN_XZ, multi_expected.view_of())?
 }
 
-test "chain checksum verification runs over reversed bytes and ignore_check skips only payload checks" {
+test "chain checksum verification runs over reversed bytes and CheckPolicy.Ignore skips only payload checks" {
     let opts_ignore: Options = Options {
         max_out: 100_000u64,
         max_dict: DEFAULT_MAX_DICT,
         max_blocks: 64u64,
         single_stream: false,
-        ignore_check: true,
+        check_policy: .Ignore,
     }
     let opts: Options = Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64 }
 
-    // Corrupt each supported payload check: default fails; ignore_check returns the reversed data.
+    // Corrupt each supported payload check: default fails; CheckPolicy.Ignore returns the reversed data.
     let x86_check_at: u64 = chain_check_offset(X86_CHAIN_XZ)
     assert x86_check_at > 0u64 && x86_check_at < X86_CHAIN_XZ.len
     let bad_x86: Vec<u8> = chain_flip(X86_CHAIN_XZ, x86_check_at)
@@ -676,7 +676,7 @@ test "chain checksum verification runs over reversed bytes and ignore_check skip
     let delta_good: Decoded = decompress_consumed(bad_delta.view_of(), opts_ignore)?
     assert std.bytes.eq(delta_good.bytes.view_of(), DELTA_FIXTURE_IN)
 
-    // Header, block-header, index, and footer CRCs remain enforced under ignore_check.
+    // Header, block-header, index, and footer CRCs remain enforced under CheckPolicy.Ignore.
     let bad_hcrc: Vec<u8> = chain_flip(X86_CHAIN_XZ, 8u64)
     let r6: Result<Decoded, Error> = try { .Ok(decompress_consumed(bad_hcrc.view_of(), opts_ignore)?) } catch { e => .Err(e) }
     assert r6 is .Err(.HeaderChecksumMismatch)
@@ -703,7 +703,7 @@ test "chain checksum verification runs over reversed bytes and ignore_check skip
     let r10: Result<Decoded, Error> = try { .Ok(decompress_consumed(mismatched.view_of(), opts_ignore)?) } catch { e => .Err(e) }
     assert r10 is .Err(.FooterMismatch)
 
-    // Declared uncompressed size and rollback remain enforced with ignore_check.
+    // Declared uncompressed size and rollback remain enforced with CheckPolicy.Ignore.
     let mutbad: Vec<u8> = Vec.new<u8>()
     mutbad.push_bytes(X86_CHAIN_XZ)
     mutbad[15] = 56u8
@@ -711,24 +711,24 @@ test "chain checksum verification runs over reversed bytes and ignore_check skip
     let r11: Result<Decoded, Error> = try { .Ok(decompress_consumed(mutbad.view_of(), opts_ignore)?) } catch { e => .Err(e) }
     assert r11 is .Err(.SizeMismatch)
     let kept: Vec<u8> = [5u8, 6u8]
-    let r12: Result<DecodedInto, Error> = try { .Ok(decompress_into_consumed(bad_x86.view_of(), mut kept, opts)?) } catch { e => .Err(e) }
+    let r12: Result<DecodedInto, Error> = try { .Ok(decompress_consumed_into(bad_x86.view_of(), mut kept, opts)?) } catch { e => .Err(e) }
     assert r12 is .Err(.ChecksumMismatch)
     assert kept.len() == 2u64 && kept[0] == 5u8 && kept[1] == 6u8
 }
 
-test "unsupported check IDs decode with native-style warnings and suppress under ignore_check" {
+test "unsupported check IDs decode with native-style warnings and suppress under CheckPolicy.Ignore" {
     let opts: Options = Options { max_out: 100_000u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 64u64 }
     let opts_warn: Options = Options {
         max_out: 100_000u64,
         max_dict: DEFAULT_MAX_DICT,
         max_blocks: 64u64,
-        allow_unsupported_checks: true,
+        check_policy: .AllowUnsupported,
     }
     let opts_ignore: Options = Options {
         max_out: 100_000u64,
         max_dict: DEFAULT_MAX_DICT,
         max_blocks: 64u64,
-        ignore_check: true,
+        check_policy: .Ignore,
     }
 
     let u5: Vec<u8> = chain_set_check_id(X86_CHAIN_XZ, 5u8)
@@ -782,7 +782,7 @@ test "single_stream, consumed counts, concatenated padding, and rollback" {
         max_dict: DEFAULT_MAX_DICT,
         max_blocks: 64u64,
         single_stream: true,
-        ignore_check: false,
+        check_policy: .Verify,
     }
 
     let single: Decoded = decompress_consumed(X86_CHAIN_XZ, opts)?
@@ -834,7 +834,7 @@ test "single_stream, consumed counts, concatenated padding, and rollback" {
     let kept: Vec<u8> = [9u8, 8u8]
     let truncated: Vec<u8> = Vec.new<u8>()
     truncated.push_bytes(X86_CHAIN_XZ[0u64..X86_CHAIN_XZ.len - 1u64])
-    let rt: Result<DecodedInto, Error> = try { .Ok(decompress_into_consumed(truncated.view_of(), mut kept, opts)?) } catch { e => .Err(e) }
+    let rt: Result<DecodedInto, Error> = try { .Ok(decompress_consumed_into(truncated.view_of(), mut kept, opts)?) } catch { e => .Err(e) }
     assert rt is .Err(.Truncated)
     assert kept.len() == 2u64 && kept[0] == 9u8 && kept[1] == 8u8
 }
@@ -866,7 +866,7 @@ test "chain decoding enforces dictionary, max_out, block limits, and rollback" {
 
     let kept: Vec<u8> = [3u8, 4u8, 5u8]
     let r_roll: Result<DecodedInto, Error> = try {
-        .Ok(decompress_into_consumed(X86_CHAIN_XZ, mut kept, Options { max_out: expected_len - 1u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 1u64 })?)
+        .Ok(decompress_consumed_into(X86_CHAIN_XZ, mut kept, Options { max_out: expected_len - 1u64, max_dict: DEFAULT_MAX_DICT, max_blocks: 1u64 })?)
     } catch { e => .Err(e) }
     assert r_roll is .Err(.OutputTooLarge)
     assert kept.len() == 3u64 && kept[0] == 3u8 && kept[1] == 4u8 && kept[2] == 5u8
@@ -888,7 +888,7 @@ test "chain decoding enforces dictionary, max_out, block limits, and rollback" {
             max_dict: DEFAULT_MAX_DICT,
             max_blocks: 1u64,
             single_stream: false,
-            ignore_check: true,
+            check_policy: .Ignore,
         })?)
     } catch { e => .Err(e) }
     match r_data {
@@ -904,13 +904,13 @@ test "strict wrappers reject valid unsupported check IDs before block decode wit
         max_out: 100_000u64,
         max_dict: DEFAULT_MAX_DICT,
         max_blocks: 64u64,
-        allow_unsupported_checks: true,
+        check_policy: .AllowUnsupported,
     }
     let opts_ignore: Options = Options {
         max_out: 100_000u64,
         max_dict: DEFAULT_MAX_DICT,
         max_blocks: 64u64,
-        ignore_check: true,
+        check_policy: .Ignore,
     }
 
     let r1: Result<Vec<u8>, Error> = try { .Ok(decompress(u5.view_of(), 100_000u64)?) } catch { e => .Err(e) }
@@ -939,7 +939,7 @@ test "strict wrappers reject valid unsupported check IDs before block decode wit
     let r15w: Result<Decoded, Error> = try { .Ok(decompress_consumed(u15.view_of(), opts_warn)?) } catch { e => .Err(e) }
     assert r15w is .Err(.Truncated)
 
-    // ignore_check explicitly permits unsupported checks through strict wrappers.
+    // CheckPolicy.Ignore explicitly permits unsupported checks through strict wrappers.
     let ok: Vec<u8> = decompress_with(u5.view_of(), opts_ignore)?
     assert std.bytes.eq(ok.view_of(), X86_FIXTURE_IN)
     let kept2: Vec<u8> = [1u8, 2u8]
@@ -1011,16 +1011,16 @@ priv fn chain_check_mem_boundary(archive: [u8], expected: [u8], memusage: u64) f
     assert r_di is .Err(.DictionaryTooLarge)
     assert out_bad.len() == 2u64 && out_bad[0] == 1u8 && out_bad[1] == 2u8
 
-    // decompress_into_consumed: same boundary, prefix, rollback, and consumed/written counts.
+    // decompress_consumed_into: same boundary, prefix, rollback, and consumed/written counts.
     let out_ok2: Vec<u8> = [7u8]
-    let info: DecodedInto = decompress_into_consumed(archive, mut out_ok2, exact)?
+    let info: DecodedInto = decompress_consumed_into(archive, mut out_ok2, exact)?
     assert info.written == expected.len && info.consumed == archive.len && info.unsupported_check is .None
     assert out_ok2.len() == expected.len + 1u64
     assert out_ok2[0] == 7u8
     assert std.bytes.eq(out_ok2.view_of()[1u64..out_ok2.len()], expected)
     let out_bad2: Vec<u8> = [3u8, 4u8, 5u8]
     let r_dic: Result<DecodedInto, Error> = try {
-        .Ok(decompress_into_consumed(archive, mut out_bad2, below)?)
+        .Ok(decompress_consumed_into(archive, mut out_bad2, below)?)
     } catch { e => .Err(e) }
     assert r_dic is .Err(.DictionaryTooLarge)
     assert out_bad2.len() == 3u64 && out_bad2[0] == 3u8 && out_bad2[1] == 4u8 && out_bad2[2] == 5u8
@@ -1042,7 +1042,7 @@ test "max_memusage rejects concatenated chain at exact cap and rolls back prefix
     let opts: Options = chain_mem_options(CHAIN_MEM_X86)
     let kept: Vec<u8> = [9u8, 8u8, 7u8]
     let r_dic: Result<DecodedInto, Error> = try {
-        .Ok(decompress_into_consumed(cat.view_of(), mut kept, opts)?)
+        .Ok(decompress_consumed_into(cat.view_of(), mut kept, opts)?)
     } catch { e => .Err(e) }
     assert r_dic is .Err(.DictionaryTooLarge)
     assert kept.len() == 3u64 && kept[0] == 9u8 && kept[1] == 8u8 && kept[2] == 7u8

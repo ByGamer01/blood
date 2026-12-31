@@ -1,8 +1,8 @@
 /// XZ stream container: header, blocks, filter chains, index, footer, checks, and concatenated
 /// streams with XZ stream padding. Decoding is bounded by `Options` and never allocates from
 /// untrusted size claims. Block chains combine Delta/BCJ filters with a final LZMA2 codec; block
-/// checks are verified after reversing the chain, and unsupported check IDs fail unless
-/// `options.allow_unsupported_checks` or `options.ignore_check` admits them.
+/// checks are verified after reversing the chain, and `options.check_policy` selects
+/// verification, unsupported-check tolerance, or skipping payload checks.
 namespace xz
 
 /// XZ 6-byte stream header magic (the 2-byte footer magic `"YZ"` is checked separately).
@@ -11,6 +11,20 @@ priv const STREAM_MAGIC: [u8; 6] = [0xfdu8, 0x37u8, 0x7au8, 0x58u8, 0x5au8, 0x00
 /// Maximum valid XZ Block Unpadded Size (`LZMA_VLI_MAX & ~3`): Block Header, Compressed Data,
 /// and Check Size must fit, and Block Padding must still yield a valid 63-bit VLI.
 priv const BLOCK_UNPADDED_SIZE_MAX: u64 = 0x7fff_ffff_ffff_fffcu64
+
+/// How decoding treats block integrity checks.
+@derive(Copy, Eq, Show)
+pub enum CheckPolicy {
+    /// Verify supported checks; fail `UnsupportedCheck` on unsupported check IDs.
+    Verify,
+    /// Verify supported checks; decode unsupported check IDs unverified and report the first ID
+    /// in `unsupported_check` instead of failing.
+    AllowUnsupported,
+    /// Skip payload check verification for supported and unsupported check IDs, like
+    /// `xz --ignore-check`; stream header, block-header, index, and footer checks still apply and
+    /// no unsupported-check warning is reported.
+    Ignore,
+}
 
 /// Hard limits and policy caps for decoding one call.
 @derive(Eq, Show, Copy)
@@ -25,18 +39,14 @@ pub struct Options {
     pub max_memusage: Option<u64> = .None
     /// Decode only the first XZ stream and ignore trailing input bytes, like `xz --single-stream`.
     pub single_stream: bool = false
-    /// Skip payload check verification; header, block-header, index, and footer checks still apply.
-    pub ignore_check: bool = false
-    /// Decode streams with unsupported check IDs unverified and report them as warnings instead of
-    /// failing `UnsupportedCheck`; `ignore_check` still suppresses all check verification.
-    pub allow_unsupported_checks: bool = false
+    /// Integrity check policy; defaults to verifying supported checks and failing unsupported IDs.
+    pub check_policy: CheckPolicy = .Verify
 }
 
 pub fn Options.default() -> Options { Options {} }
 
 /// Result of decoding onto an existing output buffer: bytes written, input bytes consumed, and
-/// the first unsupported check ID encountered (when `allow_unsupported_checks` is set and
-/// `ignore_check` is false).
+/// the first unsupported check ID encountered with `check_policy = .AllowUnsupported`.
 @derive(Eq, Show, Copy)
 pub struct DecodedInto {
     pub written: u64
@@ -75,8 +85,8 @@ pub fn decompress(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
 }
 
 /// Decode one XZ stream (or concatenated streams) with explicit limits and policies.
-/// Unsupported check IDs fail with `UnsupportedCheck` unless `options.allow_unsupported_checks`
-/// or `options.ignore_check` is set; use `decompress_consumed` for consumed counts and warnings.
+/// Unsupported check IDs fail with `UnsupportedCheck` unless `options.check_policy` is
+/// `.AllowUnsupported` or `.Ignore`; use `decompress_consumed` for consumed counts and warnings.
 pub fn decompress_with(input: [u8], options: Options) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = Vec.new<u8>()
     let _ = decompress_into(input, options, mut out)?
@@ -84,11 +94,11 @@ pub fn decompress_with(input: [u8], options: Options) -> Vec<u8> fails { Error }
 }
 
 /// Decode one XZ stream (or concatenated streams) onto the end of `out`, returning bytes appended.
-/// Unsupported check IDs fail with `UnsupportedCheck` unless `options.allow_unsupported_checks`
-/// or `options.ignore_check` is set.
+/// Unsupported check IDs fail with `UnsupportedCheck` unless `options.check_policy` is
+/// `.AllowUnsupported` or `.Ignore`.
 /// On failure `out` is restored to its prior contents.
 pub fn decompress_into(input: [u8], options: Options, mut out: Vec<u8>) -> u64 fails { Error } {
-    let result: DecodedInto = decompress_into_consumed(input, mut out, options)?
+    let result: DecodedInto = decompress_consumed_into(input, mut out, options)?
     result.written
 }
 
@@ -96,15 +106,14 @@ pub fn decompress_into(input: [u8], options: Options, mut out: Vec<u8>) -> u64 f
 /// input bytes and unsupported-check warning.
 pub fn decompress_consumed(input: [u8], options: Options = Options {}) -> Decoded fails { Error } {
     let out: Vec<u8> = Vec.new<u8>()
-    let result: DecodedInto = decompress_into_consumed(input, mut out, options)?
+    let result: DecodedInto = decompress_consumed_into(input, mut out, options)?
     Decoded { bytes: out, consumed: result.consumed, unsupported_check: result.unsupported_check }
 }
 
 /// Decode onto the end of `out`, returning written/consumed counts and any unsupported-check
 /// warning. On failure `out` is restored to its prior contents. `unsupported_check` is the first
-/// stream check ID that this decoder cannot verify when `allow_unsupported_checks` is set and
-/// `ignore_check` is false.
-pub fn decompress_into_consumed(input: [u8], mut out: Vec<u8>, options: Options = Options {}) -> DecodedInto fails { Error } {
+/// stream check ID that `check_policy = .AllowUnsupported` cannot verify.
+pub fn decompress_consumed_into(input: [u8], mut out: Vec<u8>, options: Options = Options {}) -> DecodedInto fails { Error } {
     let base: u64 = out.len()
     errdefer out.truncate(base)
     let summary: DecodeSummary = decode_streams(input, options, base, mut out)?
@@ -254,15 +263,20 @@ priv fn decode_one_stream(
     if flags0 != 0u8 || (flags1 & 0xf0u8) != 0u8 { fail Error.Malformed }
     let check_id: u8 = flags1 & 0x0fu8
     let check_supported: bool = check_supported_id(check_id)
-    if !check_supported && !options.ignore_check {
-        if options.allow_unsupported_checks {
-            if warning is .None { warning = .Some(check_id) }
-        } else {
-            fail Error.UnsupportedCheck
-        }
+    match options.check_policy {
+        .Verify => {
+            if !check_supported { fail Error.UnsupportedCheck }
+        },
+        .AllowUnsupported => {
+            if !check_supported && warning is .None { warning = .Some(check_id) }
+        },
+        .Ignore => {},
     }
     let check: Check = if check_supported { check_from_id(check_id)? } else { Check.None }
-    let check_size: u64 = Check.size_bytes(check_id)
+    let check_size: u64 = match Check.size_for_id(check_id) {
+        .Some(size) => size,
+        .None => fail Error.Malformed,
+    }
     at += 12u64
 
     let unpadded: Vec<u64> = Vec.new<u64>()
@@ -329,7 +343,7 @@ priv fn decode_one_stream(
             chain_reverse_in_place(chain, mut decoded_mut)
         }
         let decoded: [u8] = out.view_of()[block_out_start..out_end]
-        if !options.ignore_check && check_supported && !check_matches(check, decoded, stored) {
+        if options.check_policy != .Ignore && check_supported && !check_matches(check, decoded, stored) {
             fail Error.ChecksumMismatch
         }
         unpadded.push(header_size + actual_csz + check_size)
