@@ -381,16 +381,18 @@ test "drive test_runner: static archives are not images, not shared, and report 
     assert !link_is_shared(LinkKind.StaticLib)
     provide { std.os.Libc } {
         let plan = LinkPlan { objects: ["a.o"], out_path: "dist/liba.a", kind: LinkKind.StaticLib, target: MACOS_ARM64 }
-        for lt in [LINUX_X64, LINUX_ARM64, LINUX_X64_MUSL, LINUX_ARM64_MUSL] {
+        for lt in [LINUX_X64, LINUX_ARM64, LINUX_X64_MUSL, LINUX_ARM64_MUSL, ANDROID_ARM64] {
             let lp = LinkPlan { target: lt, ..plan.clone() }
             assert link_static_archive_unsupported(lp, LinkInputs {}) is Option.None
         }
         let lin_plan = LinkPlan { target: LINUX_X64, ..plan.clone() }
         let want_z = StaticlibLinkPlan { bundled: [], link_flags: ["-lz"] }
         assert link_static_archive_prepare(lin_plan, LinkInputs { libs: ["z"] }) == .Ok(want_z.clone())
-        for bad in [WINDOWS_X64, ANDROID_ARM64, WASM32_UNKNOWN] {
+        let and_plan = LinkPlan { target: ANDROID_ARM64, ..plan.clone() }
+        assert link_static_archive_prepare(and_plan, LinkInputs { libs: ["z"] }) == .Ok(want_z.clone())
+        for bad in [WINDOWS_X64, WASM32_UNKNOWN] {
             let bp = LinkPlan { target: bad, ..plan.clone() }
-            assert link_static_archive_unsupported(bp, LinkInputs {}) is Option.Some(why) && why.contains("arm64 Apple and Linux ELF targets only")
+            assert link_static_archive_unsupported(bp, LinkInputs {}) is Option.Some(why) && why.contains("arm64 Apple and Linux/Android ELF targets only")
         }
         let x64_plan = LinkPlan { target: MACOS_X64, ..plan.clone() }
         assert link_static_archive_prepare(plan, LinkInputs { libs: ["z"] }) == .Ok(want_z)
