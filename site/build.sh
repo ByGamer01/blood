@@ -19,13 +19,33 @@ BLOOD_WEB_DST="$(pwd -P)/.blood-web"
 
 if [ -n "$BLOOD_WEB_SRC" ]; then
   if [ "$BLOOD_WEB_SRC" != "$BLOOD_WEB_DST" ]; then
+    src_prefix="${BLOOD_WEB_SRC%/}/"
+    case "$BLOOD_WEB_SRC" in
+      "$BLOOD_WEB_DST"/*)
+        echo "error: BLOOD_WEB_DIR overlaps .blood-web: $BLOOD_WEB_SRC" >&2
+        exit 1
+        ;;
+    esac
+    case "$BLOOD_WEB_DST" in
+      "$src_prefix"*)
+        echo "error: BLOOD_WEB_DIR overlaps .blood-web: $BLOOD_WEB_SRC" >&2
+        exit 1
+        ;;
+    esac
+    tmp_bw="$(mktemp -d .blood-web.tmp.XXXXXX)"
+    trap 'rm -rf "$tmp_bw"' EXIT
+    trap 'rm -rf "$tmp_bw"; exit 1' INT TERM
+    cp -R "$BLOOD_WEB_SRC" "$tmp_bw/tree"
+    rm -rf "$tmp_bw/tree/.blood-web-local"
+    (set -C; : > "$tmp_bw/tree/.blood-web-local")
     if [ -L .blood-web ]; then rm -f .blood-web; else rm -rf .blood-web; fi
-    cp -R "$BLOOD_WEB_SRC" .blood-web
-    : > .blood-web/.blood-web-local
+    mv "$tmp_bw/tree" .blood-web
+    rmdir "$tmp_bw"
+    trap - EXIT INT TERM
   fi
 else
   cur_rev=""
-  if [ ! -L .blood-web ] && [ -d .blood-web/.git ] && [ ! -f .blood-web/.blood-web-local ]; then
+  if [ ! -L .blood-web ] && [ -d .blood-web/.git ] && [ ! -e .blood-web/.blood-web-local ] && [ ! -L .blood-web/.blood-web-local ]; then
     cur_rev="$(git -C .blood-web rev-parse HEAD 2>/dev/null || true)"
   fi
   if [ ! -d .blood-web/pkg/web ] || [ ! -d .blood-web/pkg/web/build ] || [ "$cur_rev" != "$BLOOD_WEB_REV" ]; then
