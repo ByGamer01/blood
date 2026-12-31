@@ -106,7 +106,7 @@ test "a library @export or @c_fn arms its own trap boundary under an outer one, 
         let arena_free_decl: str = if target_uses_mmap_arena(target) { "declare i32 @munmap(i64, i64)\n" } else { "declare void @free(ptr)\n" }
         mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\n${arena_free_decl}declare i64 @c_inner_recovers(i64, i64)\n${sj.setjmp_decl}\n${sj.longjmp_decl}\n")
         write_embed_globals(mut mod_ir, "internal ", target)
-        write_thread_arena_attach(mut mod_ir, "internal ", target)
+        write_thread_arena_attach(mut mod_ir, "internal ", target, .ProcessOwned)
         write_thread_arena_dtor(mut mod_ir, "internal ", target, .None)
         write_trap_guard_reset(mut mod_ir, "internal ")
         write_arena_scratch_reset(mut mod_ir, "internal ", Option<UnitSym>.None)
@@ -936,7 +936,7 @@ priv const DLCLOSE_EXIT_HOST_C: str = "#define _POSIX_C_SOURCE 200809L\n#include
 /// so a worker pthread exiting after `dlclose` still runs the destructor instead of crashing.
 test "embedded library self-pins before thread-exit attach and survives dlclose before pthread exit" {
     let win_ir = unit_rt_ir(RtInput { target: "x86_64-pc-windows-msvc", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
-    assert win_ir.contains("call i32 @GetModuleHandleExW(i32 5, ptr @__blood_arena_thread_dtor, ptr %hmod)")
+    assert win_ir.contains("call i32 @GetModuleHandleExA(i32 5, ptr @__blood_arena_thread_dtor, ptr %hmod)")
     let .Some((_, target)) = cdylib_host_posix_target() else { return }
     let mod_ir = "source_filename = \"embed_dlclose_pin\"\n"
     mod_ir.push("@__blood_arena_base = hidden thread_local global ptr null, align 8\n@__blood_arena_wm = hidden thread_local global i64 0, align 8\n")
