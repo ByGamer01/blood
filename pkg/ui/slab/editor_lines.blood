@@ -557,6 +557,14 @@ priv fn editor_pass_begin(
     // Generic TextSystems carry no cross-frame identity, so only `.Host` entries survive
     // `Rebuild`/`Relayout`; `Paint` frames reuse cacheable retained lines for both.
     let can_reuse = !(source is .Pure) || allow_pure_reuse
+    if !can_reuse && cache.preedit is .Some(_) {
+        let pre = move cache.preedit
+        cache.preedit = .None
+        if pre is .Some(e) {
+            e.cacheable = false
+            cache.preedit = .Some(move e)
+        }
+    }
     cache.pass_mode = if can_reuse { .Keyed } else { .Positional }
     cache.pass_out = 0u64
     cache.pass_used_bytes = 0u64

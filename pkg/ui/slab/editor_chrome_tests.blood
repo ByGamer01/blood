@@ -17,6 +17,7 @@ priv struct EcApp {
     priv align: Option<ui.TextAlign> = .None
     priv pad: ui.Insets = ui.Insets.all(0.0)
     priv fill_root: bool = false
+    priv scroll_h: f32 = 0.0
     priv platform: bool = false
     priv pf_scroll_y: f32 = 0.0
     priv pf_top_inset: f32 = 0.0
@@ -48,6 +49,11 @@ priv fn ec_draw(s: EcApp, mut v: ui.View<EcMsg>) {
             top_inset: s.pf_top_inset, scroll_y: s.pf_scroll_y,
         }
         v.platform_field("ed", s.label, s.doc.text(), ui.doc.Selection {}, 0, true, spec)
+    } else if s.scroll_h > 0.0 {
+        let spec = ui.EditorSpec { w: s.w, h: s.h, font: .Some(s.font), style: st }
+        let sc = v.open_scroll("sc", ui.Box { w: .Fixed(200.0), h: .Fixed(s.scroll_h) })
+        v.editor("ed", s.label, s.doc, s.pane, spec, ec_ignore)
+        v.end(move sc)
     } else {
         let spec = ui.EditorSpec { w: s.w, h: s.h, font: .Some(s.font), style: st }
         v.editor("ed", s.label, s.doc, s.pane, spec, ec_ignore)
@@ -349,6 +355,11 @@ test "editor_chrome: vertical scroll-to-caret, pane.scroll_y, pitch, and tall le
     ec_set_sel(mut wc, id, 4u32, 4u32)
     let _ = wc.step_with(con, mut shc, text, ec_draw)
     assert wc.slab.shown.field_slides.is_empty()
+    con.font = ui.Font { line_height: 24.0, trim_line_height: false, ..ui.Font.body() }
+    wc.invalidate()
+    let _ = wc.step_with(con, mut shc, text, ec_draw)
+    assert wc.slab.shown.field_slides.is_empty()
+    assert ec_near(wc.slab.shown.field_paints[0].mark.at.y, 30.0)
 
     // Tall-leading font (line=40 -> clamped band 26 at y=7, 47) aligns caret with TextRun.rect.
     let tall = ui.OutlineText { advance: 10.0, line: 40.0, ascent: 28.0, cap: 9.0 }
@@ -418,6 +429,19 @@ test "editor_chrome: wrapped IME preedit, .Fill wrap, stale rev, zero-alloc, and
     let last_p = w.slab.shown.field_paints[2].mark.at
     assert last_p.x == 40.0 && last_p.y == 16.0 && last_p.w == 1.5 && last_p.h == 16.0
 
+    // Swapping a generic TextSystem across Rebuild invalidates the cached .Pure preedit wrap.
+    let narrow = ui.OutlineText { advance: 5.0, line: 24.0, ascent: 18.0, cap: 12.0 }
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, narrow, ec_draw)
+    assert sh.core.fb.runs.len() == 1u64
+    assert ec_run_str(sh.core.fb.text.view_of(), sh.core.fb.runs[0]) == "hi alpha beta"
+    assert w.slab.shown.field_paints.len() == 2u64
+    let nc = w.slab.shown.field_paints[1].mark.at
+    assert nc.x == 65.0 && nc.y == 0.0 && nc.h == 24.0
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, ec_draw)
+    assert sh.core.fb.runs.len() == 2u64
+
     // Stale doc_rev on preedit_document fails closed (does not splice wrong offsets).
     if w.eph.preedit is .Some(p) {
         w.eph.preedit = .Some(Preedit { doc_rev: p.doc_rev + 1u64, ..p })
@@ -453,6 +477,108 @@ test "editor_chrome: wrapped IME preedit, .Fill wrap, stale rev, zero-alloc, and
     we.trim()
     assert we.slab.laid.editor_lines.preedit is .None
     assert we.slab.shown.editor_preedit_lines.cap() == 0u64
+}
+
+test "editor_chrome: over-cap preedit IME, ancestor clip, rotated reserve, and direct refresh" {
+    let text = ec_text()
+    let id = ec_id()
+
+    // 65,535 newlines (65,536 lines == EDITOR_MAX_LINES) + "a\nb" crosses the line cap:
+    // preedit still splices and keeps ime_cursor active so native IME is not torn down.
+    let nl_buf: Vec<u8> = Vec.with_capacity<u8>(EDITOR_MAX_LINES)
+    for _ in 0u64..EDITOR_MAX_LINES - 1u64 { nl_buf.push('\n') }
+    let .Some(ov) = ec_make(std.text.from_utf8_lossy(nl_buf.view_of())) else {
+        assert false; return
+    }
+    let wo = ui.Scene.open<EcMsg>(16, 320.0, 240.0)
+    wo.prefer(.Instant)
+    let sho = ui.Window.headless(.Dark)
+    let _ = wo.step_with(ov, mut sho, text, ec_draw)
+    wo.input_with(mut ov, .Focus { id }, ec_draw, ec_on)
+    ec_set_sel(mut wo, id, 1u32, 1u32)
+    let _ = wo.step_with(ov, mut sho, text, ec_draw)
+    assert wo.slab.shown.ime_cursor.active != 0u32 && wo.slab.shown.ime_cursor.y == 16.0
+    wo.input_with(
+        mut ov, .Preedit { text: "a\nb", cursor_start: 3u32, cursor_end: 3u32 }, ec_draw, ec_on,
+    )
+    let _ = wo.step_with(ov, mut sho, text, ec_draw)
+    assert wo.slab.shown.field_preedit_node == wo.slab.v.fields[0].node
+    assert wo.slab.shown.editor_preedit_block is .None
+    let oic = wo.slab.shown.ime_cursor
+    assert oic.active != 0u32 && oic.y == 16.0 && oic.sel_start == 1u32 && oic.sel_end == 1u32
+    // Even without a committed EditorBlock (or via direct refresh_field_chrome), inner-rect
+    // fallback keeps ime_cursor active and clears any stale editor_preedit_block.
+    wo.slab.shown.editor_blocks.clear()
+    refresh_field_chrome(
+        wo.slab.v.decl, wo.slab.v.fields.view_of(), wo.slab.v.field_stops.view_of(),
+        wo.slab.laid, text, mut wo.slab.shown, wo.eph,
+    )
+    assert wo.slab.shown.ime_cursor.active != 0u32 && wo.slab.shown.ime_cursor.y == 0.0
+    wo.input_with(
+        mut ov, .Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 }, ec_draw, ec_on,
+    )
+    let _ = wo.step_with(ov, mut sho, text, ec_draw)
+    assert wo.slab.shown.field_preedit_node == ui.NO_NODE
+
+    // Direct pub refresh_field_chrome clears a prior editor_preedit_block before re-splicing.
+    let .Some(dr) = ec_make("") else { assert false; return }
+    let wd = ui.Scene.open<EcMsg>(16, 200.0, 120.0)
+    wd.prefer(.Instant)
+    let shd = ui.Window.headless(.Dark)
+    let _ = wd.step_with(dr, mut shd, text, ec_draw)
+    wd.input_with(mut dr, .Focus { id }, ec_draw, ec_on)
+    wd.input_with(
+        mut dr, .Preedit { text: "ab\ncd", cursor_start: 5u32, cursor_end: 5u32 }, ec_draw, ec_on,
+    )
+    let _ = wd.step_with(dr, mut shd, text, ec_draw)
+    assert wd.slab.shown.editor_preedit_block is .Some(_)
+    let _ = wd.eph.set_preedit(id, std.bytes.of_str("あいう").view_of(), 9u32, 9u32)
+    refresh_field_chrome(
+        wd.slab.v.decl, wd.slab.v.fields.view_of(), wd.slab.v.field_stops.view_of(),
+        wd.slab.laid, text, mut wd.slab.shown, wd.eph,
+    )
+    assert wd.slab.shown.editor_preedit_block is .None
+    assert wd.slab.shown.ime_cursor.active != 0u32
+
+    // Default h: .Hug editor inside a 64 pt scroll view bounds reserve and marks to ancestor clip.
+    let hug_s = ec_lines_str(200u64)
+    let hug_len = hug_s.len().to_u32()
+    let .Some(hg) = ec_make(hug_s) else { assert false; return }
+    hg.h = .Hug
+    hg.scroll_h = 64.0
+    let sid = ui.key("root").child("sc").child("ed")
+    let wh = ui.Scene.open<EcMsg>(8, 320.0, 240.0)
+    wh.prefer(.Instant)
+    let shh = ui.Window.headless(.Dark)
+    let _ = wh.step_with(hg, mut shh, text, ec_draw)
+    let init_cap = wh.slab.shown.field_paints.cap()
+    wh.input_with(mut hg, .Focus { id: sid }, ec_draw, ec_on)
+    let _ = wh.step_with(hg, mut shh, text, ec_draw)
+    assert wh.slab.shown.field_paints.cap() == init_cap
+    ec_set_sel(mut wh, sid, 0u32, hug_len)
+    let _ = wh.step_with(hg, mut shh, text, ec_draw)
+    assert wh.slab.shown.field_paints.len() == 5u64 // 4 visible lines (64/16) + 1 caret
+    assert wh.slab.shown.field_paints.cap() == init_cap
+    assert wh.slab.shown.ime_cursor.active != 0u32
+
+    // Replacing a 1,000-byte selection with a 1-byte preedit keeps the next rotated Paint 0-alloc.
+    let kb: Vec<u8> = Vec.with_capacity<u8>(1000u64)
+    for _ in 0u64..1000u64 { kb.push('x') }
+    let .Some(rp) = ec_make(std.text.from_utf8_lossy(kb.view_of())) else { assert false; return }
+    let wr = ui.Scene.open<EcMsg>(8, 320.0, 240.0)
+    wr.prefer(.Instant)
+    let shr = ui.Window.headless(.Dark)
+    let _ = wr.step_with(rp, mut shr, text, ec_draw)
+    wr.input_with(mut rp, .Focus { id }, ec_draw, ec_on)
+    ec_set_sel(mut wr, id, 0u32, 1000u32)
+    wr.input_with(
+        mut rp, .Preedit { text: "a", cursor_start: 1u32, cursor_end: 1u32 }, ec_draw, ec_on,
+    )
+    let _ = wr.step_with(rp, mut shr, text, ec_draw)
+    wr.pending = wr.pending.join(.Paint)
+    let a0 = std.perf.heap_allocs()
+    assert wr.step_with(rp, mut shr, text, ec_draw) is .Paint
+    assert std.perf.heap_allocs() == a0
 }
 
 test "editor_chrome: non-uniform scale, collapsed scale, and live relayout" {
