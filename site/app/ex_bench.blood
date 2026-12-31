@@ -45,7 +45,6 @@ pub struct BenchState {
     pub hold_spent: bool
     pub hold_cooldown: bool
     pub hold_cap_gen: u32
-    pub boot_count: u32
     pub held_dir: i32
     pub groove_active: bool
     pub tabbed: bool
@@ -113,7 +112,7 @@ pub fn bench_new(init: str) -> BenchState {
         t2: bench_target(tab, 2u64), t3: bench_target(tab, 3u64),
         phone: false, muted: false, kawaii: false, visible: true, hidden: false,
         reduced: false, animating: false, raf_on: false,
-        summoned: false, hold_spent: false, hold_cooldown: false, hold_cap_gen: 0u32, boot_count: 0u32, held_dir: 0i32,
+        summoned: false, hold_spent: false, hold_cooldown: false, hold_cap_gen: 0u32, held_dir: 0i32,
         groove_active: false, tabbed: false, active_section: "bench",
         chant: 0u8, chant_bar: 0i32, tab_gain: 1.0, tab_age: 0.0,
         dance: DanceClock.new(), berry: 0.0,
@@ -168,7 +167,7 @@ priv fn bench_listen(s: BenchState, mut sub: web.Subs<BenchMsg>) {
     sub.media("(max-width: 640px)") { on => .PhoneMedia(on) }
     sub.visible { on => .PageVisible(on) }
     sub.window_key("kd") { move e => .WinKeyDown(move e) }
-    sub.window_key("ku", keyup: true) { move e => .WinKeyUp(move e) }
+    sub.window_key("ku", keyup: true, capture: true) { move e => .WinKeyUp(move e) }
     sub.window_blur(.WinBlur)
     sub.window_pointer_down { _e => .WinPointerDown }
     sub.fonts_ready("fonts", .FontsReady)
@@ -593,7 +592,7 @@ priv fn bench_key(mut s: BenchState, wke: web.WindowKeyEvent, mut cmds: web.Cmds
     let dir: i32 = if wke.key.key == "ArrowRight" { 1i32 } else if wke.key.key == "ArrowLeft" { -1i32 } else { 0i32 }
     if dir == 0i32 { return false }
     let groove_on = s.groove_active || s.summoned
-    if s.tabbed && !groove_on && wke.in_control { return false }
+    if s.tabbed && !groove_on && wke.in_widget { return false }
     cmds.prevent_default()
     if wke.key.repeat {
         if !s.muted && !s.reduced {
@@ -601,7 +600,6 @@ priv fn bench_key(mut s: BenchState, wke: web.WindowKeyEvent, mut cmds: web.Cmds
                 s.summoned = true
                 s.hold_spent = true
                 s.held_dir = dir
-                s.boot_count += 1u32
                 cmds.boot_island("requiem", topic: "groove_start", data: if dir > 0i32 { "1" } else { "-1" })
                 // First OS repeat steps once immediately while Requiem boots (bloodGroove.ts).
                 return bench_route_step(mut s, dir, mut cmds)
@@ -642,7 +640,6 @@ priv fn bench_key_up(mut s: BenchState, key: str, mut cmds: web.Cmds<BenchMsg>) 
         if s.summoned {
             s.summoned = false
             s.held_dir = 0i32
-            s.boot_count += 1u32
             cmds.boot_island("requiem", topic: "groove_release", data: "1")
         } else {
             s.held_dir = 0i32
@@ -655,7 +652,6 @@ priv fn bench_stop_groove(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
     if s.summoned || s.groove_active {
         s.summoned = false
         s.held_dir = 0i32
-        s.boot_count += 1u32
         cmds.boot_island("requiem", topic: "groove_stop", data: "1")
     }
 }

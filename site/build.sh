@@ -4,19 +4,32 @@
 set -eu
 
 BLOOD_WEB_REPO="${BLOOD_WEB_REPO:-https://github.com/anomalyco/blood-web.git}"
-BLOOD_WEB_REV="${BLOOD_WEB_REV:-35f0f90ccf02c1cb8af679c9c0a38637caad9256}"
+BLOOD_WEB_REV="${BLOOD_WEB_REV:-423c15a8ccf97de23b2a6db472fd9088d42d9a9e}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 BLOOD_DB="${BLOOD_DB:-target/blood-store}"
 BASE_PATH="${BASE_PATH:-}"
 
-cd "$(dirname "$0")"
+BLOOD_WEB_SRC=""
+if [ -n "${BLOOD_WEB_DIR:-}" ]; then
+  BLOOD_WEB_SRC="$(cd "$BLOOD_WEB_DIR" && pwd -P)"
+fi
 
-if [ ! -d .blood-web/pkg/web ]; then
-  if [ -n "${BLOOD_WEB_DIR:-}" ]; then
-    rm -rf .blood-web
-    cp -R "$BLOOD_WEB_DIR" .blood-web
-  else
-    rm -rf .blood-web
+cd "$(dirname "$0")"
+BLOOD_WEB_DST="$(pwd -P)/.blood-web"
+
+if [ -n "$BLOOD_WEB_SRC" ]; then
+  if [ "$BLOOD_WEB_SRC" != "$BLOOD_WEB_DST" ]; then
+    if [ -L .blood-web ]; then rm -f .blood-web; else rm -rf .blood-web; fi
+    cp -R "$BLOOD_WEB_SRC" .blood-web
+    : > .blood-web/.blood-web-local
+  fi
+else
+  cur_rev=""
+  if [ ! -L .blood-web ] && [ -d .blood-web/.git ] && [ ! -f .blood-web/.blood-web-local ]; then
+    cur_rev="$(git -C .blood-web rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [ ! -d .blood-web/pkg/web ] || [ ! -d .blood-web/pkg/web/build ] || [ "$cur_rev" != "$BLOOD_WEB_REV" ]; then
+    if [ -L .blood-web ]; then rm -f .blood-web; else rm -rf .blood-web; fi
     git init -q .blood-web
     git -C .blood-web remote add origin "$BLOOD_WEB_REPO"
     git -C .blood-web fetch -q --depth 1 origin "$BLOOD_WEB_REV"

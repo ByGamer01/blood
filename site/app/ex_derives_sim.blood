@@ -578,7 +578,7 @@ priv fn derives_paint(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
         b.update_texture_rgba(1u32, 360u32, 256u32, texels.view_of())
     } else {
         b.create_frag_program(1u32, derives_art_glsl())
-        b.create_texture_rgba(1u32, 360u32, 256u32, texels.view_of(), false, false)
+        b.create_texture_rgba(1u32, 360u32, 256u32, texels.view_of(), linear: false, repeat: false)
         s.gl_ready = true
     }
     b.use_program(1u32)

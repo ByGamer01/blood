@@ -503,8 +503,8 @@ pub fn hero_draw_gpu(mut s: HeroState, mut g: web.GpuBuffer) {
     g.resize(s.w, s.h, scale)
     if !s.gpu_init {
         g.create_frag_program(1u32, hero_ink_frag_glsl())
-        g.create_texture_rgba(1u32, 128u32, 128u32, s.ink.noise.view_of(), true, true)
-        g.create_texture_rgba(2u32, 48u32, 48u32, s.ink.bytes.view_of(), true, false)
+        g.create_texture_rgba(1u32, 128u32, 128u32, s.ink.noise.view_of(), linear: true, repeat: true)
+        g.create_texture_rgba(2u32, 48u32, 48u32, s.ink.bytes.view_of(), linear: true, repeat: false)
         s.gpu_init = true
     } else {
         g.update_texture_rgba(2u32, 48u32, 48u32, s.ink.bytes.view_of())

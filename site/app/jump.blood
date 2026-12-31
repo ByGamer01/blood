@@ -4,7 +4,7 @@ namespace bl_app
 
 pub const JUMP_REQ_WIN: u32 = 57u32
 pub const JUMP_REQ_STOPS: u32 = 58u32
-pub const JMP_REPEAT_MS: u32 = 260u32
+priv const JMP_REPEAT_MS: u32 = 260u32
 
 priv const JMP_RATE: f32 = 13.0
 priv const JMP_GAP: f32 = 70.0
@@ -105,7 +105,7 @@ pub fn JumpState.on_key<M>(mut j: JumpState, wke: web.WindowKeyEvent, groove_pla
     if (!down && !up) || has_mods { return false }
     if wke.in_editable { return false }
     // Someone who tabbed to a control is steering it, except while the song is playing.
-    if j.tabbed && !groove_playing && wke.in_control { return false }
+    if j.tabbed && !groove_playing && wke.in_widget { return false }
     cmds.prevent_default()
     cmds.stop_propagation()
     if wke.key.repeat && j.cooldown { return true }

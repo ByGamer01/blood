@@ -65,7 +65,7 @@ test "safety finishes with all reads in bounds on desktop and narrow" {
 
 // ── Effects clock ────────────────────────────────────────────────────────────
 
-test "effects syncs wall clock from HOST_CLOCK" {
+test "effects syncs wall clock from ClockEvent" {
     let s = effects_new("")
     let cmds = web.Cmds.new<EffectsMsg>()
     assert pt_near(s.wall, 1648.0, 0.001)
@@ -80,13 +80,20 @@ test "effects syncs wall clock from HOST_CLOCK" {
 
 // ── Bench hold & bar restart ─────────────────────────────────────────────────
 
+priv fn pt_hero_subs(s: HeroState) -> web.Subs<HeroMsg> {
+    let sub = web.Subs.new<HeroMsg>()
+    hero_listen(s, mut sub)
+    sub
+}
+
 test "bench summons at most one show per held arrow key" {
     let s = bench_new("")
     let cmds = web.Cmds.new<BenchMsg>()
 
     bench_on(mut s, .WinKeyDown(pt_win_key("ArrowRight", true)), mut cmds)
     assert s.summoned && s.hold_spent
-    assert s.boot_count == 1u32
+    let b1 = cmds.boot_islands()
+    assert b1.len() == 1u64 && b1[0u64].name == "requiem" && b1[0u64].topic == "groove_start" && b1[0u64].data == "1"
 
     s.groove_active = true
     cmds.clear()
@@ -96,17 +103,33 @@ test "bench summons at most one show per held arrow key" {
     cmds.clear()
     bench_on(mut s, .WinKeyDown(pt_win_key("ArrowRight", true)), mut cmds)
     assert !s.summoned && s.hold_spent
-    assert s.boot_count == 1u32
+    assert cmds.boot_islands().is_empty()
 
     cmds.clear()
     bench_on(mut s, .WinKeyUp(pt_win_key("ArrowRight", false)), mut cmds)
     assert !s.hold_spent && !s.summoned
-    assert s.boot_count == 1u32
+    assert cmds.boot_islands().is_empty()
 
     cmds.clear()
     bench_on(mut s, .WinKeyDown(pt_win_key("ArrowRight", true)), mut cmds)
     assert s.summoned && s.hold_spent
-    assert s.boot_count == 2u32
+    let b2 = cmds.boot_islands()
+    assert b2.len() == 1u64 && b2[0u64].name == "requiem" && b2[0u64].topic == "groove_start" && b2[0u64].data == "1"
+
+    // Tabbed focus inside an arrow-key widget stays local; ordinary buttons/tabs still step.
+    let kb = bench_new("")
+    kb.tabbed = true
+    cmds.clear()
+    bench_on(mut kb, .WinKeyDown(web.WindowKeyEvent { key: web.KeyEvent { key: "ArrowRight" }, in_control: true, in_widget: true }), mut cmds)
+    assert kb.tab == 0u32 && cmds.host_count() == 0u64
+    bench_on(mut kb, .WinKeyDown(web.WindowKeyEvent { key: web.KeyEvent { key: "ArrowRight" }, in_control: true, in_widget: false }), mut cmds)
+    assert kb.tab == 1u32
+
+    let j = JumpState.new()
+    j.tabbed = true
+    let jcmds = web.Cmds.new<HeroMsg>()
+    assert !j.on_key(web.WindowKeyEvent { key: web.KeyEvent { key: "ArrowDown" }, in_control: true, in_widget: true }, false, mut jcmds)
+    assert j.on_key(web.WindowKeyEvent { key: web.KeyEvent { key: "ArrowDown" }, in_control: true, in_widget: false }, false, mut jcmds)
 }
 
 test "bench_gpu_restart clamps only newly appearing rows" {
@@ -154,16 +177,14 @@ test "hero star polling parses readings, rejects regressions and schedules reche
     st.is_recheck = false
     let older = "{\"stars\":99999,\"updatedAt\":\"2026-12-28T06:00:00.000Z\",\"stale\":false}"
     assert !hero_star_on_fetch_ok(mut st, 200u32, older, false, true, false, mut cmds)
-    assert st.stars == seed
-    assert st.timer_mode == 1u8 && st.timer_ms == 30000u32
+    assert st.stars == seed && st.timer_mode == 1u8
 
     cmds.clear()
     st.in_flight = true
     st.is_recheck = false
     let stale_low = "{\"stars\":100,\"updatedAt\":\"2026-12-28T07:00:00.000Z\",\"stale\":true}"
     assert !hero_star_on_fetch_ok(mut st, 200u32, stale_low, false, true, false, mut cmds)
-    assert st.stars == seed
-    assert st.timer_mode == 2u8 && st.timer_ms == 3500u32
+    assert st.stars == seed && st.timer_mode == 2u8
 
     cmds.clear()
     st.in_flight = true
@@ -171,8 +192,46 @@ test "hero star polling parses readings, rejects regressions and schedules reche
     let higher = seed + 42u64
     let fresh_hi = "{\"stars\":${higher},\"updatedAt\":\"2026-12-28T07:05:00.000Z\",\"stale\":false}"
     assert hero_star_on_fetch_ok(mut st, 200u32, fresh_hi, false, true, false, mut cmds)
-    assert st.stars == higher
-    assert st.timer_mode == 1u8 && st.timer_ms == 30000u32
+    assert st.stars == higher && st.timer_mode == 1u8
+
+    // Exercise hero_listen's sub.response and sub.after wiring and exact delays end to end.
+    let .Ok(app) = try { web.TestApp.new(hero_app(), "")? } else { assert false; return }
+    let p1 = app.pending_fetches()
+    assert p1.len() == 1u64
+    let s0 = pt_hero_subs(app.state())
+    assert s0.timer_ms("star-abort-1") == .Some(6000u32)
+
+    app.reply_text(p1[0u64].0, 200u16, older)
+    assert app.state().star.stars == seed && app.state().star.timer_mode == 1u8
+    assert app.pending_fetches().is_empty()
+    let s1 = pt_hero_subs(app.state())
+    assert s1.timer_ms("star-poll-1") == .Some(30000u32)
+    assert !s1.has_timer("star-recheck-1") && !s1.has_timer("star-abort-1")
+
+    app.tick("star-recheck-1")
+    assert app.pending_fetches().is_empty()
+    app.tick("star-poll-1")
+    let p2 = app.pending_fetches()
+    assert p2.len() == 1u64 && !app.state().star.is_recheck
+
+    app.reply_text(p2[0u64].0, 200u16, stale_low)
+    assert app.state().star.stars == seed && app.state().star.timer_mode == 2u8
+    assert app.pending_fetches().is_empty()
+    let s2 = pt_hero_subs(app.state())
+    assert s2.timer_ms("star-recheck-1") == .Some(3500u32)
+    assert !s2.has_timer("star-poll-2")
+
+    app.tick("star-poll-2")
+    assert app.pending_fetches().is_empty()
+    app.tick("star-recheck-1")
+    let p3 = app.pending_fetches()
+    assert p3.len() == 1u64 && app.state().star.is_recheck
+
+    app.reply_text(p3[0u64].0, 200u16, fresh_hi)
+    assert app.state().star.stars == higher && app.state().star.timer_mode == 1u8
+    let s3 = pt_hero_subs(app.state())
+    assert s3.timer_ms("star-poll-2") == .Some(30000u32)
+    assert !s3.has_timer("star-recheck-2")
 }
 
 // ── Refinements slider underline ─────────────────────────────────────────────
@@ -238,7 +297,7 @@ test "drum machine bass uses C-major pentatonic in kawaii and D-minor in dark" {
 
 // ── Derives URL ──────────────────────────────────────────────────────────────
 
-test "derives selects SoA tab from HOST_POPSTATE query" {
+test "derives selects SoA tab from route and mount query" {
     let cmds = web.Cmds.new<DerivesMsg>()
     let s = derives_new("")
     assert s.tab == 0u32

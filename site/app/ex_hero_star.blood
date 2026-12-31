@@ -5,15 +5,14 @@ pub const HERO_STAR_SEED: u64 = 17382u64
 pub const HERO_STAR_SEED_UPDATED_AT: str = "2026-12-28T06:52:00.000Z"
 pub const HERO_STAR_REPO: str = "https://github.com/anomalyco/blood"
 
-pub const HERO_STAR_FETCH_REQ: u32 = 32u32
 pub const HERO_STAR_TIMER_REQ: u32 = 33u32
 pub const HERO_STAR_ABORT_REQ: u32 = 38u32
 pub const HERO_STAR_RECHECK_REQ: u32 = 39u32
 
 priv const HERO_STAR_PI: f32 = 3.141592653589793
-pub const HERO_STAR_POLL_MS: u32 = 30000u32
-pub const HERO_STAR_RECHECK_MS: u32 = 3500u32
-pub const HERO_STAR_FETCH_TIMEOUT_MS: u32 = 6000u32
+priv const HERO_STAR_POLL_MS: u32 = 30000u32
+priv const HERO_STAR_RECHECK_MS: u32 = 3500u32
+priv const HERO_STAR_FETCH_TIMEOUT_MS: u32 = 6000u32
 
 pub struct HeroStarReading {
     pub stars: u64,
@@ -58,7 +57,6 @@ pub struct HeroStar {
     pub is_recheck: bool,
     pub fetch_id: Option<web.RequestId>,
     pub timer_mode: u8,
-    pub timer_ms: u32,
     pub poll_gen: u32,
     pub recheck_gen: u32,
     pub abort_gen: u32,
@@ -102,7 +100,6 @@ pub fn hero_star_new() -> HeroStar {
         is_recheck: false,
         fetch_id: .None,
         timer_mode: 0u8,
-        timer_ms: 0u32,
         poll_gen: 0u32,
         recheck_gen: 0u32,
         abort_gen: 0u32,
@@ -113,11 +110,9 @@ priv fn hero_star_schedule(mut st: HeroStar, again: bool) {
     st.timer = true
     if again {
         st.timer_mode = 2u8
-        st.timer_ms = HERO_STAR_RECHECK_MS
         st.recheck_gen += 1u32
     } else {
         st.timer_mode = 1u8
-        st.timer_ms = HERO_STAR_POLL_MS
         st.poll_gen += 1u32
     }
 }
@@ -125,7 +120,6 @@ priv fn hero_star_schedule(mut st: HeroStar, again: bool) {
 pub fn hero_star_refresh(mut st: HeroStar, hidden: bool, recheck: bool, mut cmds: web.Cmds<HeroMsg>) {
     if hidden || st.in_flight { return }
     st.timer_mode = 0u8
-    st.timer_ms = 0u32
     st.timer = false
     st.in_flight = true
     st.is_recheck = recheck
@@ -138,7 +132,6 @@ pub fn hero_star_refresh(mut st: HeroStar, hidden: bool, recheck: bool, mut cmds
 
 pub fn hero_star_stop(mut st: HeroStar, mut cmds: web.Cmds<HeroMsg>) {
     st.timer_mode = 0u8
-    st.timer_ms = 0u32
     st.timer = false
     if st.in_flight {
         st.in_flight = false
@@ -224,7 +217,6 @@ pub fn hero_star_on_timeout(mut st: HeroStar, req_id: u32, gen: u32, hidden: boo
     if req_id == HERO_STAR_TIMER_REQ {
         if gen == st.poll_gen && st.timer_mode == 1u8 {
             st.timer_mode = 0u8
-            st.timer_ms = 0u32
             st.timer = false
             hero_star_refresh(mut st, hidden, false, mut cmds)
         }
@@ -233,7 +225,6 @@ pub fn hero_star_on_timeout(mut st: HeroStar, req_id: u32, gen: u32, hidden: boo
     if req_id == HERO_STAR_RECHECK_REQ {
         if gen == st.recheck_gen && st.timer_mode == 2u8 {
             st.timer_mode = 0u8
-            st.timer_ms = 0u32
             st.timer = false
             hero_star_refresh(mut st, hidden, true, mut cmds)
         }
@@ -475,9 +466,9 @@ pub fn hero_star_link(s: HeroState, mut v: web.View<HeroMsg>) {
         v.attr("rel", "noopener")
         v.attr("aria-label", "Star on GitHub, ${hero_star_fmt(s.star.stars)} stars")
         v.on(web.POINTER_ENTER) { _e => .Some(.StarEnter) }
-        v.on(web.POINTER_MOVE) { pe => .Some(.StarMove(pe)) }
+        v.on(web.POINTER_MOVE, stop: true) { pe => .Some(.StarMove(pe)) }
         v.on(web.POINTER_LEAVE) { _e => .Some(.StarLeave) }
-        v.on(web.POINTER_DOWN) { _e => .Some(.StarDown) }
+        v.on(web.POINTER_DOWN, stop: true) { _e => .Some(.StarDown) }
         v.on(web.POINTER_UP) { _e => .Some(.StarUp) }
         v.on(web.POINTER_CANCEL) { _e => .Some(.StarLeave) }
         v.on(web.FOCUS_IN) { _e => .Some(.StarFocus) }

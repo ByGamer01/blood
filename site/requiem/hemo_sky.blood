@@ -372,7 +372,7 @@ priv fn hs_init_gpu(mut buf: web.GpuBuffer) {
     buf.create_program(HS_PROG_SKY, hs_glsl_vertex(), hs_glsl_atmosphere())
     buf.create_program(HS_PROG_PUFF, hs_glsl_vertex(), hs_glsl_illuminate())
     buf.create_program(HS_PROG_STORM, hs_glsl_vertex(), hs_glsl_weather())
-    buf.create_texture_rgba(HS_TEX_ATLAS, HS_TILE_W * 3u32, HS_TILE_H * 2u32, empty.view_of(), true, false)
+    buf.create_texture_rgba(HS_TEX_ATLAS, HS_TILE_W * 3u32, HS_TILE_H * 2u32, empty.view_of(), linear: true, repeat: false)
     buf.create_fbo(HS_FBO_ATLAS, HS_TEX_ATLAS)
     let noise = hs_noise_bytes()
     buf.create_texture_3d_r8(HS_TEX_NOISE, 32u32, 32u32, 32u32, noise.view_of(), true)

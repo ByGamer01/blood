@@ -582,7 +582,7 @@ priv fn finale_paint(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
     g.resize(s.w, s.h, s.dpr)
     if !s.gl_ready {
         g.create_program(1u32, finale_vertex_glsl(), finale_fragment_glsl())
-        g.create_texture_rgba(2u32, 224u32, 104u32, s.pixels.view_of(), true, true)
+        g.create_texture_rgba(2u32, 224u32, 104u32, s.pixels.view_of(), linear: true, repeat: true)
         g.create_buffer(3u32, s.marks.view_of(), true)
         g.bind_attrib(3u32, 0u32, 3u32, 32u32, 0u32)
         g.bind_attrib(3u32, 1u32, 2u32, 32u32, 12u32)

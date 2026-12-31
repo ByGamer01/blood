@@ -278,7 +278,7 @@ priv fn derives_select_tab(mut s: DerivesState, next: u32, sound: bool, mut cmds
 }
 /// Opens the tab `?derive=` names. The page's first look at its address jumps straight there; going
 /// back or forward travels, unless the address still asks for the tab it did before.
-pub fn derives_read_url(mut s: DerivesState, url: str, first: bool, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+priv fn derives_read_url(mut s: DerivesState, url: str, first: bool, mut cmds: web.Cmds<DerivesMsg>) -> bool {
     let want = derives_url_tab(url)
     let same = want == s.url_tab
     s.url_tab = want
@@ -469,7 +469,7 @@ priv fn derives_star_button(s: DerivesState, i: u64, mut v: web.View<DerivesMsg>
     let left = mot_num(derives_px_f(s.sx[i]) / 4.0)
     let top = mot_num(100.0 * derives_py_f(s.sy[i]) / 244.0)
     v.el("button") { v =>
-        v.attr("type", "button"); v.class("draggable-star"); v.attr("style", "left:${left}%;top:${top}%")
+        v.attr("type", "button"); v.class("draggable-star"); v.attr("data-bw-keys", ""); v.attr("style", "left:${left}%;top:${top}%")
         v.attr("aria-label", "Star ${n}, x ${derives_point_x(s, i)}, y ${derives_point_y(s, i)}"); v.attr("aria-pressed", if s.sel == n { "true" } else { "false" })
         v.on_click(.Star(n)); v.on(web.KEY_DOWN) { ke => .Some(.StarKey(n, derives_key_clone(ke))) }
         v.on(web.POINTER_DOWN) { pe => .Some(.StarDown(n, pe)) }; v.on(web.POINTER_MOVE) { pe => .Some(.StarMove(n, pe)) }; v.on(web.POINTER_UP) { _pe => .Some(.StarUp) }; v.on(web.POINTER_CANCEL) { _pe => .Some(.StarUp) }; v.on(web.LOST_POINTER_CAPTURE) { _pe => .Some(.StarUp) }
