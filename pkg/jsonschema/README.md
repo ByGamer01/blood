@@ -52,14 +52,19 @@ Pure-Blood, zero-`unsafe` JSON Schema compiler and validator (`namespace jsonsch
   (1677-09-21 through 2262-04-11).
 - Custom `$vocabulary` metaschemas that disable standard vocabularies are not
   evaluated; all Draft 2020-12 validation and applicator keywords stay active.
-- `pattern` and `patternProperties` use `pkg/regex` syntax (backreferences and
-  over-budget patterns are refused with `Error.Kind.InvalidPattern`), deduplicated
-  per schema and capped at 65,536 bytes per pattern, 1,024 distinct patterns,
-  262,144 total distinct pattern bytes, and a conservative `{m,n}` unroll
-  estimate of 131,072 (charged to compile `max_steps`). Patterns up to 4,096
-  bytes try `BudgetMode.ConstBounded` first and fall back to `BudgetMode.Runtime`
-  only within those caps. `format: "regex"` uses syntax-only
-  `regex.parse_unicode` (charged to `max_steps`).
+- `pattern` and `patternProperties` use `pkg/regex` syntax (invalid or
+  unsupported syntax is refused with `Error.Kind.InvalidPattern`; over-budget
+  patterns with `Error.Kind.LimitExceeded`), deduplicated per schema and capped
+  at 65,536 bytes per pattern, 1,024 distinct patterns, 262,144 total distinct
+  pattern bytes, and 131,072 unrolled AST nodes / compiled PikeVM instructions
+  via `regex.CompileOptions.max_ops` (charged to compile `max_steps` using
+  `Parsed.node_cost` and `Matcher.op_count`). Patterns up to 4,096 bytes try
+  `BudgetMode.ConstBounded` first and fall back to `BudgetMode.Runtime` within
+  those caps. Matching charges `max_steps` (1 step per 64 bytes for linear
+  scans, or per 64 `max(1, op_count) * (len + 1)` when `Matcher.uses_pike()` is
+  true). `format: "regex"` uses syntax-only `regex.parse_runtime` (charged to
+  `max_steps`), returning `Verdict.LimitExceeded { kind: .Steps }` on parser
+  budget refusals so `not` never flips them to `Valid`.
 - `multipleOf` charges `max_steps` on both the `u64` and `> u64.MAX` paths;
   divisors above `u64.MAX` use `std.bigint.BigInt` remainder and modular
   exponentiation (`10^shift mod b`) with no fixed exponent-gap cutoff, returning

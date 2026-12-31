@@ -376,15 +376,24 @@ test "regex compile caps pattern size and unroll, deduplicates, and format regex
     }
     assert refused
 
-    // Nested repetition bomb is rejected by the unroll cap before Runtime compile.
-    let bomb_sv = parse_json(r##"{"pattern":"(a{1000}){1000}"}"##)?
-    let bomb_refused: bool = try {
-        let _ = Schema.compile(bomb_sv)?
-        false
-    } catch {
-        Error { kind, .. } => kind is .LimitExceeded,
+    // Nested repetition bombs (including quantified groups) are rejected via
+    // `Parsed.node_cost` / `CompileOptions.max_ops` as `LimitExceeded`.
+    for bomb in [
+        "(a{1000}){1000}",
+        "(a{500}){500}",
+        "(a{500})+{500}",
+        "(a{500})*{500}",
+        "(a{500})?{500}",
+    ] {
+        let bomb_sv = parse_json("{\"pattern\":\"${bomb}\"}")?
+        let bomb_refused: bool = try {
+            let _ = Schema.compile(bomb_sv)?
+            false
+        } catch {
+            Error { kind, .. } => kind is .LimitExceeded,
+        }
+        assert bomb_refused
     }
-    assert bomb_refused
 
     // Real-world >4 KiB patterns and `{1,256}` URL-style quantifiers compile.
     let med = std.text.repeat("a", 10_000)
@@ -410,7 +419,34 @@ test "regex compile caps pattern size and unroll, deduplicates, and format regex
 
     let fr = Schema.compile(parse_json(r##"{"format":"regex"}"##)?, Options { format: .Assert })?
     assert fr.is_valid(parse_json(r##""^[a-z]+$""##)?)
+    assert fr.is_valid(parse_json(r##""^[a-z]{5000}$""##)?)
     assert !fr.is_valid(parse_json(r##""[unclosed""##)?)
+
+    // Over-budget `format: "regex"` yields `LimitExceeded`, never flipped by `not`.
+    let not_fr = Schema.compile(
+        parse_json(r##"{"not":{"format":"regex"}}"##)?,
+        Options { format: .Assert },
+    )?
+    assert not_fr.is_valid(parse_json(r##""[unclosed""##)?)
+    let huge_re = parse_json(r##""(a{10000}){10000}""##)?
+    assert fr.validate(huge_re) is .LimitExceeded { kind: .Steps }
+    assert not_fr.validate(huge_re) is .LimitExceeded { kind: .Steps }
+
+    // PikeVM matches charge `op_count * (len + 1) / 64` in both `pattern` and
+    // `patternProperties`, returning `LimitExceeded` instead of flipping `not`.
+    let pike_pat = "(?m)^(a?b?){2000}$$"
+    let pike_opts = Options { max_steps: 20_000 }
+    let pike_s = Schema.compile(
+        parse_json("{\"not\":{\"pattern\":\"${pike_pat}\"}}")?,
+        pike_opts,
+    )?
+    let hay = std.text.repeat("a", 512)
+    assert pike_s.validate(parse_json("\"${hay}\"")?) is .LimitExceeded { kind: .Steps }
+    let pike_pp = Schema.compile(
+        parse_json("{\"patternProperties\":{\"${pike_pat}\":{\"type\":\"integer\"}}}")?,
+        pike_opts,
+    )?
+    assert pike_pp.validate(parse_json("{\"${hay}\":1}")?) is .LimitExceeded { kind: .Steps }
 }
 
 test "object scans, unevaluatedProperties, and compile defs/enum charge max_steps" {

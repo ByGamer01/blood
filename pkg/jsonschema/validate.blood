@@ -629,7 +629,9 @@ priv fn eval_string(
         }
     }
     if node.pattern_idx is .Some(idx) {
-        if !regex.is_match(c.matchers[idx.to_u64()], s) {
+        let matched = match_regex(c.matchers[idx.to_u64()], s, mut st)
+        if st.limit_hit is .Some(_) { return false }
+        if !matched {
             record(c, mode, mut st, mut out, node, "pattern", "string does not match pattern")
             ok = false
             if should_bail(mode, st) { return false }
@@ -887,7 +889,9 @@ priv fn eval_object(
                     }
                     st.steps_left -= 1
                     let pp = node.pattern_properties[j]
-                    if regex.is_match(c.matchers[pp.matcher_idx.to_u64()], k) {
+                    let pp_hit = match_regex(c.matchers[pp.matcher_idx.to_u64()], k, mut st)
+                    if st.limit_hit is .Some(_) { return false }
+                    if pp_hit {
                         matched = true
                         if amode is .Track { let _ = ann.props.insert(k.clone()) }
                         if !eval_child_token(c, pp.schema, pv, k, depth, mode, mut st, mut out) {
@@ -1025,16 +1029,47 @@ priv fn check_format(fmt: str, s: str, mut st: EvalState) -> bool {
             true
         },
         "regex" => {
-            // Syntax-only parse under `ConstBounded` (no DFA/NFA unrolling).
+            // Syntax-only parse under `Runtime` budgets (no DFA/NFA unrolling, and no
+            // 4,096-byte / 4,096-repeat `ConstBounded` ceiling). Budget refusals surface
+            // as `LimitExceeded` so an enclosing `not` never flips them to `Valid`.
             let cost = s.len().checked_add(1) ?? std.u64.MAX
             if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) {
                 return false
             }
-            let _ = regex.parse_unicode(s) catch {
-                regex.Refused { .. } => return false,
+            let _ = regex.parse_runtime(s) catch {
+                regex.Refused { why, .. } => {
+                    if is_regex_budget_refusal(why) {
+                        st.limit_hit = .Some(.Steps)
+                    }
+                    return false
+                },
             }
             true
         },
         _ => true,
     }
+}
+
+/// Op-bytes (PikeVM) or input bytes (linear DFA/literal scan) charged per step.
+/// Keeps the default 250,000-step budget around 16M PikeVM op-bytes so realistic
+/// schemas run on multi-kilobyte strings while large PikeVM patterns stay bounded.
+priv const REGEX_WORK_PER_STEP: u64 = 64
+
+priv fn match_regex(m: regex.Matcher, hay: str, mut st: EvalState) -> bool {
+    let span = hay.len().checked_add(1) ?? std.u64.MAX
+    let work = if m.uses_pike() {
+        let ops = std.num.max<u64>(1, m.op_count())
+        ops.checked_mul(span) ?? std.u64.MAX
+    } else {
+        span
+    }
+    let cost = if work == std.u64.MAX {
+        std.u64.MAX
+    } else {
+        work / REGEX_WORK_PER_STEP + 1
+    }
+    if !charge_steps(mut st.steps_left, mut st.limit_hit, cost) {
+        return false
+    }
+    regex.is_match(m, hay)
 }
