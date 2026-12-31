@@ -63,6 +63,10 @@
 //   The renamed `arrow.NullBuffer.from_buffer` and `arrow.NullView.from_slice`
 //   also target 4-argument `from_parts` (defaulted `null_count: Option<u64> =
 //   .None`), so 3-argument function-value references need adapters.
+// - Unreleased post-v0.0.28 cleanup (no v0.0.28 caller edits needed; kept out
+//   of `.Note`/`.Rename`): `ui.ios.Keyboard` and `ui.ios.ReturnKey` moved to
+//   `ui.Keyboard` and `ui.ReturnKey`, and `ui.ios.EditorSync` now references
+//   those shared enums.
 
 Migration {
     schema_version: 1
@@ -91,7 +95,18 @@ Migration {
         .Note { symbol: "arrow.write_record_batch_message", message: "options moved to trailing defaulted slot: (mut out, batch, mut scratch, options: IpcWriteOptions = IpcWriteOptions {})", origin: .Blood }
         .Note { symbol: "audio.BoomSpec.at", message: "removed; write audio.BoomSpec { at_ns: value, ..spec } or set at_ns in the struct literal", origin: .Blood }
         .Note { symbol: "audio.ChipSpec.at", message: "removed; write audio.ChipSpec { at_ns: value, ..spec } or set at_ns in the struct literal", origin: .Blood }
+        .Note { symbol: "audio.CytomicSvf.new", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 2-arg calls keep compiling, function-value references must match the new 3-arg signature", origin: .Blood }
+        .Note { symbol: "audio.CytomicSvf.set_params", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 3-arg calls keep compiling, function-value references must match the new 4-arg signature", origin: .Blood }
         .Note { symbol: "audio.GlassSpec.at", message: "removed; write audio.GlassSpec { at_ns: value, ..spec } or set at_ns in the struct literal", origin: .Blood }
+        .Note { symbol: "audio.Hp4.new", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 1-arg calls keep compiling, function-value references must match the new 2-arg signature", origin: .Blood }
+        .Note { symbol: "audio.Ladder2x.new", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 3-arg calls keep compiling, function-value references must match the new 4-arg signature", origin: .Blood }
+        .Note { symbol: "audio.Ladder2x.set_params", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 4-arg calls keep compiling, function-value references must match the new 5-arg signature", origin: .Blood }
+        .Note { symbol: "audio.Ladder2x.set_params_smooth", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 5-arg calls keep compiling, function-value references must match the new 6-arg signature", origin: .Blood }
+        .Note { symbol: "audio.LadderFilter.new", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 3-arg calls keep compiling, function-value references must match the new 4-arg signature", origin: .Blood }
+        .Note { symbol: "audio.LadderFilter.phase_at", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 2-arg calls keep compiling, function-value references must match the new 3-arg signature", origin: .Blood }
+        .Note { symbol: "audio.LadderFilter.set_params", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 4-arg calls keep compiling, function-value references must match the new 5-arg signature", origin: .Blood }
+        .Note { symbol: "audio.LadderFilter.set_params_smooth", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 5-arg calls keep compiling, function-value references must match the new 6-arg signature", origin: .Blood }
+        .Note { symbol: "audio.MidSideLowCut.new", message: "now takes trailing sr_hz: f32 = SR_F32 (48000.0); existing 2-arg calls keep compiling, function-value references must match the new 3-arg signature", origin: .Blood }
         .Note { symbol: "audio.ModalSpec.at", message: "removed; write audio.ModalSpec { at_ns: value, ..spec } or set at_ns in the struct literal", origin: .Blood }
         .Note { symbol: "audio.PluckSpec.at", message: "removed; write audio.PluckSpec { at_ns: value, ..spec } or set at_ns in the struct literal", origin: .Blood }
         .Note { symbol: "audio.Score.drums", message: "now takes trailing options: DrumOptions = DrumOptions {} (existing 7-arg calls keep compiling; function-value references must match the new 8-arg signature)", origin: .Blood }
@@ -119,6 +134,7 @@ Migration {
         .Note { symbol: "lz4.compress_frame_into", message: "now takes (src: [u8], mut out: Vec<u8>, options: FrameOptions = FrameOptions {}) -> u64 (existing 2-arg calls keep compiling; function-value references must match the new signature)", origin: .Blood }
         .Note { symbol: "lz4.compress_frame_with_scratch_into", message: "options moved last and defaulted; now takes (src: [u8], mut scratch: CompressScratch, mut out: Vec<u8>, options: FrameOptions = FrameOptions {}) -> u64", origin: .Blood }
         .Note { symbol: "lz4.decompress_block_slice", message: "now takes (src: [u8], mut dst: [u8], base: u64 = 0) -> u64 fails { Error } (existing 2-arg calls keep compiling; function-value references, including renamed aliases, must match the new signature)", origin: .Blood }
+        .Note { symbol: "mcp.http.Client.Config", message: "adds defaulted pub max_buffered_event_bytes: u64 = 16_777_216 and pub max_sse_response_bytes: u64 = 67_108_864 (both must be > 0); existing literals keep compiling, update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "metrics.Registry.register_counter_vec_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
         .Note { symbol: "metrics.Registry.register_counter_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
         .Note { symbol: "metrics.Registry.register_float_counter_vec_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
@@ -154,18 +170,26 @@ Migration {
         .Note { symbol: "otel.http.LogSink.Config.from_env", message: "now takes no arguments (drops default_service) and loads resource via otel.resource_from_env() from OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, defaulting service.name to \"unknown_service\"; call cfg.resource = cfg.resource.merge(otel.Resource.with_service_name(\"app\")) to override in code", origin: .Blood }
         .Note { symbol: "parquet.ColStatsResult", message: "replaces has_int/min_int/max_int, has_uint/min_uint/max_uint, has_bytes/min_bytes/max_bytes, and has_float/min_float/max_float with defaulted inclusive (min, max) Option fields: int_bounds, uint_bounds, bytes_bounds, and float_bounds", origin: .Blood }
         .Note { symbol: "parquet.FilterSumResult", message: "replaces parallel sums: Vec<I128> and has_val: Vec<bool> with sums: Vec<Option<I128>> (.None when no non-null row matched)", origin: .Blood }
+        .Note { symbol: "regex.CompileOptions", message: "adds defaulted pub max_ops: Option<u64> = .None to tighten unrolled node cost and PikeVM instruction count; existing literals keep compiling, update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "trie.IpNet.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv4Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
         .Note { symbol: "trie.Ipv6Net.parse", message: "parameter changed from s: str to input: [u8]; existing str calls keep compiling, update function-value references", origin: .Blood }
+        .Note { symbol: "tui.Style.plain", message: "removed; use tui.Style {}", origin: .Blood }
+        .Note { symbol: "tui.Theme.from", message: "now takes trailing ground: terminal.Ground = terminal.Ground {}; existing 2-arg calls keep compiling; fn-value references must match the new 3-arg signature", origin: .Blood }
+        .Note { symbol: "tui.kit.TableState.new", message: "removed; use tui.kit.TableState {}", origin: .Blood }
+        .Note { symbol: "tui.kit.table_resolve_widths", message: "now takes trailing method: ui.tokens.WidthMethod = .Unicode; existing 3-arg calls keep compiling; fn-value references must match the new 4-arg signature", origin: .Blood }
         .Note { symbol: "ui.View.editor", message: "now takes spec: ui.EditorSpec = ui.EditorSpec {} and send: (move ui.EditorChange) -> Msg; apply changes with SharedDocument.apply_change", origin: .Blood }
         .Note { symbol: "ui.View.editor_in", message: "removed; call v.editor(key, label, s, owner, ui.EditorSpec { w, h, font: .Some(font) }, send)", origin: .Blood }
         .Note { symbol: "ui.View.editor_in_styled", message: "removed; call v.editor(key, label, s, owner, ui.EditorSpec { w, h, style }, send)", origin: .Blood }
         .Note { symbol: "ui.View.editor_styled", message: "removed; call v.editor(key, label, s, owner, ui.EditorSpec { style }, send)", origin: .Blood }
+        .Note { symbol: "ui.android.Editor", message: "keyboard and action fields now have types ui.Keyboard and ui.ReturnKey (moved from ui.android); leading-dot literals keep compiling, use .Decimal where .Number accepted decimals", origin: .Blood }
+        .Note { symbol: "ui.android.Keyboard", message: "moved to ui.Keyboard with 4 new variants (Email, Search, Decimal, Phone); update exhaustive matches, and use .Decimal on Android for TYPE_NUMBER_FLAG_DECIMAL because .Number now sets TYPE_CLASS_NUMBER only", origin: .Blood }
         .Note { symbol: "ui.app.WinDecl", message: "now sealed against external struct literals and ..base spreads (added priv traffic_light_inset field)", origin: .Blood }
         .Note { symbol: "ui.engine.FieldRequest", message: "adds defaulted pub editor: Option<ui.engine.EditorTarget> = .None; existing literals keep compiling, update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "ui.engine.HostTextOps.empty", message: "internal to pkg/ui; now returns Option<ui.engine.HostMeasure> (ink, width_cacheable, and metrics_cacheable) instead of Option<ui.engine.GlyphMetrics>; update custom layers or call ui.engine.text_empty", origin: .Blood }
         .Note { symbol: "ui.engine.HostTextOps.line", message: "internal to pkg/ui; now returns Option<ui.engine.HostMeasure> (ink, width_cacheable, and metrics_cacheable) instead of Option<ui.engine.GlyphMetrics>; update custom layers or call ui.engine.text_line", origin: .Blood }
         .Note { symbol: "ui.engine.HostTextOps.wrap", message: "internal to pkg/ui; now returns Option<ui.engine.HostMeasure> (ink, width_cacheable, and metrics_cacheable) instead of Option<ui.engine.GlyphMetrics>; update custom layers or call ui.engine.text_wrap", origin: .Blood }
+        .Note { symbol: "ui.engine.ScrollAt", message: "adds defaulted pub host_driven: bool = false; existing literals keep compiling, update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "uint.U128.format_hex_upper_into", message: "removed; call uint.U128.format_hex_into(x, mut out, .Upper) or x.format_hex_into(mut out, .Upper)", origin: .Blood }
         .Note { symbol: "uint.U128.one", message: "removed; use uint.U128.ONE", origin: .Blood }
         .Note { symbol: "uint.U128.to_hex_bytes_upper", message: "removed; call uint.U128.to_hex_bytes(x, .Upper) or x.to_hex_bytes(.Upper)", origin: .Blood }
@@ -178,6 +202,9 @@ Migration {
         .Note { symbol: "uint.U512.one", message: "removed; use uint.U512.ONE", origin: .Blood }
         .Note { symbol: "uint.U512.to_hex_bytes_upper", message: "removed; call uint.U512.to_hex_bytes(x, .Upper) or x.to_hex_bytes(.Upper)", origin: .Blood }
         .Note { symbol: "uint.U512.zero", message: "removed; use uint.U512.ZERO", origin: .Blood }
+        .Note { symbol: "yaml.Doc.as_bytes", message: "now returns Option<[u8]> (.None for non-scalar/non-alias, out-of-range id, or view-parsed doc without retained source)", origin: .Blood }
+        .Note { symbol: "yaml.Doc.as_bytes_with", message: "now returns Option<[u8]> (.None for non-scalar/non-alias, out-of-range id, or src shorter than span)", origin: .Blood }
+        .Note { symbol: "yaml.Doc.bytes_of", message: "removed; call yaml.Doc.as_bytes_with and handle Option<[u8]>", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse", message: "now takes (input: [u8], options: Options = Options {}) -> Doc fails { Error } (str auto-borrows to [u8], so existing 1-arg calls keep compiling; fn-value references, including renamed aliases, must match the new signature; pass Options { documents: .Stream } for multi-document input)", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse_all", message: "removed; call yaml.Doc.parse(input, yaml.Options { documents: .Stream })", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse_all_bytes", message: "removed; call yaml.Doc.parse(input, yaml.Options { documents: .Stream })", origin: .Blood }
@@ -194,8 +221,12 @@ Migration {
         .Note { symbol: "yaml.Doc.parse_into_with", message: "removed; call yaml.Doc.parse_into(mut doc, input, mut scratch, options)", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse_view_into", message: "now takes (mut doc: Doc, src: [u8], mut scratch: ParseScratch, options: Options = Options {}) fails { Error } (mut doc moved first, defaulted options added; pass Options { documents: .Stream } for multi-document input)", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse_view_into_with", message: "removed; call yaml.Doc.parse_view_into(mut doc, src, mut scratch, options)", origin: .Blood }
+        .Note { symbol: "yaml.EmitOptions", message: "indent: 0 now clamps to 1 instead of 2; default remains 2", origin: .Blood }
+        .Note { symbol: "yaml.EmitOptions.default", message: "removed; use yaml.EmitOptions {}", origin: .Blood }
         .Note { symbol: "yaml.Options", message: "adds pub documents: yaml.Documents = .Single (use .Stream to accept multiple documents); update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "yaml.Options.default", message: "removed; use yaml.Options {}", origin: .Blood }
+        .Note { symbol: "yaml.emit", message: "now takes trailing options: EmitOptions = EmitOptions {}; existing 1-arg calls keep compiling; fn-value references must match the new 2-arg signature", origin: .Blood }
+        .Note { symbol: "yaml.emit_with_src", message: "options now defaults to EmitOptions {}; existing 3-arg calls keep compiling", origin: .Blood }
         .Note { symbol: "yaml.parse_all", message: "removed; call yaml.Doc.parse(input, yaml.Options { documents: .Stream })", origin: .Blood }
         .Note { symbol: "yaml.parse_all_bytes", message: "removed; call yaml.Doc.parse(input, yaml.Options { documents: .Stream })", origin: .Blood }
         .Note { symbol: "yaml.parse_all_bytes_with", message: "removed; call yaml.Doc.parse(input, yaml.Options { documents: .Stream, ..options })", origin: .Blood }
@@ -212,6 +243,19 @@ Migration {
         .Rename { from: "arrow.read_stream_with", to: "arrow.read_stream", origin: .Blood }
         .Rename { from: "arrow.write_file_with", to: "arrow.write_file", origin: .Blood }
         .Rename { from: "arrow.write_stream_with", to: "arrow.write_stream", origin: .Blood }
+        .Rename { from: "audio.CytomicSvf.new_at_sr", to: "audio.CytomicSvf.new", origin: .Blood }
+        .Rename { from: "audio.CytomicSvf.set_params_at_sr", to: "audio.CytomicSvf.set_params", origin: .Blood }
+        .Rename { from: "audio.Hp4.new_at_sr", to: "audio.Hp4.new", origin: .Blood }
+        .Rename { from: "audio.Hp4.set_cutoff_at_sr", to: "audio.Hp4.set_cutoff", origin: .Blood }
+        .Rename { from: "audio.Ladder2x.new_at_sr", to: "audio.Ladder2x.new", origin: .Blood }
+        .Rename { from: "audio.Ladder2x.set_params_at_sr", to: "audio.Ladder2x.set_params", origin: .Blood }
+        .Rename { from: "audio.Ladder2x.set_params_smooth_at_sr", to: "audio.Ladder2x.set_params_smooth", origin: .Blood }
+        .Rename { from: "audio.LadderFilter.new_at_sr", to: "audio.LadderFilter.new", origin: .Blood }
+        .Rename { from: "audio.LadderFilter.phase_at_sr", to: "audio.LadderFilter.phase_at", origin: .Blood }
+        .Rename { from: "audio.LadderFilter.set_params_at_sr", to: "audio.LadderFilter.set_params", origin: .Blood }
+        .Rename { from: "audio.LadderFilter.set_params_smooth_at_sr", to: "audio.LadderFilter.set_params_smooth", origin: .Blood }
+        .Rename { from: "audio.MidSideLowCut.new_at_sr", to: "audio.MidSideLowCut.new", origin: .Blood }
+        .Rename { from: "audio.MidSideLowCut.set_cutoffs_at_sr", to: "audio.MidSideLowCut.set_cutoffs", origin: .Blood }
         .Rename { from: "decimal.Decimal.add_with", to: "decimal.Decimal.checked_add", origin: .Blood }
         .Rename { from: "decimal.Decimal.div_with", to: "decimal.Decimal.checked_div", origin: .Blood }
         .Rename { from: "decimal.Decimal.encode_json_number", to: "decimal.Decimal.to_str", origin: .Blood }
@@ -253,6 +297,9 @@ Migration {
         .Rename { from: "trie.RadixMap.replace_str", to: "trie.RadixMap.replace", origin: .Blood }
         .Rename { from: "trie.RadixSet.contains_str", to: "trie.RadixSet.contains", origin: .Blood }
         .Rename { from: "trie.RadixSet.insert_str", to: "trie.RadixSet.insert", origin: .Blood }
+        .Rename { from: "tui.Theme.from_ground", to: "tui.Theme.from", origin: .Blood }
+        .Rename { from: "tui.kit.table_resolve_widths_with", to: "tui.kit.table_resolve_widths", origin: .Blood }
+        .Rename { from: "ui.android.ReturnKey", to: "ui.ReturnKey", origin: .Blood }
         // The 6 renamed uint.U{128,256,512}.{format_hex_lower_into,to_hex_bytes_lower} functions
         // gain a defaulted trailing `case: std.enc.Case = .Lower` parameter, so existing calls
         // keep compiling while function-value references must match the new arity.
@@ -271,6 +318,7 @@ Migration {
         .Rename { from: "yaml.Doc.parse_bytes", to: "yaml.Doc.parse", origin: .Blood }
         .Rename { from: "yaml.Doc.parse_bytes_with", to: "yaml.Doc.parse", origin: .Blood }
         .Rename { from: "yaml.Doc.parse_with", to: "yaml.Doc.parse", origin: .Blood }
+        .Rename { from: "yaml.emit_with", to: "yaml.emit", origin: .Blood }
         .Rename { from: "yaml.parse", to: "yaml.Doc.parse", origin: .Blood }
         .Rename { from: "yaml.parse_bytes", to: "yaml.Doc.parse", origin: .Blood }
         .Rename { from: "yaml.parse_bytes_with", to: "yaml.Doc.parse", origin: .Blood }

@@ -1495,12 +1495,58 @@ priv fn record_output_work(mut cache: Cache, product: blood_core.Product, out: b
     }
 }
 
+/// Minimum unused capacity before compacting a retained `Output` payload buffer to its length.
+/// `blood_core.packed` starts at 64 bytes and doubles, leaving substantial slack in
+/// `wave.computed`; skip tiny buffers and under-25% slack to avoid needless copies.
+priv const OUTPUT_SHRINK_MIN_SLACK: u64 = 128
+
+priv fn needs_output_shrink(bytes: Vec<u8>) -> bool {
+    let len = bytes.len()
+    let cap = bytes.cap()
+    if cap <= len { return false }
+    // Compare against the runtime buffer-cache usable class capacity so a copy never lands back in
+    // the same cached class (returns 0 above the largest class, where `len` is exact; 24 for 0).
+    let target = if len == 0 {
+        0u64
+    } else {
+        let usable = std.rt.buf_class_usable(len)
+        if usable != 0 { usable } else { len }
+    }
+    if cap <= target { return false }
+    let saved = cap - target
+    saved >= OUTPUT_SHRINK_MIN_SLACK && saved >= cap / 4
+}
+
+priv fn compact_output_bytes(move bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() == 0 { return [] }
+    bytes.view_of().to_vec()
+}
+
+priv fn shrink_outputs(mut outputs: Vec<blood_core.Output>) {
+    for i in 0..outputs.len() {
+        let shrink = match outputs[i].answer {
+            .Ready(b) | .Rejected(b) | .Passed(b) | .Failed(b) | .Blocked(b) =>
+                needs_output_shrink(b)
+        }
+        if !shrink { continue }
+        let prev = std.mem.replace<blood_core.Answer>(mut outputs[i].answer, .Ready([]))
+        outputs[i].answer = match move prev {
+            .Ready(b) => .Ready(compact_output_bytes(move b))
+            .Rejected(b) => .Rejected(compact_output_bytes(move b))
+            .Passed(b) => .Passed(compact_output_bytes(move b))
+            .Failed(b) => .Failed(compact_output_bytes(move b))
+            .Blocked(b) => .Blocked(compact_output_bytes(move b))
+        }
+    }
+}
+
 /// Publishes `outputs` into `wave.computed`, advances `settled_epoch`, and updates live DAG state.
 priv fn finish_settle_product(
     mut cache: Cache, mut wave: Wave, product: blood_core.Product,
     move outputs: Vec<blood_core.Output>, retire: SettleRetire,
 ) {
     let t1 = cache.stats.prof.now()
+    shrink_outputs(mut outputs)
     let prev_computed = wave.computed.len()
     wave.computed.insert(product, move outputs)
     wave.settled_epoch += 1
@@ -3472,7 +3518,7 @@ priv fn memo_below_cut(memo: Memo, cut: u32) -> bool {
 ///
 /// Soundness across prior target-dirty waves relies on `!unverified_ranks`: non-transitive
 /// `retire_target_readers`, `retire_unclean_seeds`, and `.Selection` `retire_skipped` all set
-/// `unverified_ranks = true`, while transitive seeded target retirement rewrites or retires every
+/// `unverified_ranks = true`, while transitive seeded target retirement rewrites, retires, or masks every
 /// direct and transitive reader of `close_target_key()` (read before `close_root_mode_key()`, see
 /// `close_root_mode`) and `instance_target_key()` into `runs[1..]`.
 priv fn std_prefix_image_base(cache: Cache, wave: Wave) -> u64 {
@@ -3998,6 +4044,42 @@ priv fn clean_for_parent(wave: Wave, reads: [blood_core.Read]) -> bool {
     true
 }
 
+/// Shared reverse-reader traversal for `mark_target_readers` and `std_target_readers`, returning
+/// the unsorted `u32` task words newly inserted into `affected`.
+priv fn collect_target_reader_words(
+    mut cache: Cache,
+    domains: StageDomains,
+    keys: [blood_core.InputKey],
+    transitive: bool,
+    mut affected: Set<blood_core.Product>,
+) -> Vec<u32> needs { std.sys.Fs } fails { CacheFault } {
+    let scan = ReaderScan {}
+    let todo: Vec<u64> = []
+    let words: Vec<u32> = []
+    seed_seen_tasks(mut cache, mut scan, affected)?
+    for key in keys {
+        readers_into(mut cache, .Input(key), mut scan, mut todo)?
+    }
+    loop {
+        let task = todo.pop() ?? break
+        let p = task_product(mut cache, task)?
+        if !affected.insert(p) { continue }
+        words.push(task.to_u32())
+        if !transitive { continue }
+        let probe = blood_core.Probe { product: p, domain: domains.at(p.phase) }
+        let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { continue }
+        for peer in cache.rows[at].memos[i].peers {
+            let pw = peer.task.to_u64()
+            if scan.seen.insert(pw) { todo.push(pw) }
+        }
+        let sites = output_sites(cache, task.to_u32(), cache.rows[at].memos[i])
+        for site in sites {
+            readers_into(mut cache, site, mut scan, mut todo)?
+        }
+    }
+    words
+}
+
 /// Record cached memos that cannot rely on output-digest verification alone
 /// after target parameters change, before `run_frontier` replaces any row.
 /// Direct readers of `close_target_key` / `instance_target_key` must be retired
@@ -4012,31 +4094,11 @@ priv fn clean_for_parent(wave: Wave, reads: [blood_core.Read]) -> bool {
 /// retired `.Instance` are masked from `std.front`, blocked from `replay_std`,
 /// and retired when un-demanded.
 priv fn mark_target_readers(mut cache: Cache, mut wave: Wave, transitive: bool) needs { std.sys.Fs } fails { CacheFault } {
-    let scan = ReaderScan {}
-    let todo: Vec<u64> = []
-    seed_seen_tasks(mut cache, mut scan, wave.target_affected)?
-    if cache.options_changed {
-        readers_into(mut cache, .Input(close_target_key()), mut scan, mut todo)?
-    }
-    if cache.instance_changed {
-        readers_into(mut cache, .Input(instance_target_key()), mut scan, mut todo)?
-    }
-    loop {
-        let task = todo.pop() ?? break
-        let p = task_product(mut cache, task)?
-        if !wave.target_affected.insert(p) { continue }
-        if !transitive { continue }
-        let probe = blood_core.Probe { product: p, domain: wave.domains.at(p.phase) }
-        let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { continue }
-        for peer in cache.rows[at].memos[i].peers {
-            let pw = peer.task.to_u64()
-            if scan.seen.insert(pw) { todo.push(pw) }
-        }
-        let sites = output_sites(cache, task.to_u32(), cache.rows[at].memos[i])
-        for site in sites {
-            readers_into(mut cache, site, mut scan, mut todo)?
-        }
-    }
+    if transitive && mark_seeded_target_readers(mut cache, mut wave)? { return }
+    let keys: Vec<blood_core.InputKey> = []
+    if cache.options_changed { keys.push(close_target_key()) }
+    if cache.instance_changed { keys.push(instance_target_key()) }
+    let _ = collect_target_reader_words(mut cache, wave.domains, keys.view_of(), transitive, mut wave.target_affected)?
 }
 
 /// Splice `tasks` out of any closed `GroupLink` cycles in one pass per ring, then drop their
@@ -4049,6 +4111,7 @@ priv fn retire_memos(
 }
 
 priv fn retire_target_readers(mut cache: Cache, mut wave: Wave, seed_parent: bool, transitive: bool) needs { std.sys.Fs } fails { CacheFault } {
+    if !seed_parent && transitive && retire_seeded_target_readers(mut cache, mut wave)? { return }
     let mark_unverified = seed_parent
     let words: Vec<u64> = []
     for p in wave.target_affected.items_view() {
