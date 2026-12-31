@@ -86,7 +86,7 @@ priv fn lift_reach(body: blood.cfg.Cfg, pool: blood.Column<blood.ClosureId, bloo
 /// `for e in mut v` binders) whose site in `maker` is rooted at a distinct admitted local.
 priv fn lift_admit_alias_captures(
     maker: blood.cfg.Cfg, pool: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
-    mut map: Map<blood.LocalId, blood.LocalId>,
+    env: blood.Sigs, mut map: Map<blood.LocalId, blood.LocalId>,
     mut locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>,
 ) fails { blood.Unsupported } {
     for op in maker.ops.rows {
@@ -103,7 +103,9 @@ priv fn lift_admit_alias_captures(
                 ?? fail link_stop(.BadCallback)
             let cap_local = child.body.locals.rows.get_view(blood.Ordinal.index(cap))
                 ?? fail link_stop(.BadCallback)
-            if place.ty != cap_local.ty { fail link_stop(.BadCallback) }
+            if !plan_same_tree_node(
+                env, maker.types, place.ty, child.body.types, cap_local.ty, 0u32,
+            ) { fail link_stop(.BadCallback) }
             if !map.contains(cap) && place.root is .Local { local }
                 && local != cap && map.contains(local) {
                 lift_add_local(child.body, cap, mut map, mut locals)?
@@ -434,10 +436,10 @@ priv fn lift_cfg_body(
         lift_admit_body(inner.body, mut map, mut locals, mut uses_self)?
         k += 1
     }
-    lift_admit_alias_captures(cl.body, enclosing.closures, mut map, mut locals)?
+    lift_admit_alias_captures(cl.body, enclosing.closures, env, mut map, mut locals)?
     for c in order {
         let ib = enclosing.closures.rows[blood.Ordinal.index(c)].body
-        lift_admit_alias_captures(ib, enclosing.closures, mut map, mut locals)?
+        lift_admit_alias_captures(ib, enclosing.closures, env, mut map, mut locals)?
     }
     // Last, the locals only a spliced call's kept literal bodies name, so every body's own come first.
     lift_admit_facts(cl.body, mut map, mut locals, mut uses_self)?
